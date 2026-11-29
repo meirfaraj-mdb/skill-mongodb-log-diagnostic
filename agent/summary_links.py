@@ -228,6 +228,9 @@ def render_related(body: str, reports: list[dict], notifications: dict | None, f
         notes.append("- [notifications.json](notifications.json)" + (f" — status {status}" if status else ""))
     if "slack-messages.json" in files:
         notes.append("- Slack import file: [slack-messages.json](slack-messages.json)")
+    if "notification-previews.json" in files:
+        notes.append("- Preview images: see **Notification previews** below "
+                     "([notification-previews.json](notification-previews.json))")
     slack = (notifications or {}).get("slack") or {}
     if slack.get("sent"):
         notes.append(f"- Slack message sent for {len(slack.get('items') or [])} finding(s).")
@@ -245,21 +248,30 @@ def update_related_documents(store, layout: Layout, log_date: str, notifications
         manifest = {}
     reports = [{"node": r["node"], "log_name": r["log_name"]} for r in manifest.get("reports") or []
                if r.get("node") and r.get("log_name")]
-    files = {name for name in ("notifications.json", "jira-issues.json", "slack-messages.json")
+    files = {name for name in ("notifications.json", "jira-issues.json", "slack-messages.json",
+                               "notification-previews.json")
              if store.exists(layout.cluster_report(log_date, name))}
     if notifications is None and "notifications.json" in files:
         try:
             notifications = json.loads(store.get_text(layout.cluster_report(log_date, "notifications.json")))
         except (TypeError, ValueError):
             notifications = None
+    from . import notification_previews
+    try:
+        previews = notification_previews.section(store, layout, log_date)
+    except Exception as exc:  # missing skill/renderer must not drop the related documents
+        logger.warning("Notification previews unavailable error_type=%s", type(exc).__name__)
+        previews = ""
     updated = []
     for name in SUMMARY_FILES:
         key = layout.cluster_report(log_date, name)
         if not store.exists(key):
             continue
         text = store.get_text(key)
-        body = _strip_related(text)
+        body = _strip_related(notification_previews.strip(text))
         new = body.rstrip() + "\n\n" + render_related(body, reports, notifications, files) + "\n"
+        if previews:  # the notification previews stay the last section
+            new = new.rstrip() + "\n\n" + previews.strip() + "\n"
         if new != text:
             store.put_text(key, new, "text/markdown; charset=utf-8")
             updated.append(name)
