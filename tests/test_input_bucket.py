@@ -38,7 +38,8 @@ class InputBucketTests(unittest.TestCase):
         for extra in ({}, {'input_bucket': ' '}):
             cfg = self.config(**extra)
             self.assertEqual(cfg['bucket'], cfg['input_bucket'])
-            self.assertIsInstance(providers.get_store(cfg), providers.LocalStore)
+            store = providers.get_store(cfg)
+            self.assertIsInstance(store._delegate, providers.LocalStore)
 
     def test_scheme_and_provider_validation(self):
         cfg = self.config(bucket='gs://results', input_bucket='gs://sources')

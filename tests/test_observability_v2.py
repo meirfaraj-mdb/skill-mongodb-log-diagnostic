@@ -10,14 +10,12 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-# Never run original archive entry points. Load only changed/new modules with stub dependencies.
-package = types.ModuleType('agent'); package.__path__ = [str(ROOT / 'agent')]
-sys.modules['agent'] = package
-skills = types.ModuleType('agent.skills'); sys.modules['agent.skills'] = skills
+# Import the real package; patch external boundaries per test instead of replacing
+# sys.modules['agent'], which contaminates every subsequently discovered test module.
+from agent import skills, observability_stage, providers
 from agent.observability_contract import sanitize, resolve_source
 from agent.observability_analysis import build_analysis, append_sections
 from agent.common import Layout
-from agent import observability_stage, providers
 
 spec = importlib.util.spec_from_file_location('collector_v2', ROOT / 'skills/mongodb-observability/scripts/observability.py')
 collector = importlib.util.module_from_spec(spec); spec.loader.exec_module(collector)
@@ -49,8 +47,8 @@ class Tests(unittest.TestCase):
         layout = Layout('p'); items = {layout.observability('2026-10-12','n', k): {} for k in
                        ('query_stats','index_definitions','index_stats','coll_stats','query_plans','metrics','advisor')}
         store = Store(items)
-        skills.observability = lambda: self.fail('bucket mode called live collector')
-        result = observability_stage.run({'prefix':'p','input_mode':'existing_bucket'}, '2026-10-12', store)
+        with patch.object(skills, 'observability', side_effect=AssertionError('bucket mode called live collector')):
+            result = observability_stage.run({'prefix':'p','input_mode':'existing_bucket'}, '2026-10-12', store)
         self.assertEqual(result['status'], 'reused_existing_bucket'); self.assertEqual(store.writes, [])
         self.assertEqual(len(result['nodes'][0]['artifacts']), 8)
 
@@ -120,10 +118,10 @@ class Tests(unittest.TestCase):
         def collect(config,host,pid,kind,source,log_date=None):
             if kind=='metrics':raise RuntimeError('mongodb://user:password@host')
             return {'kind':kind}
-        skills.observability=lambda:types.SimpleNamespace(collect=collect)
         cfg={'prefix':'p','observability_sources':{k:'bucket' for k in ('query_stats','query_plans','coll_stats','profiler')},
              'mongodb_uri_template':'unused','deployment_type':'atlas'}
-        result=observability_stage.collect_nodes(cfg,'2026-10-12',Store(),[{'host':'n','host_dir':'n'}])
+        with patch.object(skills, 'observability', return_value=types.SimpleNamespace(collect=collect)):
+            result=observability_stage.collect_nodes(cfg,'2026-10-12',Store(),[{'host':'n','host_dir':'n'}])
         self.assertEqual(result['status'],'partial'); self.assertNotIn('password',json.dumps(result))
         self.assertEqual(result['nodes'][0]['artifacts']['advisor']['status'],'collected')
 
@@ -163,19 +161,16 @@ class Tests(unittest.TestCase):
             self.assertIn('/hosts/host-id/performanceAdvisor/suggestedIndexes?',api.call_args.args[1])
 
     def test_changed_report_integration_with_stub_model(self):
-        for name in ('diffing','offline_cve'):
-            module=types.ModuleType('agent.'+name)
-            sys.modules['agent.'+name]=module
-        sys.modules['agent.offline_cve'].check=lambda payload:{'matches':[]}
-        sys.modules['agent.offline_cve'].check_server=lambda p, **k: {"matches": [], "match_count": 0, "status": "no_match_in_snapshot"}
-        skills.diagnostic_skill_dir=lambda: ROOT/'skills/mongodb-log-diagnostic'
         from agent import report_stage
         layout=Layout('p'); store=Store({
             layout.extract('2026-10-12','node','mongodb','extractionOccurence.json'):{'slow':{'operations':[]}},
             layout.query_stats('2026-10-12','node'):{'data':[{'queryShapeHash':'abc','namespace':'db.c','metrics':{'execCount':2,'totalExecMicros':{'sum':2000}}}]}
         })
         llm=types.SimpleNamespace(generate=unittest.mock.Mock(return_value='# Report'))
-        result=report_stage.report_node(store,layout,llm,'system','2026-10-12','node','mongodb',600000)
+        with patch.object(skills, 'diagnostic_skill_dir', return_value=ROOT/'skills/mongodb-log-diagnostic'), \
+             patch.object(report_stage.offline_cve, 'check', return_value={'matches': []}, create=True), \
+             patch.object(report_stage.offline_cve, 'check_server', return_value={"matches": [], "match_count": 0, "status": "no_match_in_snapshot"}, create=True):
+            result=report_stage.report_node(store,layout,llm,'system','2026-10-12','node','mongodb',600000)
         self.assertIn('## Top 10 workload queries',result['report_md'])
         self.assertIn('observability_analysis',llm.generate.call_args.args[1])
         self.assertEqual(llm.generate.call_count,1)

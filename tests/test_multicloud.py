@@ -5,18 +5,20 @@ fake S3 (aws-storage skill), fake GCS (gcp-storage skill) and the real LocalStor
 tests for secrets, config normalisation, cloud detection, Bedrock/Vertex clients and sharding.
 Run: python3 tests/test_multicloud.py
 """
-import gzip, io, json, os, sys, tempfile, textwrap, types
+import gzip, io, json, os, shutil, sys, tempfile, textwrap, types
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-os.environ.pop("SKILLS_DIR", None)
-for k in ("CLOUD_PROVIDER", "ATLAS_SECRET_ID", "ATLAS_CONFIG_FILE", "AWS_LAMBDA_FUNCTION_NAME", "CLOUD_RUN_JOB", "K_SERVICE"):
-    os.environ.pop(k, None)
+_SAVED_ENV = {key: os.environ.get(key) for key in ("SKILLS_DIR", "DIAG_SKILL_DIR", "WORK_DIR")}
+os.environ["SKILLS_DIR"] = str(ROOT / "skills")
 
 # ---- stub diagnostic skill (same output contract as scripts/extract_mongodb_log.py) --------------
 diag = Path(tempfile.mkdtemp()) / "skill-mongodb-log-diagnostic"
 (diag / "scripts").mkdir(parents=True); (diag / "references").mkdir()
+# Preserve real policy/reference resources used by report generation.
+shutil.copytree(ROOT / "skills/mongodb-log-diagnostic/references", diag / "references", dirs_exist_ok=True)
 (diag / "SKILL.md").write_text("---\ndescription: x\n---\n")
 for f in ("ftdc_decoder.py", "driver_compatibility.py"):
     (diag / "scripts" / f).write_text("#!/usr/bin/env python3\n")
@@ -26,12 +28,13 @@ for f in ("ftdc_decoder.py", "driver_compatibility.py"):
 (diag / "references/offline-driver-cves.json").write_text(json.dumps({"$schema": "mongodb-log-diagnostic.offline-driver-cves/v1", "catalog_version": "test", "refreshed_at": "2026-09-29", "entries": []}))
 (diag / "scripts/extract_mongodb_log.py").write_text(textwrap.dedent('''\
     #!/usr/bin/env python3
-    import argparse, gzip, json
+    import argparse, gzip, json, sys
     from pathlib import Path
-    p = argparse.ArgumentParser(); p.add_argument("inputs", nargs="+", type=Path)
-    p.add_argument("--output", required=True, type=Path); p.add_argument("--slow-ms", type=float)
+    p = argparse.ArgumentParser(); p.add_argument("inputs", nargs="*", type=Path)
+    p.add_argument("--input-name"); p.add_argument("--output", required=True, type=Path); p.add_argument("--slow-ms", type=float)
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=True)
-    n = len(gzip.open(a.inputs[0], "rt").read().splitlines())
+    raw = gzip.open(a.inputs[0], "rb").read() if a.inputs and str(a.inputs[0]) != "-" else sys.stdin.buffer.read()
+    n = len(raw.decode("utf-8").splitlines())
     ops = [{"namespace": "app.orders", "plan_summary": "COLLSCAN", "query_hash": "ABC", "count": n, "duration_ms": {"median": 100 * n}}]
     payload = {"schema_version": "1.3", "metadata": {"parser_version": "1.3", "slow_threshold_ms": a.slow_ms,
       "time_range": {"first": "2026-09-22T00:00:00Z", "last": "2026-09-22T23:59:00Z"}, "input_files": [a.inputs[0].name]},
@@ -87,7 +90,9 @@ class FakeS3:
     def download_file(self, b, k, path): Path(path).write_bytes(self.objects[(b, k)])
     def upload_file(self, path, b, k, ExtraArgs=None): self.objects[(b, k)] = Path(path).read_bytes(); self.meta[(b, k)] = ExtraArgs
     def upload_fileobj(self, fh, b, k, ExtraArgs=None): self.objects[(b, k)] = fh.read(); self.meta[(b, k)] = ExtraArgs
-    def put_object(self, Bucket, Key, Body, ContentType=None): self.objects[(Bucket, Key)] = Body
+    def put_object(self, Bucket, Key, Body, ContentType=None, Metadata=None, **kwargs):
+        self.objects[(Bucket, Key)] = Body.read() if hasattr(Body, "read") else Body
+        self.meta[(Bucket, Key)] = {"ContentType": ContentType, "Metadata": Metadata or {}}
     def get_object(self, Bucket, Key): return {"Body": io.BytesIO(self.objects[(Bucket, Key)])}
     def keys(self): return sorted(k for _, k in self.objects)
 
@@ -110,21 +115,42 @@ class FakeBlob:
     def upload_from_string(self, data, content_type=None): self._store(data, content_type)
     def download_as_bytes(self): return self.c.objects[self.id]
     def _store(self, data, ctype): self.c.objects[self.id] = data; self.c.meta[self.id] = (ctype, self.metadata)
-    def open(self, mode, content_type=None):
+    def open(self, mode, content_type=None, **kwargs):
+        if mode == "rb":
+            return io.BytesIO(self.c.objects[self.id])
         blob, buf = self, io.BytesIO()
         class W:
             def write(self, b): return buf.write(b)
+            def close(self): blob._store(buf.getvalue(), content_type)
             def __enter__(self): return self
-            def __exit__(self, *a): blob._store(buf.getvalue(), content_type)
+            def __exit__(self, *a): self.close()
         return W()
 
 class FakeLLM:
     def __init__(self): self.calls = []
     def generate(self, system, user):
-        self.calls.append((system, user)); return f"# MongoDB Log Diagnostic — Issues and Resolution\n(report {len(self.calls)})\n"
+        self.calls.append((system, user)); return f"# MongoDB Log Diagnostic — Issues and Resolution\n\n## Executive summary\n\n(report {len(self.calls)})\n"
 
 BASE = {"atlas_public_key": "pub", "atlas_private_key": "SECRET", "group_id": "g" * 24, "cluster_name": "my-cluster",
         "timezone": TZ, "api_version": "2025-03-12", "host_selector": "^my-cluster-"}
+
+
+def normalize_test_config(settings, cloud):
+    """Use the production env-only settings contract; credentials remain the only payload."""
+    aliases = {"s3_bucket": "bucket", "s3_prefix": "prefix"}
+    env = {}
+    for key, value in settings.items():
+        key = aliases.get(key, key)
+        suffix = providers._ENV_FIELDS.get(key)
+        if suffix is None:
+            continue
+        env["MONGODB_LOG_DIAG_" + suffix] = (
+            json.dumps(value) if isinstance(value, (dict, list, bool)) else str(value)
+        )
+    credentials = {key: value for key, value in settings.items()
+                   if key in {"atlas_public_key", "atlas_private_key"}}
+    with patch.dict(os.environ, env, clear=True):
+        return providers.normalize_config(credentials, cloud)
 
 def run_all_days(cfg, store):
     providers_get_store, providers_get_llm = providers.get_store, providers.get_llm
@@ -160,7 +186,7 @@ def check_outputs(keys, prefix, get_text, fake_llm, out):
     return manifest
 
 # ---- 1. AWS: aws-storage skill on fake S3 --------------------------------------------------------
-cfg_aws = providers.normalize_config({**BASE, "s3_bucket": "legacy-bkt", "s3_prefix": "atlas-logs", "bedrock_model_id": "m"}, "aws")
+cfg_aws = normalize_test_config({**BASE, "s3_bucket": "legacy-bkt", "s3_prefix": "atlas-logs", "bedrock_model_id": "m"}, "aws")
 assert (cfg_aws["bucket"], cfg_aws["prefix"], cfg_aws["storage_provider"], cfg_aws["llm_provider"]) == ("legacy-bkt", "atlas-logs", "s3", "bedrock")
 s3 = FakeS3(); out, fl = run_all_days(cfg_aws, aws.S3Store("legacy-bkt", client=s3))
 m = check_outputs(s3.keys(), "atlas-logs", lambda k: s3.objects[("legacy-bkt", k)].decode(), fl, out)
@@ -173,7 +199,7 @@ assert len(FakeAtlas.calls) == n_calls, "re-download should be skipped"
 print("AWS pipeline OK")
 
 # ---- 2. GCP: gcp-storage skill on fake GCS -------------------------------------------------------
-cfg_gcp = providers.normalize_config({**BASE, "bucket": "gs://my-gcs-bkt", "prefix": "atlas-logs/", "vertex_model": "gemini-x"}, "gcp")
+cfg_gcp = normalize_test_config({**BASE, "bucket": "gs://my-gcs-bkt", "prefix": "atlas-logs/", "vertex_model": "gemini-x"}, "gcp")
 assert (cfg_gcp["bucket"], cfg_gcp["prefix"], cfg_gcp["storage_provider"], cfg_gcp["llm_provider"]) == ("my-gcs-bkt", "atlas-logs", "gcs", "vertex")
 gcs = FakeGCSClient(); out, fl = run_all_days(cfg_gcp, gcp.GCSStore("my-gcs-bkt", client=gcs))
 m = check_outputs(gcs.keys(), "atlas-logs", lambda k: gcs.objects[("my-gcs-bkt", k)].decode(), fl, out)
@@ -184,7 +210,7 @@ print("GCP pipeline OK")
 
 # ---- 3. local filesystem store --------------------------------------------------------------------
 root = Path(tempfile.mkdtemp())
-cfg_loc = providers.normalize_config({**BASE, "bucket": f"file://{root}", "prefix": "p"}, "local")
+cfg_loc = normalize_test_config({**BASE, "bucket": f"file://{root}", "prefix": "p"}, "local")
 store = providers.LocalStore(root); out, fl = run_all_days(cfg_loc, store)
 check_outputs(store.list_keys(""), "p", store.get_text, fl, out)
 print("Local pipeline OK")
@@ -208,10 +234,10 @@ class ASM:
 assert aws.load_secret("x", client=ASM({"SecretString": json.dumps(BASE)})) == BASE
 assert aws.load_secret("x", client=ASM({"SecretBinary": base64.b64encode(json.dumps(BASE).encode()).decode()})) == BASE
 try:
-    providers.normalize_config({**BASE}, "aws"); raise AssertionError("missing bucket must fail")
+    normalize_test_config({**BASE}, "aws"); raise AssertionError("missing bucket must fail")
 except ValueError: pass
 try:
-    providers.normalize_config({"bucket": "b"}, "aws"); raise AssertionError("missing atlas keys must fail")
+    normalize_test_config({"bucket": "b"}, "aws"); raise AssertionError("missing atlas keys must fail")
 except ValueError: pass
 print("Secrets / config / detection OK")
 
@@ -255,3 +281,9 @@ os.environ["CLOUD_RUN_TASK_INDEX"], os.environ["CLOUD_RUN_TASK_COUNT"] = "2", "3
 assert extract_stage._shard(["a", "b", "c"], None, None) == ["c"]
 print("Atlas skill + sharding OK")
 print("ALL TESTS PASSED")
+
+for _key, _value in _SAVED_ENV.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+    else:
+        os.environ[_key] = _value
