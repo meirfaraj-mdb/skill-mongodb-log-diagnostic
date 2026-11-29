@@ -14,6 +14,7 @@ Vertex, AWS and GCP test scripts, `local-atlas-storage.sh` and `restore-vendored
 ./samples/macos-local-atlas-folder-test.sh --list-profiles
 ./samples/macos-local-atlas-folder-test.sh --copy-profile prod staging   # new "staging" from "prod"
 ./samples/macos-local-atlas-folder-test.sh --delete-profile prod
+./samples/macos-local-atlas-folder-test.sh --force-report   # regenerate reports already stored
 ```
 
 Run it from any directory; it switches to the repository root itself.
@@ -55,6 +56,32 @@ refreshed. Export `MONGODB_LOG_DIAG_METRICS_SKIP_EXISTING=false` (or run
 Enter `YYYY-MM-DD`, a day count `N` (the last N days ending yesterday, oldest first), or leave it
 blank/`yesterday`. Every day is downloaded and extracted. Reports and notifications run for the last
 day only.
+
+### Reruns
+
+A rerun on the same day keeps what is already stored and only produces what is missing. To redo a
+step, ask for it explicitly:
+
+| Step | Kept on rerun | Force it again |
+|---|---|---|
+| Download | raw `<host>/mongodb/*.gz` | `python -m agent.handler --stage download --no-skip-existing` |
+| Extract | complete `<host>/extracts/<log>/` | `python -m agent.handler --stage extract --force-reextract` |
+| Observability | complete-day `metrics.json`, query stats with rows | `--refresh-observability`, or `MONGODB_LOG_DIAG_METRICS_SKIP_EXISTING=false` / `MONGODB_LOG_DIAG_QUERY_STATS_SKIP_EXISTING=false` |
+| Reports | `<host>/reports/<log>/report.md` and the cluster summaries | this script with `--force-report`, `python -m agent.handler --stage report --force-report`, or `MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false` |
+
+Reports, in more detail:
+
+- A node report is regenerated (one model call) only when its `report.md` is missing or is a
+  partial fallback report (`Partial report.` after a model error).
+- `cluster-summary.md` (and `cluster-summary.from-node-reports.md`) is kept when every node report
+  was kept. It is rebuilt when one node report was (re)generated or the file is missing. The
+  `cluster-summary` and `cluster-summary-md` stages follow the same rule; with `--force-report` they
+  rebuild only the summaries and still reuse the node reports.
+- When nothing is regenerated, `manifest.json`, `notifications.json` and the Related documents
+  section are not touched. With notifications on, the script runs `--stage notify` if the day has
+  no `notifications.json` yet.
+- `--force-report` regenerates every node report and summary: one model call per node plus one per
+  summary.
 
 ### `bucket` mode layout
 

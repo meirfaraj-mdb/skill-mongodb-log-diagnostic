@@ -54,7 +54,9 @@ Grant the runtime identity read access to the new secret (`secretsmanager:GetSec
 ## Running
 The notification step runs automatically at the end of `--stage report`, `cluster-summary` and
 `cluster-summary-md`. Errors are recorded in `notifications.json` and in `manifest.json → notifications`;
-they never fail the report. To re-run it alone, which is idempotent:
+they never fail the report. When the report stage regenerates nothing (every report and summary
+already stored, see `MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING` / `--force-report`), notifications are not
+run again. To re-run it alone, which is idempotent:
 
 ```bash
 python -m agent.handler --stage notify --log-date 2026-11-02

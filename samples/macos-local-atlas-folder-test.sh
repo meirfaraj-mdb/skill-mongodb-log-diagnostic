@@ -2,7 +2,7 @@
 # macOS: Atlas API -> local folder / S3 / GCS -> extraction -> optional reports
 #        -> optional P0 Jira / P1 Slack notifications (each: off | json | create/send).
 # Usage: samples/macos-local-atlas-folder-test.sh [--profile NAME [--yes]] [--list-profiles]
-#        [--copy-profile BASE NAME] [--delete-profile NAME] [--help]
+#        [--copy-profile BASE NAME] [--delete-profile NAME] [--force-report] [--help]
 #        (profiles: samples/local-atlas-profiles.sh)
 set -euo pipefail
 umask 077  # credential file contains Atlas API keys
@@ -41,11 +41,13 @@ prompt() {
 }
 source "$PROJECT_ROOT/samples/local-atlas-profiles.sh"
 ASSUME_YES=no; PROFILE_NAME=""   # only from the command line, never from the environment
+FORCE_REPORT=no                  # --force-report: regenerate reports already stored for the day
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) [[ $# -ge 2 && -n "$2" ]] || die "--profile needs a name."; PROFILE_NAME="$2"; shift 2 ;;
     --profile=*) PROFILE_NAME="${1#--profile=}"; shift ;;
     --yes|-y) ASSUME_YES=yes; shift ;;
+    --force-report) FORCE_REPORT=yes; shift ;;
     --list-profiles) profile_list; exit 0 ;;
     --copy-profile) [[ $# -ge 3 && -n "$2" && -n "$3" ]] || die "--copy-profile needs BASE and NAME."
       profile_copy "$2" "$3"; exit 0 ;;
@@ -710,8 +712,15 @@ PYCODE
   fi
 done
 if [[ "$REPORT_PROVIDER" != none ]]; then
-  note "Generating $REPORT_PROVIDER reports into the selected bucket"
-  python -m agent.handler --stage report --log-date "$REPORT_DATE"
+  report_args=(--stage report --log-date "$REPORT_DATE")
+  if [[ "$FORCE_REPORT" == yes ]]; then
+    note "Generating $REPORT_PROVIDER reports into the selected bucket (--force-report: stored reports are replaced)"
+    report_args+=(--force-report)
+  else
+    # Reports already stored for the day are kept (MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false also regenerates).
+    note "Generating $REPORT_PROVIDER reports into the selected bucket (reports already stored are kept; --force-report regenerates)"
+  fi
+  python -m agent.handler "${report_args[@]}"
   case "$CLUSTER_SUMMARY_SOURCE" in
     extract) note "Cluster summary: cluster/reports/cluster-summary.md" ;;
     node_reports) note "Cluster summary: cluster/reports/cluster-summary.from-node-reports.md" ;;

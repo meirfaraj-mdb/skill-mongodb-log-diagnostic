@@ -133,6 +133,9 @@ def run_pipeline(event: dict, config: dict | None = None) -> dict:
             out["observability"] = observability_stage.run(
                 {**config, **refresh} if event.get("refresh_observability") else config, log_date)
     if stage in ("all", "report", "cluster-summary", "cluster-summary-md"):
+        if event.get("force_report"):
+            # --force-report regenerates node reports and cluster summaries already stored.
+            config = {**config, "report_skip_existing": False}
         if stage == "cluster-summary-md":
             # Only the alternative summary built from the stored node report.md files.
             config = {**config, "cluster_summary_source": "node_reports"}
@@ -164,11 +167,14 @@ def main(argv=None) -> None:
                         help="re-run a node extraction even when it already exists in storage")
     parser.add_argument("--refresh-observability", action="store_true",
                         help="call the Atlas/Ops Manager APIs again even when metrics or query stats are stored")
+    parser.add_argument("--force-report", action="store_true",
+                        help="regenerate node reports and cluster summaries even when they are already stored")
     args = parser.parse_args(argv)
     result = run_pipeline({"stage": args.stage, "log_date": args.log_date,
                            "skip_existing": not args.no_skip_existing,
                            "force_reextract": args.force_reextract,
-                           "refresh_observability": args.refresh_observability})
+                           "refresh_observability": args.refresh_observability,
+                           "force_report": args.force_report})
     print(json.dumps(result, indent=2, default=str))
 
 

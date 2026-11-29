@@ -42,6 +42,9 @@ Usage: samples/macos-local-atlas-folder-test.sh [options]
                          replacing an existing NAME (default no). Then run --profile NAME to
                          review or change the copied answers.
   --delete-profile NAME  delete profile NAME and its saved secrets, then exit
+  --force-report         regenerate the node reports and cluster summaries already stored for the
+                         day. Without it they are kept, like downloaded logs, extracts and metrics
+                         (or export MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false)
   -h, --help             show this help
 
 Profiles live in $LOCALSAMPLE_PROFILES_DIR (default ~/.localsample.profiles).
