@@ -96,7 +96,8 @@ _ENV_FIELDS.update({
     "jira_components": "JIRA_COMPONENTS", "jira_parent_key": "JIRA_PARENT_KEY", "jira_epic_key": "JIRA_EPIC_KEY",
     "jira_epic_link_field": "JIRA_EPIC_LINK_FIELD", "jira_priority_map": "JIRA_PRIORITY_MAP",
     "jira_extra_fields": "JIRA_EXTRA_FIELDS", "jira_dedupe_scope": "JIRA_DEDUPE_SCOPE",
-    "jira_comment_on_existing": "JIRA_COMMENT_ON_EXISTING", "jira_max_issues": "JIRA_MAX_ISSUES",
+    "jira_comment_on_existing": "JIRA_COMMENT_ON_EXISTING", "jira_comment_every_days": "JIRA_COMMENT_EVERY_DAYS",
+    "jira_ignored_resolutions": "JIRA_IGNORED_RESOLUTIONS", "jira_max_issues": "JIRA_MAX_ISSUES",
     "jira_summary_template": "JIRA_SUMMARY_TEMPLATE",
     "slack_mode": "SLACK_MODE", "slack_priorities": "SLACK_PRIORITIES", "slack_channel": "SLACK_CHANNEL",
     "slack_mentions": "SLACK_MENTIONS", "slack_repeat_after_days": "SLACK_REPEAT_AFTER_DAYS",
@@ -116,7 +117,8 @@ _INT_FIELDS = {"http_timeout_seconds", "max_retries", "slow_ms", "expected_node_
 _INT_FIELDS.update({"mongodb_timeout_ms", "mongodb_max_time_ms", "observability_max_rows",
                     "index_stats_max_collections", "query_shape_window_hours", "query_stats_max_summaries",
                     "observability_api_max_pages", "trend_increase_pct", "trend_min_abs_increase",
-                    "trend_ratio_threshold", "jira_max_issues", "slack_repeat_after_days", "slack_max_findings"})
+                    "trend_ratio_threshold", "jira_max_issues", "jira_comment_every_days", "slack_repeat_after_days",
+                    "slack_max_findings"})
 _CREDENTIAL_FIELDS = {"atlas_public_key", "atlas_private_key"}
 
 

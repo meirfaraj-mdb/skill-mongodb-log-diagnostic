@@ -940,10 +940,19 @@ NODE_REPORTS_ONLY_INSTRUCTIONS = (
 )
 
 
-def _notification_instructions(config: dict) -> str:
-    """Ask for the machine-readable priority table only when a notification mode is enabled."""
+def _notification_instructions(config: dict, store=None) -> str:
+    """Ask for the machine-readable priority table only when a notification mode is enabled.
+
+    With a store, issues whose Jira ticket was closed as Ignored are listed so the model keeps them to
+    their table row (replaced by one sentence once the notification step has run).
+    """
     from . import notifications
-    return (" " + notifications.TABLE_INSTRUCTIONS) if notifications.enabled(config) else ""
+    if not notifications.enabled(config):
+        return ""
+    text = " " + notifications.TABLE_INSTRUCTIONS
+    if store is not None:
+        text += notifications.ignored_instructions(config, store)
+    return text
 
 
 def _run_notifications(config: dict, log_date: str, store) -> dict | None:
@@ -1007,7 +1016,7 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
 
 
 def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date: str, results,
-                                      rules: dict | None = None) -> str:
+                                      rules: dict | None = None, notify_text: str | None = None) -> str:
     """Alternative cluster summary whose only input is the stored node report.md files.
 
     Written next to cluster-summary.md so both versions can be compared; no extract, trend or
@@ -1018,8 +1027,10 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
     user = (f"Cluster `{config['cluster_name']}`, day {log_date}. Inputs: {len(results)} node reports "
             "(no extracts).\n\n" + body)
     merged, rules_text, decisions_doc = _priority_context(results, rules)
+    if notify_text is None:
+        notify_text = _notification_instructions(config, store)
     summary = _finish_cluster_summary(llm, CLUSTER_PROMPT + " " + NODE_REPORTS_ONLY_INSTRUCTIONS
-                                      + _notification_instructions(config) + rules_text, user + decisions_doc,
+                                      + notify_text + rules_text, user + decisions_doc,
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules)
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
@@ -1139,6 +1150,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     cluster_uri, trend_uri, node_reports_uri = None, None, None
     source = _cluster_summary_source(config)
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1
+    # Computed once: may refresh the Jira status of known tickets (ignored issues stay one sentence).
+    notify_text = _notification_instructions(config, store) if want_summary else ""
     if want_summary and source in ("extract", "both"):
         evidence = summarize_query_stats(store, layout, log_date, nodes)
         logger.info("Cluster summary inputs nodes=%d query_stats=%s summary_only=%s",
@@ -1159,7 +1172,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             logger.info("Trend alerts status=%s nodes_compared=%s items=%d uri=%s", alerts["status"],
                         alerts["nodes_compared"], sum(len(n.get("items", [])) for n in alerts["nodes"]), trend_uri)
         merged, rules_text, decisions_doc = _priority_context(results, rules)
-        system = CLUSTER_PROMPT + _notification_instructions(config) + rules_text
+        system = CLUSTER_PROMPT + notify_text + rules_text
         user = (f"Cluster `{config['cluster_name']}`, day {log_date}.\n\n"
                 + _doc("query_shape_insights", {"date": log_date}, json.dumps(evidence)) + decisions_doc)
         if trend_md:
@@ -1174,7 +1187,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     if want_summary and source in ("node_reports", "both"):
         try:
             node_reports_uri = cluster_summary_from_node_reports(store, layout, llm, config, log_date, results,
-                                                                 rules=rules)
+                                                                 rules=rules, notify_text=notify_text)
         except Exception as exc:
             if source == "node_reports":
                 raise

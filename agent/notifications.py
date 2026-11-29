@@ -18,10 +18,14 @@ Each channel has three modes, selected per deployment/environment:
 ``send``    (Slack) post the message through an incoming webhook or a bot token
 ==========  ===================================================================================
 
-De-duplication: every finding gets a stable fingerprint (environment + cluster + issue identity). A Jira
-issue carries the label ``mldiag-<fingerprint>``; in ``create`` mode a JQL search on that label prevents
-a second ticket, and a ledger in the bucket (``<prefix>/notifications/<env>/<cluster>/ledger.json``)
-prevents re-exporting the same issue in ``json`` mode and re-sending the same Slack item for a day.
+De-duplication: every finding gets a stable fingerprint (environment + cluster + issue identity). The
+identity is the query shape hash for query findings, the error code/name for a repeating error, and
+only then the model-written ``Key``. A Jira issue carries the label ``mldiag-<fingerprint>``; in
+``create`` mode a JQL search on the agent's previous tickets (any status) runs before anything is created:
+an open ticket gets a "still present" comment every ``JIRA_COMMENT_EVERY_DAYS`` days, a ticket closed as
+Ignored is never re-created and is reduced to one sentence in the cluster summary. A ledger in the bucket
+(``<prefix>/notifications/<env>/<cluster>/ledger.json``) prevents re-exporting the same issue in ``json``
+mode and re-sending the same Slack item for a day.
 
 Credentials (Jira token/PAT, Slack webhook/bot token) never come from ``MONGODB_LOG_DIAG_*`` env vars:
 they are read from a dedicated secret (``NOTIFICATION_SECRET_ID``) or a local JSON file
@@ -51,7 +55,8 @@ OVERRIDABLE = frozenset({
     "jira_mode", "jira_priorities", "jira_project_key", "jira_issue_type", "jira_assignee",
     "jira_assignee_field", "jira_labels", "jira_components", "jira_parent_key", "jira_epic_key",
     "jira_epic_link_field", "jira_priority_map", "jira_extra_fields", "jira_dedupe_scope",
-    "jira_comment_on_existing", "jira_max_issues", "jira_summary_template", "jira_base_url",
+    "jira_comment_on_existing", "jira_comment_every_days", "jira_ignored_resolutions", "jira_max_issues",
+    "jira_summary_template", "jira_base_url",
     "jira_deployment", "slack_mode", "slack_priorities", "slack_channel", "slack_mentions",
     "slack_repeat_after_days", "slack_max_findings", "notify_source",
 })
@@ -61,6 +66,8 @@ RESULT_FILE = "notifications.json"
 JIRA_EXPORT_FILE = "jira-issues.json"
 SLACK_EXPORT_FILE = "slack-messages.json"
 LABEL_PREFIX = "mldiag-"
+AGENT_LABEL = "mongodb-log-diagnostic"  # set on every ticket the agent creates
+IGNORED_MARKER = "<!-- mldiag:jira-ignored -->"  # marks the one-sentence note in the cluster summary
 
 # Appended to the cluster-summary prompt only when a notification mode is enabled, so P0/P1 items
 # are machine-readable. The parser also accepts headings and bullets when the table is missing.
@@ -81,6 +88,12 @@ _HEX = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{8})(?![0-9a-f
 _TICKED = re.compile(r"`([^`\n]{2,120})`")
 _NAMESPACE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_.$-]*[A-Za-z_$][A-Za-z0-9_.$-]*$")
 _CODE = re.compile(r"\b(?:E\d{4,5}|[A-Z][a-z]+(?:[A-Z][a-z]+)+(?:Error|Failed|Key|Exceeded|Timeout|Mismatch))\b")
+# Hash quoted in evidence text only counts when it is labelled as a hash (counts are often 8 digits).
+_HASH_IN_TEXT = re.compile(r"(?i)hash\W{0,12}([0-9a-f]{64}|[0-9a-f]{8})(?![0-9a-f])")
+# Error identity: MongoDB error codes (E11000) and names such as AuthenticationFailed, DuplicateKey,
+# NetworkTimeout or WriteConflictError (_CODE, kept for the legacy fingerprint, needs two words + suffix).
+_ERROR = re.compile(r"\b(?:E\d{4,5}|[A-Z][a-z]+(?:[A-Z][a-z]+)*(?:Error|Failed|Key|Exceeded|Timeout|Mismatch|Conflict))\b")
+_ERROR_ALIASES = {"e11000": "DuplicateKey"}
 _CATEGORIES = (
     ("collscan", r"collscan|collection scan|unindexed"), ("in-memory-sort", r"in-memory sort|blocking sort|hassortstage|sort stage"),
     ("scan-ratio", r"examined[- ]to[- ]returned|scan ratio|docs examined|poorly indexed"),
@@ -173,6 +186,10 @@ def settings(config: dict) -> dict:
             "extra_fields": cfg.get("jira_extra_fields") or {},
             "dedupe_scope": str(cfg.get("jira_dedupe_scope") or "open").strip().lower(),
             "comment_on_existing": _bool(cfg.get("jira_comment_on_existing")),
+            # Legacy JIRA_COMMENT_ON_EXISTING=true keeps its daily comment; otherwise every N days (0 = never).
+            "comment_every_days": 1 if _bool(cfg.get("jira_comment_on_existing"))
+            else _int(cfg.get("jira_comment_every_days"), 10),
+            "ignored_resolutions": [r.lower() for r in _csv(cfg.get("jira_ignored_resolutions")) or ["Ignored"]],
             "max_issues": _int(cfg.get("jira_max_issues"), 10),
             "summary_template": str(cfg.get("jira_summary_template") or "[{environment}] {cluster}: {finding}"),
         },
@@ -292,18 +309,22 @@ def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[
         if "|" in lines[i] and _TABLE_SEP.match(lines[i + 1]):
             cols = _column_map(_cells(lines[i]))
             j = i + 2
+            rows = []
             while j < len(lines) and "|" in lines[j] and lines[j].strip():
                 if "priority" in cols and "finding" in cols:
                     cells = _cells(lines[j])
                     get = lambda f: cells[cols[f]] if f in cols and cols[f] < len(cells) else ""  # noqa: E731
                     m = _P.search(get("priority"))
                     if m and _plain(get("finding")):
-                        findings.append(_finding(f"P{m.group(1)}", get("finding"), origin, node,
-                                                 key=get("key"), nodes=get("nodes"), evidence=get("evidence"),
-                                                 impact=get("impact"), action=get("action"),
-                                                 confidence=get("confidence")))
+                        rows.append(_finding(f"P{m.group(1)}", get("finding"), origin, node,
+                                             key=get("key"), nodes=get("nodes"), evidence=get("evidence"),
+                                             impact=get("impact"), action=get("action"),
+                                             confidence=get("confidence"), lines=(j, j + 1)))
                     seen_rows.add(j)
                 j += 1
+            for row in rows:
+                row["table"] = (i, j)
+            findings.extend(rows)
             i = j
             continue
         i += 1
@@ -311,13 +332,15 @@ def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[
         return findings
     # Fallback: "### P0 — Title" sections or "- **P0** Title: text" bullets.
     current = None
-    for line in lines:
+    for idx, line in enumerate(lines):
         h = _HEADING.match(line)
         if h:
+            if current is not None:
+                current["lines"] = (current["lines"][0], idx)
             m = _P.search(h.group(2))
             if m and len(h.group(1)) >= 2:
                 title = _P.sub("", h.group(2), count=1).strip(" -—:·|*")
-                current = _finding(f"P{m.group(1)}", title or h.group(2), origin, node)
+                current = _finding(f"P{m.group(1)}", title or h.group(2), origin, node, lines=(idx, len(lines)))
                 findings.append(current)
             else:
                 current = None
@@ -327,22 +350,64 @@ def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[
             m = re.match(r"^\W*P([0-3])\b\W*(.*)$", bullet.group(1))
             if m and m.group(2).strip():
                 title, _, rest = m.group(2).partition(":")
-                findings.append(_finding(f"P{m.group(1)}", title, origin, node, evidence=rest))
+                findings.append(_finding(f"P{m.group(1)}", title, origin, node, evidence=rest, lines=(idx, idx + 1)))
             continue
         if current is not None and line.strip():
             current["evidence"] = _plain((current["evidence"] + " " + line).strip())
     return findings
 
 
-def _finding(priority, finding, origin, node, key="", nodes="", evidence="", impact="", action="", confidence=""):
+def _finding(priority, finding, origin, node, key="", nodes="", evidence="", impact="", action="", confidence="",
+             lines=None):
     item = {"priority": priority, "finding": _plain(finding, 300), "key": _plain(key, 120),
             "nodes": _plain(nodes, 300) or (node or ""), "evidence": _plain(evidence), "impact": _plain(impact),
             "action": _plain(action), "confidence": _plain(confidence, 40), "origin": origin}
+    if lines is not None:
+        item["lines"] = lines  # source line span [start, end), used to rewrite the cluster summary
     return item
+
+
+def _hashes(text: str, labelled_only: bool = False) -> list[str]:
+    if labelled_only:
+        found = _HASH_IN_TEXT.findall(text or "")
+    else:  # an 8-digit number is a count, not a hash, unless it is labelled as a hash
+        found = [h for h in _HEX.findall(text or "") if not h.isdigit()] + _HASH_IN_TEXT.findall(text or "")
+    return sorted({h.lower() for h in found})
+
+
+def issue_identity(item: dict) -> tuple[str, str]:
+    """``(kind, value)`` used to recognise the same issue on another day.
+
+    Query findings are identified by their query shape hash and repeating errors by the error itself, so a
+    reworded ``Key`` or title does not create a second ticket. The ``Key`` (then anchors/text) is the
+    fallback when neither is present.
+    """
+    for text, labelled_only in ((item.get("key", ""), False), (item.get("finding", ""), False),
+                                (item.get("evidence", ""), True)):
+        if hashes := _hashes(text, labelled_only):
+            return "query shape", ",".join(hashes)
+    for field in ("key", "finding", "evidence"):
+        codes = {_ERROR_ALIASES.get(c.lower(), c) for c in _ERROR.findall(item.get(field, ""))}
+        if codes:
+            return "error", ",".join(sorted(codes))
+    return "issue", item.get("key") or item.get("finding", "")[:120]
 
 
 def fingerprint(item: dict, environment: str, cluster: str) -> str:
     """Stable identity of an issue for one environment/cluster (priority, counts and dates excluded)."""
+    kind, value = issue_identity(item)
+    if kind == "query shape":
+        identity = "queryshape:" + value
+    elif kind == "error":
+        identity = "error:" + value.lower()
+    else:  # same identity as before the hash/error rule, so existing tickets keep their label
+        return legacy_fingerprint(item, environment, cluster)
+    raw = f"{environment}|{cluster.lower()}|{identity}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def legacy_fingerprint(item: dict, environment: str, cluster: str) -> str:
+    """Fingerprint used before query-hash/error identities; still searched so old tickets are found."""
     if item.get("key"):
         identity = "key:" + re.sub(r"[^a-z0-9.$_-]+", "-", item["key"].lower()).strip("-")
     else:
@@ -392,6 +457,8 @@ def collect_findings(store, layout: Layout, log_date: str, s: dict) -> tuple[lis
     merged: dict[str, dict] = {}
     for item in findings:
         item["fingerprint"] = fingerprint(item, s["environment"], s["cluster"])
+        item["legacy_fingerprint"] = legacy_fingerprint(item, s["environment"], s["cluster"])
+        item["identity"] = "{} {}".format(*issue_identity(item))[:160]
         prev = merged.get(item["fingerprint"])
         if prev is None:
             merged[item["fingerprint"]] = item
@@ -494,11 +561,9 @@ class JiraClient:
             raise RuntimeError("JIRA_MODE=create needs jira_email+jira_api_token (Cloud) or jira_pat (Data Center) "
                                "in the notification secret")
 
-    def find(self, project: str, fp: str, scope: str) -> str | None:
-        jql = f'project = "{project}" AND labels = "{LABEL_PREFIX}{fp}"'
-        if scope == "open":
-            jql += " AND statusCategory != Done"
-        query = urllib.parse.urlencode({"jql": jql, "maxResults": 1, "fields": "key,status"})
+    def _search(self, jql: str, max_results: int) -> list[dict]:
+        query = urllib.parse.urlencode({"jql": jql, "maxResults": max_results,
+                                        "fields": "status,resolution,created"})
         paths = (["/rest/api/3/search/jql", "/rest/api/2/search"] if self.cloud else ["/rest/api/2/search"])
         for path in paths:
             status, body = self.http("GET", f"{self.base}{path}?{query}", self.headers, None, self.timeout)
@@ -506,9 +571,23 @@ class JiraClient:
                 continue
             if status != 200 or not isinstance(body, dict):
                 raise RuntimeError(f"Jira search failed status={status}")
-            issues = body.get("issues") or []
-            return issues[0].get("key") if issues else None
-        return None
+            return [_issue_state(i) for i in body.get("issues") or [] if isinstance(i, dict) and i.get("key")]
+        return []
+
+    def find(self, project: str, fingerprints: list[str]) -> dict | None:
+        """Most recent ticket the agent created for this issue, whatever its status (open, done, ignored)."""
+        labels = ", ".join(f'"{LABEL_PREFIX}{fp}"' for fp in dict.fromkeys(f for f in fingerprints if f))
+        jql = (f'project = "{project}" AND labels = "{AGENT_LABEL}" AND labels in ({labels}) '
+               "ORDER BY created DESC")
+        issues = self._search(jql, 1)
+        return issues[0] if issues else None
+
+    def states(self, keys: list[str]) -> dict[str, dict]:
+        """Current status/resolution of known tickets (used to refresh the ledger before the summary)."""
+        keys = [k for k in dict.fromkeys(keys) if re.fullmatch(r"[A-Z][A-Z0-9_]*-\d+", k or "")][:100]
+        if not keys:
+            return {}
+        return {i["key"]: i for i in self._search(f"key in ({', '.join(keys)})", len(keys))}
 
     def create(self, fields: dict) -> str:
         status, body = self.http("POST", f"{self.base}/rest/api/2/issue", self.headers, {"fields": fields}, self.timeout)
@@ -518,15 +597,39 @@ class JiraClient:
         return body["key"]
 
     def comment(self, key: str, text: str) -> None:
-        self.http("POST", f"{self.base}/rest/api/2/issue/{key}/comment", self.headers, {"body": text[:30000]},
-                  self.timeout)
+        status, _ = self.http("POST", f"{self.base}/rest/api/2/issue/{key}/comment", self.headers,
+                              {"body": text[:30000]}, self.timeout)
+        if status not in (200, 201):
+            raise RuntimeError(f"Jira comment failed status={status}")
+
+
+def _issue_state(issue: dict) -> dict:
+    fields = issue.get("fields") or {}
+    status = fields.get("status") or {}
+    return {"key": issue["key"], "status": str(status.get("name") or ""),
+            "done": (status.get("statusCategory") or {}).get("key") == "done",
+            "resolution": str((fields.get("resolution") or {}).get("name") or ""),
+            "created": str(fields.get("created") or "")[:10]}
+
+
+def _is_ignored(state: dict, ignored: list[str]) -> bool:
+    """Closed with an "ignored" resolution (or moved to an "Ignored" status)."""
+    names = {state.get("resolution", "").lower(), state.get("status", "").lower()} - {""}
+    return bool(state.get("done") or state.get("resolution")) and bool(names & set(ignored))
+
+
+def _age(since: str | None, day: str) -> int | None:
+    try:
+        return (date.fromisoformat(day) - date.fromisoformat(str(since)[:10])).days
+    except (TypeError, ValueError):
+        return None
 
 
 def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> dict:
     mode, j = s["jira_mode"], s["jira"]
     book = ledger.setdefault("jira", {})
     out = {"mode": mode, "priorities": s["jira_priorities"], "candidates": len(items), "created": [],
-           "existing": [], "exported": [], "skipped": [], "errors": []}
+           "existing": [], "ignored": [], "commented": [], "exported": [], "skipped": [], "errors": []}
     if mode == "off":
         return out
     if len(items) > j["max_issues"]:
@@ -536,7 +639,11 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
     if mode == "json":
         updates = []
         for item in items:
-            entry = book.get(item["fingerprint"])
+            entry = _ledger_entry(book, item)
+            if entry and entry.get("status") == "ignored":  # learnt from Jira in an earlier create run
+                entry["last_seen"] = log_date
+                out["ignored"].append(_ignored_out(item, entry))
+                continue
             if entry:
                 entry["last_seen"] = log_date
                 out["existing"].append({"fingerprint": item["fingerprint"], "key": entry.get("key"),
@@ -553,32 +660,184 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
     client = JiraClient(s, secrets, http)
     for item in items:
         fp = item["fingerprint"]
-        try:
-            existing = client.find(j["project_key"], fp, j["dedupe_scope"])
+        try:  # previous tickets of the agent for this issue (new and pre-hash fingerprints, any status)
+            found = client.find(j["project_key"], [fp, item.get("legacy_fingerprint")])
         except Exception as exc:  # never create blindly when de-duplication is unavailable
             out["errors"].append({"fingerprint": fp, "error": str(exc)[:300]})
             continue
-        if existing:
-            book.setdefault(fp, {"first_seen": log_date})
-            book[fp].update({"key": existing, "last_seen": log_date})
-            out["existing"].append({"fingerprint": fp, "key": existing, "source": "jira"})
-            if j["comment_on_existing"] and book[fp].get("commented_for") != log_date:
-                try:
-                    client.comment(existing, f"Still observed on {log_date} ({s['environment']}, {s['cluster']}). "
-                                             f"Evidence: {item['evidence'][:1500]}")
-                    book[fp]["commented_for"] = log_date
-                except Exception as exc:
-                    out["errors"].append({"fingerprint": fp, "error": "comment: " + str(exc)[:200]})
-            continue
+        if found:
+            entry = _ledger_entry(book, item) or {"first_seen": log_date}
+            book[fp] = entry
+            entry.update({"key": found["key"], "last_seen": log_date, "finding": item["finding"][:200],
+                          "identity": item.get("identity", ""), "resolution": found["resolution"]})
+            if _is_ignored(found, j["ignored_resolutions"]):
+                entry["status"] = "ignored"
+                out["ignored"].append(_ignored_out(item, entry))
+                continue
+            entry["status"] = "done" if found["done"] else "open"
+            if found["done"] and j["dedupe_scope"] == "open":
+                pass  # fixed/closed (not ignored) and seen again: open a new ticket below
+            else:
+                out["existing"].append({"fingerprint": fp, "key": found["key"], "status": found["status"],
+                                        "source": "jira"})
+                if not found["done"]:
+                    _still_present(client, item, entry, found, s, log_date, out)
+                continue
         try:
             key = client.create(jira_fields(item, s, log_date, links))
         except Exception as exc:
             out["errors"].append({"fingerprint": fp, "error": str(exc)[:500]})
             continue
         book[fp] = {"key": key, "first_seen": log_date, "last_seen": log_date, "created_at": today,
-                    "finding": item["finding"][:200]}
+                    "status": "open", "finding": item["finding"][:200], "identity": item.get("identity", "")}
         out["created"].append({"fingerprint": fp, "key": key, "url": f"{j['base_url']}/browse/{key}"})
     return out
+
+
+def _ledger_entry(book: dict, item: dict) -> dict | None:
+    """Ledger entry of an issue; an entry stored under the pre-hash fingerprint is moved to the new one."""
+    fp, legacy = item["fingerprint"], item.get("legacy_fingerprint")
+    if fp not in book and legacy and legacy != fp and legacy in book:
+        book[fp] = book.pop(legacy)
+    return book.get(fp)
+
+
+def _ignored_out(item: dict, entry: dict) -> dict:
+    return {"fingerprint": item["fingerprint"], "key": entry.get("key"), "finding": item["finding"],
+            "identity": item.get("identity", ""), "resolution": entry.get("resolution", "")}
+
+
+def _still_present(client, item, entry, found, s, log_date, out) -> None:
+    """Comment on an open ticket once every ``comment_every_days`` days while the issue is still observed."""
+    every = s["jira"]["comment_every_days"]
+    since = entry.get("last_comment") or entry.get("commented_for") or found.get("created") or entry.get("first_seen")
+    age = _age(since, log_date)
+    if every <= 0 or age is None or age < every:
+        return
+    try:
+        client.comment(found["key"], f"Still present on {log_date} ({s['environment']}, {s['cluster']}), "
+                                     f"{age} day(s) after {since}: {item['finding']}. "
+                                     f"Evidence: {item['evidence'][:1500]}")
+    except Exception as exc:
+        out["errors"].append({"fingerprint": item["fingerprint"], "error": "comment: " + str(exc)[:200]})
+        return
+    entry["last_comment"] = log_date
+    out["commented"].append({"fingerprint": item["fingerprint"], "key": found["key"]})
+
+
+# --------------------------------------------------------------------------- cluster summary (ignored in Jira)
+def _ignored_sentence(entries: list[dict]) -> str:
+    parts = []
+    for e in entries:
+        finding = e.get("finding") or e.get("identity") or "issue"
+        finding = finding if len(finding) <= 90 else finding[:87].rstrip() + "..."
+        parts.append(f"{finding} ({e.get('key')})")
+    return f"{IGNORED_MARKER} _Skipped, closed as Ignored in Jira: {'; '.join(parts)}._"
+
+
+def _section_anchor(lines: list[str]) -> int:
+    """Line after the ``Prioritized findings`` table (end of document when there is none)."""
+    for idx, line in enumerate(lines):
+        h = _HEADING.match(line)
+        if h and "prioritized findings" in h.group(2).lower():
+            j = idx + 1
+            while j < len(lines) and not ("|" in lines[j] or _HEADING.match(lines[j])):
+                j += 1
+            while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                j += 1
+            return j
+    return len(lines)
+
+
+def rewrite_ignored(markdown: str, ignored_fps: set[str], sentence: str, s: dict) -> str:
+    """Drop the rows/sections of issues ignored in Jira and leave one sentence in their place."""
+    lines = [ln for ln in (markdown or "").splitlines() if not ln.lstrip().startswith(IGNORED_MARKER)]
+    drop: set[int] = set()
+    anchor, tables = None, {}
+    for item in parse_findings("\n".join(lines), "cluster-summary"):
+        if fingerprint(item, s["environment"], s["cluster"]) not in ignored_fps or "lines" not in item:
+            continue
+        drop.update(range(*item["lines"]))
+        if "table" in item:
+            tables[item["table"]] = True
+            anchor = item["table"][1] if anchor is None else anchor
+        elif anchor is None:
+            anchor = item["lines"][0]
+    for start, end in tables:  # a table left without rows loses its header too
+        if all(r in drop for r in range(start + 2, end)):
+            drop.update((start, start + 1))
+    if anchor is None:
+        anchor = _section_anchor(lines)
+    out = []
+    for idx, line in enumerate(lines + [""]):
+        if idx == anchor:
+            out += ["", sentence, ""]
+        if idx < len(lines) and idx not in drop:
+            out.append(line)
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n")
+    return text + ("\n" if (markdown or "").endswith("\n") else "")
+
+
+def mark_ignored_in_summaries(store, layout: Layout, log_date: str, s: dict, ledger: dict) -> list[str]:
+    """Rewrite the cluster summaries of the day for every issue seen today whose ticket was ignored."""
+    book = ledger.get("jira") or {}
+    ignored = {fp: e for fp, e in book.items() if e.get("status") == "ignored" and e.get("last_seen") == log_date}
+    if not ignored:
+        return []
+    sentence = _ignored_sentence(sorted(ignored.values(), key=lambda e: str(e.get("key"))))
+    updated = []
+    for name in (SUMMARY_FILE, NODE_REPORTS_SUMMARY_FILE):
+        key = layout.cluster_report(log_date, name)
+        if not store.exists(key):
+            continue
+        text = store.get_text(key)
+        new = rewrite_ignored(text, set(ignored), sentence, s)
+        if new != text:
+            store.put_text(key, new, "text/markdown; charset=utf-8")
+            updated.append(name)
+    return updated
+
+
+def ignored_instructions(config: dict, store, http=None, secrets: dict | None = None) -> str:
+    """Prompt addition for the cluster summary: issues whose ticket was closed as Ignored stay one sentence.
+
+    In ``create`` mode the status of the tickets in the ledger is refreshed from Jira first (best effort),
+    so a ticket ignored since the last run is already known when the summary is generated.
+    """
+    try:
+        s = settings(config)
+        if s["jira_mode"] == "off":
+            return ""
+        layout = Layout.from_config(config)
+        lkey = ledger_key(layout, s)
+        ledger = _read_json(store, lkey) or {}
+        book = ledger.get("jira") or {}
+        recent = sorted((e for e in book.values() if e.get("key")), key=lambda e: str(e.get("last_seen")),
+                        reverse=True)[:100]
+        if s["jira_mode"] == "create" and recent:
+            try:
+                secrets = load_secrets(config) if secrets is None else secrets
+                states = JiraClient(s, secrets, http).states([e["key"] for e in recent])
+                for e in recent:
+                    if st := states.get(e["key"]):
+                        e["resolution"] = st["resolution"]
+                        e["status"] = ("ignored" if _is_ignored(st, s["jira"]["ignored_resolutions"])
+                                       else "done" if st["done"] else "open")
+                if states:
+                    store.put_text(lkey, json.dumps(ledger, indent=2, sort_keys=True), "application/json")
+            except Exception as exc:  # the summary must never depend on Jira availability
+                logger.warning("Jira status refresh skipped error_type=%s", type(exc).__name__)
+        ignored = [e for e in recent if e.get("status") == "ignored"][:30]
+        if not ignored:
+            return ""
+        listed = "; ".join(f"{e.get('identity') or e.get('finding', '')[:120]} ({e['key']})" for e in ignored)
+        return (" JIRA IGNORED: the team closed these issues as Ignored in Jira: " + listed + ". If you observe "
+                "one of them, do not analyse it anywhere (no executive-summary bullet, no dedicated section, no "
+                "recommendation); keep only its single row in `## Prioritized findings` with its usual Key. That "
+                "row is replaced after generation by one sentence saying the issue was skipped.")
+    except Exception as exc:
+        logger.warning("Ignored-ticket instructions skipped error_type=%s", type(exc).__name__)
+        return ""
 
 
 # --------------------------------------------------------------------------- Slack
@@ -706,14 +965,21 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
             logger.exception("Notification channel %s failed", name)
             result[name] = {"mode": s[f"{name}_mode"], "errors": [{"error": str(exc)[:500]}]}
         errors += result[name].get("errors") or []
+    if (result.get("jira") or {}).get("ignored"):
+        try:
+            result["summaries_marked_ignored"] = mark_ignored_in_summaries(store, layout, log_date, s, ledger)
+        except Exception as exc:
+            logger.exception("Marking ignored Jira issues in the cluster summary failed")
+            errors.append({"error": "ignored summary: " + str(exc)[:300]})
     ledger["updated_at"] = result["generated_at"]
     store.put_text(lkey, json.dumps(ledger, indent=2, sort_keys=True), "application/json")
     result["ledger"] = store.uri(lkey)
     result["status"] = "partial" if errors else "ok"
     result["uri"] = store.put_text(layout.cluster_report(log_date, RESULT_FILE), json.dumps(result, indent=2),
                                    "application/json")
-    logger.info("Notifications env=%s jira=%s created=%d existing=%d exported=%d slack=%s sent=%s errors=%d",
-                s["environment"], s["jira_mode"], len(result["jira"].get("created", [])),
-                len(result["jira"].get("existing", [])), len(result["jira"].get("exported", [])),
+    logger.info("Notifications env=%s jira=%s created=%d existing=%d ignored=%d exported=%d slack=%s sent=%s "
+                "errors=%d", s["environment"], s["jira_mode"], len(result["jira"].get("created", [])),
+                len(result["jira"].get("existing", [])), len(result["jira"].get("ignored", [])),
+                len(result["jira"].get("exported", [])),
                 s["slack_mode"], result["slack"].get("sent"), len(errors))
     return result

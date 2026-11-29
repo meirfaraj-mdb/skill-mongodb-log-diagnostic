@@ -23,12 +23,16 @@ machine-readable `## Prioritized findings` table with a stable `Key` column. The
 
 ## "Only if not yet created"
 - Each finding gets a fingerprint built from the environment, the cluster, and the issue identity.
-- Issue identity is the table `Key`. Without a `Key`, it is the category plus namespaces, query hashes and error codes. Counts, dates and priority are not part of it.
-- Every Jira issue carries the label `mldiag-<fingerprint>` (plus `mldiag-env-<env>`).
-- `create` mode runs `project = KEY AND labels = "mldiag-<fp>"` (plus `AND statusCategory != Done` when `JIRA_DEDUPE_SCOPE=open`) before creating anything. If that search fails, nothing is created.
-- A ledger at `<prefix>/notifications/<env>/<cluster>/ledger.json` keeps `json` mode from exporting the same issue again.
+- Issue identity, in order: the **query shape hash** (query findings), the **error** code/name (repeating errors, `E11000` = `DuplicateKey`), then the table `Key`, then category plus namespaces. Counts, dates, priority and wording are not part of it, so a reworded `Key` does not open a second ticket.
+- Every Jira issue carries the labels `mongodb-log-diagnostic`, `mldiag-<fingerprint>` and `mldiag-env-<env>`.
+- `create` mode searches the agent's previous tickets before creating anything, whatever their status: `project = KEY AND labels = "mongodb-log-diagnostic" AND labels in ("mldiag-<fp>", "mldiag-<pre-hash fp>") ORDER BY created DESC`. The pre-hash fingerprint keeps tickets created by older versions. If the search fails, nothing is created.
+- Most recent ticket found:
+  - **open**: no new ticket; while the issue is still present, a "still present" comment is added every `JIRA_COMMENT_EVERY_DAYS` days (default 10, `0` disables), counted from the last comment or the ticket creation.
+  - **closed as Ignored** (`JIRA_IGNORED_RESOLUTIONS`, default `Ignored`): never re-created. Its row is removed from the cluster summary and replaced by one sentence, `Skipped, closed as Ignored in Jira: <finding> (<KEY>).` Before the next summary is generated, the ledger statuses are refreshed from Jira and the model is told to keep those issues out of its analysis.
+  - **closed otherwise**: a new ticket with `JIRA_DEDUPE_SCOPE=open` (default, regression), none with `all`.
+- A ledger at `<prefix>/notifications/<env>/<cluster>/ledger.json` keeps `json` mode from exporting the same issue again and remembers ignored tickets and the last comment date.
 - The same ledger stops Slack from re-sending an item for the same day, or within `SLACK_REPEAT_AFTER_DAYS`.
-- Optional: `JIRA_COMMENT_ON_EXISTING=true` adds one "still observed" comment per day to the existing ticket.
+- Legacy: `JIRA_COMMENT_ON_EXISTING=true` comments every day.
 
 ## Credentials
 Notification credentials live in a separate secret (`NOTIFICATION_SECRET_ID`, on AWS Secrets Manager or GCP

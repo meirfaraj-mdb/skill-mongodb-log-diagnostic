@@ -2,6 +2,7 @@
 import json
 import sys
 import unittest
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,7 +129,9 @@ class JiraModesTest(unittest.TestCase):
         self.assertEqual(out2["jira"]["created"], [])
         self.assertEqual(out2["jira"]["existing"][0]["key"], "OPS-1")
         self.assertEqual(len(http.created), 1)
-        self.assertTrue(any("statusCategory" in u for _, u in http.calls))
+        searches = [urllib.parse.unquote_plus(u) for _, u in http.calls if "search" in u]
+        self.assertTrue(all('labels = "mongodb-log-diagnostic"' in u and "statusCategory" not in u
+                            for u in searches))
 
     def test_search_failure_never_creates(self):
         store = base_store()
@@ -144,6 +147,146 @@ class JiraModesTest(unittest.TestCase):
         out = n.run(cfg(jira_mode="create", jira_base_url="https://j.example.com"), DAY, store=base_store(),
                     http=FakeJira(), secrets={})
         self.assertIn("jira_email", out["jira"]["errors"][0]["error"])
+
+
+class JiraWorld:
+    """Jira fake with status/resolution/created, label search, key search and comments."""
+    def __init__(self):
+        self.issues, self.comments, self.created = [], [], []
+
+    def add(self, labels, status="Open", category="new", resolution=None, created="2026-10-01"):
+        key = f"OPS-{len(self.issues) + 1}"
+        self.issues.append({"key": key, "labels": set(labels), "fields": {
+            "status": {"name": status, "statusCategory": {"key": category}},
+            "resolution": {"name": resolution} if resolution else None, "created": created + "T10:00:00.000+0000"}})
+        return key
+
+    def __call__(self, method, url, headers, body, timeout):
+        if "search" in url:
+            jql = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["jql"][0]
+            if jql.startswith("key in"):
+                keys = set(jql[jql.index("(") + 1:jql.index(")")].replace(" ", "").split(","))
+                hits = [i for i in self.issues if i["key"] in keys]
+            else:
+                wanted = set(jql.split("labels in (")[1].split(")")[0].replace('"', "").replace(" ", "").split(","))
+                hits = [i for i in reversed(self.issues) if "mongodb-log-diagnostic" in i["labels"]
+                        and i["labels"] & wanted]
+            return 200, {"issues": [{"key": i["key"], "fields": i["fields"]} for i in hits]}
+        if url.endswith("/comment"):
+            self.comments.append((url.split("/issue/")[1].split("/")[0], body["body"]))
+            return 201, {"id": "1"}
+        if url.endswith("/rest/api/2/issue"):
+            self.created.append(body["fields"])
+            return 201, {"key": self.add(body["fields"]["labels"], created=DAY)}
+        return 404, {}
+
+
+CREATE = dict(jira_mode="create", jira_base_url="https://acme.atlassian.net")
+SECRETS = {"jira_email": "bot@acme.com", "jira_api_token": "t"}
+
+
+def p0_label(summary=SUMMARY):
+    item = next(f for f in n.parse_findings(summary, "x") if f["priority"] == "P0")
+    return "mldiag-" + n.fingerprint(item, "production", "Cluster0")
+
+
+class JiraIdentityTest(unittest.TestCase):
+    def test_query_hash_wins_over_reworded_key(self):
+        a = {"key": "collscan-shop.orders-abcdef12", "finding": "COLLSCAN on `shop.orders`", "evidence": ""}
+        b = {"key": "unindexed-orders-query", "finding": "Slow query shape ABCDEF12 on orders", "evidence": "x"}
+        self.assertEqual(n.issue_identity(a), ("query shape", "abcdef12"))
+        self.assertEqual(n.fingerprint(a, "production", "C"), n.fingerprint(b, "production", "C"))
+
+    def test_repeating_error_is_the_identity(self):
+        a = {"key": "auth-failures", "finding": "Repeated authentication failures", "evidence": "310 AuthenticationFailed"}
+        b = {"key": "login-errors-app1", "finding": "Clients fail to log in", "evidence": "AuthenticationFailed x 12"}
+        self.assertEqual(n.issue_identity(a), ("error", "AuthenticationFailed"))
+        self.assertEqual(n.fingerprint(a, "production", "C"), n.fingerprint(b, "production", "C"))
+        dup1 = {"finding": "Duplicate key errors", "evidence": "E11000 on inserts"}
+        dup2 = {"finding": "DuplicateKey on inserts", "evidence": "40"}
+        self.assertEqual(n.fingerprint(dup1, "production", "C"), n.fingerprint(dup2, "production", "C"))
+
+    def test_counts_are_not_hashes(self):
+        item = {"key": "", "finding": "Replication lag", "evidence": "12345678 ms behind, hash deadbeef"}
+        self.assertEqual(n.issue_identity(item), ("query shape", "deadbeef"))
+        self.assertEqual(n.issue_identity({"finding": "Replication lag", "evidence": "12345678 ms"})[0], "issue")
+
+
+class JiraLifecycleTest(unittest.TestCase):
+    def test_ignored_ticket_is_not_recreated_and_summary_keeps_one_sentence(self):
+        jira, store = JiraWorld(), base_store()
+        key = jira.add(["mongodb-log-diagnostic", p0_label()], status="Closed", category="done", resolution="Ignored")
+        out = n.run(cfg(**CREATE), DAY, store=store, http=jira, secrets=SECRETS)
+        self.assertEqual(jira.created, [])
+        self.assertEqual(out["jira"]["ignored"][0]["key"], key)
+        summary = store.items[LAYOUT.cluster_report(DAY, "cluster-summary.md")]
+        self.assertNotIn("| P0 |", summary)
+        self.assertIn("Repeated authentication failures", summary)  # other rows untouched
+        note = [ln for ln in summary.splitlines() if n.IGNORED_MARKER in ln]
+        self.assertEqual(len(note), 1)
+        self.assertIn(f"({key})", note[0])
+        self.assertLess(len(note[0]), 250)  # one short sentence, no analysis
+        self.assertEqual(summary.count("Skipped, closed as Ignored in Jira"), 1)
+        again = n.run(cfg(**CREATE), DAY, store=store, http=jira, secrets=SECRETS)  # idempotent re-run
+        self.assertEqual(store.items[LAYOUT.cluster_report(DAY, "cluster-summary.md")], summary)
+        self.assertEqual(again["jira"]["created"], [])
+
+    def test_closed_fixed_ticket_reopens_only_with_open_scope(self):
+        jira = JiraWorld()
+        jira.add(["mongodb-log-diagnostic", p0_label()], status="Done", category="done", resolution="Fixed")
+        n.run(cfg(**CREATE, jira_dedupe_scope="all"), DAY, store=base_store(), http=jira, secrets=SECRETS)
+        self.assertEqual(jira.created, [])
+        n.run(cfg(**CREATE), DAY, store=base_store(), http=jira, secrets=SECRETS)
+        self.assertEqual(len(jira.created), 1)
+
+    def test_still_present_comment_every_10_days(self):
+        jira, store = JiraWorld(), base_store()
+        key = jira.add(["mongodb-log-diagnostic", p0_label()], created="2026-10-25")  # 8 days before DAY
+        n.run(cfg(**CREATE), DAY, store=store, http=jira, secrets=SECRETS)
+        self.assertEqual(jira.comments, [])
+        for day, expected in (("2026-11-04", 1), ("2026-11-05", 1), ("2026-11-13", 1), ("2026-11-14", 2)):
+            store.items[LAYOUT.cluster_report(day, "cluster-summary.md")] = SUMMARY
+            n.run(cfg(**CREATE), day, store=store, http=jira, secrets=SECRETS)
+            self.assertEqual(len(jira.comments), expected, day)
+        self.assertEqual(jira.comments[0][0], key)
+        self.assertIn("Still present on 2026-11-04", jira.comments[0][1])
+        self.assertEqual(jira.created, [])
+
+    def test_ticket_from_pre_hash_fingerprint_is_found(self):
+        jira = JiraWorld()
+        item = next(f for f in n.parse_findings(SUMMARY, "x") if f["priority"] == "P0")
+        legacy = "mldiag-" + n.legacy_fingerprint(item, "production", "Cluster0")
+        self.assertNotEqual(legacy, p0_label())
+        key = jira.add(["mongodb-log-diagnostic", legacy])
+        out = n.run(cfg(**CREATE), DAY, store=base_store(), http=jira, secrets=SECRETS)
+        self.assertEqual(jira.created, [])
+        self.assertEqual(out["jira"]["existing"][0]["key"], key)
+
+    def test_prompt_lists_tickets_ignored_since_last_run(self):
+        jira, store = JiraWorld(), base_store()
+        n.run(cfg(**CREATE), DAY, store=store, http=jira, secrets=SECRETS)  # creates OPS-1
+        self.assertEqual(n.ignored_instructions(cfg(**CREATE), store, http=jira, secrets=SECRETS), "")
+        jira.issues[0]["fields"].update({"status": {"name": "Closed", "statusCategory": {"key": "done"}},
+                                         "resolution": {"name": "Ignored"}})
+        text = n.ignored_instructions(cfg(**CREATE), store, http=jira, secrets=SECRETS)
+        self.assertIn("JIRA IGNORED", text)
+        self.assertIn("query shape abcdef12 (OPS-1)", text)
+        self.assertEqual(n.ignored_instructions(cfg(**CREATE), store, http=lambda *a: (500, {}), secrets=SECRETS),
+                         text)  # Jira down: ledger knowledge is reused, never raises
+
+
+class IgnoredPromptTest(unittest.TestCase):
+    def test_cluster_summary_prompt_gets_ignored_issues(self):
+        from agent import report_stage
+        store = base_store()
+        conf = cfg(jira_mode="json")
+        self.assertNotIn("JIRA IGNORED", report_stage._notification_instructions(conf, store))
+        store.items[n.ledger_key(LAYOUT, n.settings(conf))] = json.dumps({"jira": {"abc123abc123": {
+            "key": "OPS-7", "status": "ignored", "identity": "query shape abcdef12", "last_seen": "2026-10-30"}}})
+        text = report_stage._notification_instructions(conf, store)
+        self.assertIn(n.TABLE_INSTRUCTIONS, text)
+        self.assertIn("query shape abcdef12 (OPS-7)", text)
+        self.assertEqual(report_stage._notification_instructions(cfg(), store), "")  # notifications off
 
 
 class SlackModesTest(unittest.TestCase):
