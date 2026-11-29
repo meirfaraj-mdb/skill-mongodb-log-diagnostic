@@ -36,6 +36,11 @@ Usage: samples/macos-local-atlas-folder-test.sh [options]
                          saved in the profile are still asked. Jira create / Slack send run
                          without a new confirmation only if the profile already has that mode.
   --list-profiles        list saved profiles and exit
+  --copy-profile BASE NAME
+                         create profile NAME from the saved answers of profile BASE, then exit.
+                         Asks whether to copy BASE's saved secrets too (default no) and before
+                         replacing an existing NAME (default no). Then run --profile NAME to
+                         review or change the copied answers.
   --delete-profile NAME  delete profile NAME and its saved secrets, then exit
   -h, --help             show this help
 
@@ -255,6 +260,91 @@ for name in names:
     secrets = "yes" if os.path.exists(os.path.join(directory, name + ".secrets.json")) else "no"
     print(f"{name:<20} secrets={secrets:<3} updated={updated}  {detail}")
 PYLIST
+}
+
+profile_copy() {  # profile_copy BASE NAME: NAME.json (and, if confirmed, NAME.secrets.json) from BASE
+  local base="$1" name="$2" answer copy_secrets=no base_file base_secrets
+  _profile_valid_name "$base" || die "Invalid profile name '$base': use letters, digits, '.', '_' or '-' (max 64)."
+  profile_select "$name"
+  [[ "$base" != "$name" ]] || die "--copy-profile: BASE and NAME must be different profiles."
+  base_file="$LOCALSAMPLE_PROFILES_DIR/$base.json"
+  base_secrets="$LOCALSAMPLE_PROFILES_DIR/$base.secrets.json"
+  [[ -f "$base_file" ]] || die "No profile named '$base' in $LOCALSAMPLE_PROFILES_DIR."
+  if [[ -e "$PROFILE_FILE" || -e "$PROFILE_SECRETS_FILE" ]]; then
+    read -r -p "Profile $name already exists. Replace it (and its saved secrets) with a copy of $base? (yes/no) [no]: " answer
+    answer="${answer:-no}"; yes_no answer "Replace profile"
+    [[ "$answer" == yes ]] || { printf 'Profile %s left unchanged.\n' "$name"; return 0; }
+  fi
+  if [[ -f "$base_secrets" ]]; then
+    printf 'Profile %s has saved secrets (Atlas private key, API keys, URI template, Jira/Slack tokens).\n' "$base"
+    read -r -p "Copy them to $name too? They stay plain text, mode 0600. (yes/no) [no]: " copy_secrets
+    copy_secrets="${copy_secrets:-no}"; yes_no copy_secrets "Copy secrets"
+  fi
+  PROFILE_ALLOWED="$PROFILE_VALUE_KEYS" PROFILE_SECRETS_ALLOWED="$PROFILE_SECRET_KEYS" \
+    PROFILE_COPY_SECRETS="$copy_secrets" PROFILE_COPY_NAME="$name" PROFILE_COPY_BASE="$base" \
+    python3 - "$LOCALSAMPLE_PROFILES_DIR" "$base_file" "$base_secrets" "$PROFILE_FILE" "$PROFILE_SECRETS_FILE" <<'PYCOPY'
+import json, os, re, stat, sys, tempfile
+from datetime import datetime, timezone
+directory, src, src_secrets, dst, dst_secrets = sys.argv[1:]
+env = os.environ
+info = os.lstat(directory)
+if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+    sys.exit(f"Refusing to use {directory}: not a directory owned by you")
+os.chmod(directory, 0o700)
+
+def load(path, section, allowed, secret):  # same checks as _profile_dump
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        sys.exit(f"Refusing to read {path}: not a regular file")
+    if info.st_uid != os.getuid():
+        sys.exit(f"Refusing to read {path}: owned by another user")
+    if secret and info.st_mode & 0o077:
+        sys.exit(f"Refusing to read {path}: readable by others. Run: chmod 600 '{path}'")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Cannot read {path}: {exc.__class__.__name__}")
+    values = data.get(section) if isinstance(data, dict) else None
+    if not isinstance(values, dict):
+        sys.exit(f"Cannot read {path}: no '{section}' object")
+    return {k: v for k, v in values.items()
+            if k in allowed and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", k) and isinstance(v, str)
+            and "\0" not in v}
+
+def write(target, section, values):
+    if os.path.lexists(target) and (os.path.islink(target) or not os.path.isfile(target)):
+        sys.exit(f"Refusing to replace a symlink or non-file: {target}")
+    fd, tmp = tempfile.mkstemp(prefix=".profile-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"profile": env["PROFILE_COPY_NAME"], "version": 1,
+                       "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                       section: dict(sorted(values.items()))}, handle, indent=2)
+            handle.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+values = load(src, "values", set(env["PROFILE_ALLOWED"].split()), False)
+secrets = {}
+if env["PROFILE_COPY_SECRETS"] == "yes" and os.path.lexists(src_secrets):
+    secrets = load(src_secrets, "secrets", set(env["PROFILE_SECRETS_ALLOWED"].split()), True)
+write(dst, "values", values)
+message = f"Copied profile {env['PROFILE_COPY_BASE']} to {dst} (mode 0600, {len(values)} answer{'s' if len(values) != 1 else ''})"
+if secrets:
+    write(dst_secrets, "secrets", secrets)
+    message += f"; secrets ({', '.join(sorted(secrets))}) in {dst_secrets} (mode 0600, plain text)"
+elif os.path.lexists(dst_secrets):
+    if os.path.islink(dst_secrets) or not os.path.isfile(dst_secrets):
+        sys.exit(f"Refusing to remove a symlink or non-file: {dst_secrets}")
+    os.unlink(dst_secrets)  # replaced profile: never keep the old NAME secrets next to BASE answers
+    message += f"; removed the old secrets {dst_secrets}"
+print(message + ".")
+PYCOPY
+  printf 'Review or change it with: --profile %s\n' "$name"
 }
 
 profile_delete() {  # profile_delete NAME

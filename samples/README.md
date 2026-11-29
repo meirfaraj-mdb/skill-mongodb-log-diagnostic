@@ -12,6 +12,7 @@ Vertex, AWS and GCP test scripts, `local-atlas-storage.sh` and `restore-vendored
 ./samples/macos-local-atlas-folder-test.sh --profile prod         # answers from profile "prod"
 ./samples/macos-local-atlas-folder-test.sh --profile prod --yes   # replay "prod" without questions
 ./samples/macos-local-atlas-folder-test.sh --list-profiles
+./samples/macos-local-atlas-folder-test.sh --copy-profile prod staging   # new "staging" from "prod"
 ./samples/macos-local-atlas-folder-test.sh --delete-profile prod
 ```
 
@@ -148,6 +149,16 @@ temporary 0600 file in the format of `secret.notifications.example.json`.
    without a new confirmation only when the profile already has that mode (it was confirmed when it
    was saved). Without `--yes`, real Jira/Slack calls are always confirmed again. `--yes` does not
    change the profile.
+4. **`--copy-profile BASE NAME`** creates profile `NAME` from the saved answers of profile `BASE`,
+   then exits. Use it to start a new environment from an existing one, for example
+   `--copy-profile prod staging`, then run `--profile staging` and change only the answers that
+   differ (cluster, prefix, Jira project...).
+   - `Copy them to NAME too?` (default `no`) is asked only when `BASE` has saved secrets. With `no`,
+     the next `--profile NAME` run asks for the secrets.
+   - If `NAME` already exists, the script asks before replacing it (default `no`). A replaced
+     profile never keeps its old secrets: they are replaced by `BASE`'s or removed.
+   - `BASE` is not changed. The same file checks as `--profile` apply (regular files owned by you,
+     secrets file mode 0600).
 
 Files, in `~/.localsample.profiles/` (0700; override with `LOCALSAMPLE_PROFILES_DIR`):
 

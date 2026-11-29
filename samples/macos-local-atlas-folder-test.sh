@@ -2,7 +2,8 @@
 # macOS: Atlas API -> local folder / S3 / GCS -> extraction -> optional reports
 #        -> optional P0 Jira / P1 Slack notifications (each: off | json | create/send).
 # Usage: samples/macos-local-atlas-folder-test.sh [--profile NAME [--yes]] [--list-profiles]
-#        [--delete-profile NAME] [--help]   (profiles: samples/local-atlas-profiles.sh)
+#        [--copy-profile BASE NAME] [--delete-profile NAME] [--help]
+#        (profiles: samples/local-atlas-profiles.sh)
 set -euo pipefail
 umask 077  # credential file contains Atlas API keys
 
@@ -46,6 +47,8 @@ while [[ $# -gt 0 ]]; do
     --profile=*) PROFILE_NAME="${1#--profile=}"; shift ;;
     --yes|-y) ASSUME_YES=yes; shift ;;
     --list-profiles) profile_list; exit 0 ;;
+    --copy-profile) [[ $# -ge 3 && -n "$2" && -n "$3" ]] || die "--copy-profile needs BASE and NAME."
+      profile_copy "$2" "$3"; exit 0 ;;
     --delete-profile) [[ $# -ge 2 ]] || die "--delete-profile needs a name."; profile_delete "$2"; exit 0 ;;
     -h|--help) profile_usage; exit 0 ;;
     *) profile_usage >&2; die "Unknown option: $1" ;;
