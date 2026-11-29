@@ -56,6 +56,10 @@ _ENV_FIELDS = {
     "anthropic_base_url": "ANTHROPIC_BASE_URL",
     "anthropic_stream": "ANTHROPIC_STREAM",
     "vertex_stream": "VERTEX_STREAM", "vertex_timeout_seconds": "VERTEX_TIMEOUT_SECONDS",
+    # Token cost controls (agent/llm.py, agent/llm_batch.py).
+    "prompt_cache": "PROMPT_CACHE", "llm_batch": "LLM_BATCH",
+    "llm_batch_poll_seconds": "LLM_BATCH_POLL_SECONDS", "llm_batch_timeout_seconds": "LLM_BATCH_TIMEOUT_SECONDS",
+    "llm_batch_fallback_sync": "LLM_BATCH_FALLBACK_SYNC", "llm_batch_gcs_uri": "LLM_BATCH_GCS_URI",
 }
 _ENV_FIELDS.update({
     "observability_enabled": "OBSERVABILITY_ENABLED", "deployment_type": "DEPLOYMENT_TYPE",
@@ -81,9 +85,11 @@ _ENV_FIELDS.update({
     "trend_ratio_threshold": "TREND_RATIO_THRESHOLD",
     "query_stats_skip_existing": "QUERY_STATS_SKIP_EXISTING",
     "metrics_skip_existing": "METRICS_SKIP_EXISTING",
+    "report_skip_existing": "REPORT_SKIP_EXISTING",
     "mongodb_server_version": "MONGODB_SERVER_VERSION",
     "query_shape_split_to_nodes": "QUERY_SHAPE_SPLIT_TO_NODES",
     "cluster_summary_source": "CLUSTER_SUMMARY_SOURCE",
+    "cluster_summary_links": "CLUSTER_SUMMARY_LINKS",
 })
 # Per-environment notifications (agent/notifications.py). Tokens/webhooks are NOT here: they live in the
 # separate NOTIFICATION_SECRET_ID secret (or NOTIFICATION_CONFIG_FILE locally).
@@ -96,7 +102,8 @@ _ENV_FIELDS.update({
     "jira_components": "JIRA_COMPONENTS", "jira_parent_key": "JIRA_PARENT_KEY", "jira_epic_key": "JIRA_EPIC_KEY",
     "jira_epic_link_field": "JIRA_EPIC_LINK_FIELD", "jira_priority_map": "JIRA_PRIORITY_MAP",
     "jira_extra_fields": "JIRA_EXTRA_FIELDS", "jira_dedupe_scope": "JIRA_DEDUPE_SCOPE",
-    "jira_comment_on_existing": "JIRA_COMMENT_ON_EXISTING", "jira_max_issues": "JIRA_MAX_ISSUES",
+    "jira_comment_on_existing": "JIRA_COMMENT_ON_EXISTING", "jira_comment_every_days": "JIRA_COMMENT_EVERY_DAYS",
+    "jira_ignored_resolutions": "JIRA_IGNORED_RESOLUTIONS", "jira_max_issues": "JIRA_MAX_ISSUES",
     "jira_summary_template": "JIRA_SUMMARY_TEMPLATE",
     "slack_mode": "SLACK_MODE", "slack_priorities": "SLACK_PRIORITIES", "slack_channel": "SLACK_CHANNEL",
     "slack_mentions": "SLACK_MENTIONS", "slack_repeat_after_days": "SLACK_REPEAT_AFTER_DAYS",
@@ -105,18 +112,22 @@ _ENV_FIELDS.update({
 _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled", "profiler_enabled",
                 "metrics_graphs_enabled", "resource_investigation_enabled", "advisor_appendix_enabled",
                 "concurrency_findings_enabled", "concurrency_graphs_enabled",
-                "query_stats_skip_existing", "metrics_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
-                "jira_comment_on_existing", "anthropic_stream", "vertex_stream"}
+                "query_stats_skip_existing", "metrics_skip_existing", "report_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
+                "cluster_summary_links",
+                "jira_comment_on_existing", "anthropic_stream", "vertex_stream",
+                "prompt_cache", "llm_batch", "llm_batch_fallback_sync"}
 _JSON_FIELDS = {"observability_sources": dict, "atlas_process_ids": dict, "ops_manager_host_ids": dict,
                 "query_plan_requests": list, "metrics_graph_groups": list, "metrics_graph_config": dict,
                 "resource_thresholds": dict, "concurrency_thresholds": dict, "notify_env_overrides": dict, "jira_priority_map": dict,
                 "jira_extra_fields": dict}
 _INT_FIELDS = {"http_timeout_seconds", "max_retries", "slow_ms", "expected_node_count",
-               "report_max_tokens", "report_max_input_chars", "vertex_timeout_seconds"}
+               "report_max_tokens", "report_max_input_chars", "vertex_timeout_seconds",
+               "llm_batch_poll_seconds", "llm_batch_timeout_seconds"}
 _INT_FIELDS.update({"mongodb_timeout_ms", "mongodb_max_time_ms", "observability_max_rows",
                     "index_stats_max_collections", "query_shape_window_hours", "query_stats_max_summaries",
                     "observability_api_max_pages", "trend_increase_pct", "trend_min_abs_increase",
-                    "trend_ratio_threshold", "jira_max_issues", "slack_repeat_after_days", "slack_max_findings"})
+                    "trend_ratio_threshold", "jira_max_issues", "jira_comment_every_days", "slack_repeat_after_days",
+                    "slack_max_findings"})
 _CREDENTIAL_FIELDS = {"atlas_public_key", "atlas_private_key"}
 
 

@@ -1,53 +1,117 @@
-# Offline MongoDB driver CVE candidate refresh
+# MongoDB Log Diagnostic Agent
 
-Copy `scripts/update_offline_driver_cves.py` and `tests/test_update_offline_driver_cves.py` into the matching repository paths. Run from the repository root:
+A modular agent and toolchain for collecting MongoDB Atlas or staged log/diagnostic data, extracting useful signals, analyzing them with a configured model provider, and producing shareable diagnostic reports. The repository separates collection, cloud storage, diagnostic analysis, observability evidence, and deployment adapters into skills and scripts.
+
+> **Documentation note:** This is a replacement draft for the repository-root README. The existing root README contains offline CVE-refresh instructions; preserve those in a dedicated maintenance document before replacing it.
+
+## What the project does
+
+At a high level, a run can:
+
+1. Obtain MongoDB logs from Atlas or use files already staged locally or in cloud storage.
+2. Extract and normalize log/diagnostic evidence using the diagnostic scripts and skills.
+3. Optionally enrich the evidence with Atlas observability data such as performance, index, or resource signals.
+4. Analyze the evidence using the configured model provider.
+5. Save reports and intermediate artifacts to local storage, Google Cloud Storage, or Amazon S3, and optionally send notifications.
+
+The exact pipeline depends on the chosen input mode, provider, and deployment profile. See [Architecture and Agent Specification](architecture_and_agent_spec.md) for the system design and configuration reference, and [Agent Specification](docs/mongodb_log_diagnostic_agent_spec.md) for the narrower GCS-oriented agent contract.
+
+## Choose how to use it
+
+| Goal | Entry point | Notes |
+|---|---|---|
+| Validate locally without a cloud agent/platform | [`samples/macos-local-atlas-folder-test.sh`](samples/macos-local-atlas-folder-test.sh) | `--mode selftest` runs offline checks and does not require Atlas credentials or a deployed agent. |
+| Analyze a local Atlas log folder | [Sample guide](samples/README.md) | Requires the dependencies and credentials appropriate to the selected model/input mode; it is not the same as the offline self-test. |
+| Use files staged in a cloud bucket | [Sample guide](samples/README.md) and [architecture](architecture_and_agent_spec.md) | Configure the cloud provider, storage backend, bucket, and IAM access. |
+| Deploy to GCP Agent Engine with the gateway | [`redeploy_agent.sh`](redeploy_agent.sh) | The architecture guide documents the managed Agent Engine redeploy flow. |
+| Deploy to GCP Agent Engine without the gateway | [`redeploy_agent_no_gateway.sh`](redeploy_agent_no_gateway.sh) | Use this variant when the managed gateway is intentionally omitted; review the corresponding identity and network permissions. |
+| Deploy to AWS | [`deploy/aws/deploy.sh`](deploy/aws/deploy.sh) | AWS deployment assets are present. The exact invocation and resource prerequisites should be documented from the script before running it; see the review notes in [`DOCUMENTATION_REVIEW.md`](DOCUMENTATION_REVIEW.md). |
+| Collect data manually for a customer-controlled environment | [Manual collection guide](scripts/manual_collection/README.md) | The guide explains the customer-run collection flow and its security boundary. |
+
+### Local self-test
+
+From the repository root:
 
 ```bash
-python3 scripts/update_offline_driver_cves.py --dry-run
-python3 scripts/update_offline_driver_cves.py
-python3 -m unittest discover -s tests -p 'test_update_offline_driver_cves.py'
+./samples/macos-local-atlas-folder-test.sh --mode selftest
 ```
 
-Requires outbound access to `https://api.osv.dev`. The script queries **16 exact OSV packages**: NuGet (.NET); Go modules v1/v2; Maven Java sync/core/reactive, Kotlin sync/coroutine and Scala 2.12/2.13/3; npm Node.js/JS/TS; Packagist PHP library; PyPI PyMongo; RubyGems Ruby; crates.io Rust. It prints package query counts and a coverage ledger. C/libmongoc and C++/mongocxx are **explicit gaps**, not implicitly covered through unrelated OS packages; PHP coverage excludes the native PECL extension. Driver names in the catalog must match driver names extracted from logs for any candidate to be matched. Package query counts, including zero, are not evidence a driver is safe or fully covered.
+This is the platform-independent/offline validation path documented by the sample. It does not deploy an agent. For the sample's bucket and Atlas-backed modes, see [`samples/README.md`](samples/README.md) and configure credentials only for the selected mode.
 
-Only OSV records with exact package identities, CVE aliases and representable closed version intervals are imported, and the catalog is rebuilt from OSV on every run; every version-range match is reported. The script makes a `.bak` backup then atomically replaces the JSON; failures or no representable entries leave the catalog untouched. Its output lists `added`, `changed_ranges` and `removed` entries versus the previous catalog. Neither a candidate version match nor an observed app name proves exploitability.
+## Deployment
 
-This is an **incomplete OSV snapshot**, not a complete live driver security feed. For C/C++ and PHP extension, integrate a verified vendor-advisory source and a verified version matcher before claiming coverage; do not map OS-distribution package CVEs to driver versions. The refresh doesn't update prompts, extraction driver-name normalization, or GitHub automatically.
+### GCP Agent Engine
 
-# Offline MongoDB server CVE refresh
+The documented managed deployment flow uses an environment file and the two top-level redeploy scripts. Start from [`env.example`](env.example), create a private deployment env file, and configure the project, region, engine, identity, input/storage, and model settings required by your deployment. Install the GCP dependencies with `requirements-gcp.txt` if the deployment workflow does not do so for you.
 
-The node report also checks the **MongoDB server version** against an offline NVD snapshot,
-`skills/mongodb-log-diagnostic/references/offline-mongodb-server-cves.json`
-(schema `mongodb-log-diagnostic.offline-mongodb-server-cves/v1`). The result is the
-`offline_mongodb_server_cves` document and the report section "MongoDB server version and CVE review",
-placed immediately before the driver compatibility section.
+With the gateway:
 
 ```bash
-python3 scripts/update_offline_mongodb_server_cves.py --dry-run
-python3 scripts/update_offline_mongodb_server_cves.py
-# air-gapped: build from saved NVD API 2.0 responses
-python3 scripts/update_offline_mongodb_server_cves.py --input-json nvd-page-0.json
-python3 -m unittest discover -s tests -p 'test_offline_mongodb_server_cves.py'
+PROJECT="YOUR_GCP_PROJECT" \
+REGION="YOUR_REGION" \
+ENGINE_ID="YOUR_ENGINE_ID" \
+DISPLAY_NAME="MongoDB Log Diagnostic" \
+ENV_FILE="$PWD/mongodb_log_diagnostic_deploy.env" \
+  sh ./redeploy_agent.sh
 ```
 
-Requires outbound access to `https://services.nvd.nist.gov` (set `NVD_API_KEY` for a higher rate limit). The
-query is the exact server CPE (`virtualMatchString=cpe:2.3:a:mongodb:mongodb`), paginated; only
-`vulnerable: true` matches for `cpe:2.3:a:mongodb:mongodb:*` are imported. NVD bounds map to the same
-interval semantics as the driver catalog (`introduced` inclusive, `fixed` exclusive, `last_affected`
-inclusive); exact pre-release CPEs (`4.0.0:rc1`) only match that build; CPEs ANDed with an OS keep a
-`platform_note`; a wildcard CPE without bounds is listed under `unrepresentable` and never matched. CVEs
-that NVD has not analysed yet fall back to the CNA `affected` data for "MongoDB Server"
-(`range_source: "cna"`). The catalog is rebuilt from NVD on every run and every version-range match is
-reported; the output lists `added`, `changed_ranges` and `removed` CVEs versus the previous catalog.
+Without the gateway, use the same deployment values and replace the last line with:
 
-Status values (server and drivers): a "No match" line is written only for `no_match_in_snapshot`; drivers
-that the snapshot does not cover (C/C++, PHP extension, unknown
-names) are listed in `drivers_not_covered_by_snapshot` (`not_covered_by_snapshot` when none is covered).
-`agent/report_cve_section.enforce_cve_status` rewrites any model-written "No match" sentence that
-contradicts these documents and adds missing matched CVEs to the right section. The script writes a
-`.bak` backup and replaces the JSON atomically, and refuses an empty result or a result with fewer than half
-of the previous entries (override with `--allow-shrink`).
+```bash
+  sh ./redeploy_agent_no_gateway.sh
+```
 
-The server version comes from the log `buildInfo` record (extractor 1.8 `mongodbServer.version`). A log
-that does not include the process start has no version: set `mongodb_server_version` in the pipeline config
-as a fallback, otherwise the section states that the version was not available.
+Before deployment, confirm that the runtime identity can read only the required input objects/secrets and write only the intended report locations. The architecture guide is the source of truth for gateway settings and the complete deployment configuration.
+
+The repository also contains `deploy/gcp/deploy.sh` and `deploy/gcp/deploy-adk-agent-engine.sh`. The current Markdown does not clearly explain how those entry points relate to the top-level Agent Engine redeploy scripts. Treat them as separate deployment paths until their target and invocation are explicitly documented; do not combine their instructions by assumption.
+
+### AWS
+
+The AWS profile uses the AWS region, S3 storage, and the configured model provider (including Bedrock where selected). Atlas API credentials should be supplied through the configured secret mechanism rather than committed in an env file. Install the AWS dependency set from `requirements-aws.txt`, configure the required IAM permissions, and use [`deploy/aws/deploy.sh`](deploy/aws/deploy.sh) as the deployment entry point.
+
+The checked-in Markdown does not currently give a verified command line or a complete AWS resource/permission checklist for that script. Inspect its usage and prerequisites before running it; this is an identified documentation gap, not a command to guess. See [`DOCUMENTATION_REVIEW.md`](DOCUMENTATION_REVIEW.md).
+
+## Configuration
+
+Use [`env.example`](env.example) as the variable-name catalogue. Copy it to a private runtime env file and set only the variables needed by the selected profile. Do not commit real credentials, secret values, customer logs, or generated reports.
+
+Configuration is grouped by purpose:
+
+- **Execution and providers:** cloud/runtime selection, input mode, storage backend, LLM provider, and model.
+- **Input and storage:** local path or bucket, object prefix, region/project, and report/output locations.
+- **Atlas:** group/cluster selection and API credentials; use Secret Manager or AWS Secrets Manager when supported by the deployment.
+- **Analysis:** extraction limits, time windows, model parameters, output controls, and optional FTDC/observability settings.
+- **Gateway and agent runtime:** gateway enablement, CA/fingerprint settings, engine identity, and deployment-specific values.
+- **Notifications:** notification settings documented in [`docs/notifications.md`](docs/notifications.md).
+
+For exact names, defaults, and profile-specific requirements, use the configuration tables in [`architecture_and_agent_spec.md`](architecture_and_agent_spec.md) together with [`env.example`](env.example). Some comments in `env.example` need reconciliation with the provider loader; see the audit findings before relying on those comments.
+
+## Skills
+
+The project is organized around five skills. Each new skill README gives a short purpose, entry points, links, and relevant validation guidance; the corresponding `SKILL.md` remains the detailed agent instruction.
+
+| Skill | Purpose | Guide |
+|---|---|---|
+| AWS storage | S3/object-storage and AWS secret integration | [`skills/aws-storage/README.md`](skills/aws-storage/README.md) · [`SKILL.md`](skills/aws-storage/SKILL.md) |
+| GCP storage | Google Cloud Storage and Secret Manager integration | [`skills/gcp-storage/README.md`](skills/gcp-storage/README.md) · [`SKILL.md`](skills/gcp-storage/SKILL.md) |
+| Atlas logs | Atlas log collection and API configuration | [`skills/mongodb-atlas-logs/README.md`](skills/mongodb-atlas-logs/README.md) · [`SKILL.md`](skills/mongodb-atlas-logs/SKILL.md) |
+| MongoDB observability | Optional Atlas observability evidence and configuration | [`skills/mongodb-observability/README.md`](skills/mongodb-observability/README.md) · [`SKILL.md`](skills/mongodb-observability/SKILL.md) |
+| MongoDB log diagnostic | Log/FTDC extraction, evidence, and diagnostic analysis | [`skills/mongodb-log-diagnostic/README.md`](skills/mongodb-log-diagnostic/README.md) · [`SKILL.md`](skills/mongodb-log-diagnostic/SKILL.md) |
+
+## Documentation map
+
+- [Architecture and Agent Specification](architecture_and_agent_spec.md) — architecture, deployment profiles, and configuration reference.
+- [Agent Specification](docs/mongodb_log_diagnostic_agent_spec.md) — agent contract and deployment assumptions for its stated scope.
+- [Notifications](docs/notifications.md) — notification configuration and behavior.
+- [GCP Agent Engine TLS/redeploy notes](README-deploy.md) — focused troubleshooting/redeploy material; it is not the general deployment guide.
+- [Local sample instructions](samples/README.md) — local, bucket, and Atlas sample modes.
+- [Manual collection](scripts/manual_collection/README.md) — customer-run collection workflow and security boundaries.
+- [Compressed-log splitting](scripts/split_gz_usage.md) — usage notes for the gzip splitting utility.
+
+## Security and operational boundaries
+
+- Keep secrets in a secret manager where the deployment supports it; keep local env files private and out of version control.
+- Treat raw MongoDB logs, Atlas API responses, extracted artifacts, and generated reports as customer-sensitive data.
+- Grant least-privilege read/write access to the selected source and output locations.
+- The offline self-test is not a substitute for a credentialed integration test or a cloud deployment validation.
+- Review the source scripts and their required permissions before deploying; this README does not claim that unverified deployment commands have been executed.

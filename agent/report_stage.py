@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime, timezone
 
-from . import diffing, offline_cve, priority_rules
+from . import diffing, offline_cve, priority_rules, summary_links
 from .common import Layout, logger, shift
 from .skills import diagnostic_skill_dir
 
@@ -368,6 +368,16 @@ def _keep_windows(analysis, findings):
 
 def report_node(store, layout, llm, system_prompt, log_date, host_dir, log_name, max_chars,
                 config: dict | None = None, rules: dict | None = None) -> dict:
+    ctx = prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars, config=config, rules=rules)
+    return finish_node_report(store, layout, ctx, llm.generate(system_prompt, ctx["user"]))
+
+
+def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
+                        config: dict | None = None, rules: dict | None = None) -> dict:
+    """Everything before the model call: evidence, deterministic decisions and the bounded user prompt.
+
+    Split from finish_node_report so a run can send every node prompt in one Batch API request.
+    """
     current, cur_key = _load_extract(store, layout, log_date, host_dir, log_name, "extractionOccurence.json")
     if current is None:
         raise FileNotFoundError(cur_key)
@@ -542,7 +552,22 @@ def report_node(store, layout, llm, system_prompt, log_date, host_dir, log_name,
                        max_chars, budget.get("levels"), budget.get("dropped"), budget["sizes_before"][:4])
     logger.info("Report input node=%s chars=%d current_file=%s baselines=%s",
                 host_dir, len(user), current_file, [b[0] for b in baselines])
-    report_md = llm.generate(system_prompt, user)
+    return {"user": user, "host_dir": host_dir, "log_name": log_name, "log_date": log_date, "config": config,
+            "rules": rules, "current": current, "current_file": current_file, "max_chars": max_chars,
+            "baselines": baselines, "diffs": diffs, "diff_doc": diff_doc, "decisions": decisions,
+            "analysis": analysis, "findings": findings, "metrics_payload": metrics_payload,
+            "offline_cves": offline_cves, "offline_server_cves": offline_server_cves}
+
+
+def finish_node_report(store, layout, ctx: dict, report_md: str) -> dict:
+    """Deterministic post-processing and uploads of one generated node report."""
+    from . import resource_investigation as ri
+    host_dir, log_name, log_date = ctx["host_dir"], ctx["log_name"], ctx["log_date"]
+    config, rules, decisions = ctx["config"], ctx["rules"], ctx["decisions"]
+    analysis, findings, current = ctx["analysis"], ctx["findings"], ctx["current"]
+    offline_cves, offline_server_cves = ctx["offline_cves"], ctx["offline_server_cves"]
+    metrics_payload, diffs, diff_doc = ctx["metrics_payload"], ctx["diffs"], ctx["diff_doc"]
+    current_file, max_chars, baselines = ctx["current_file"], ctx["max_chars"], ctx["baselines"]
     report_md, rule_result = priority_rules.apply(report_md, decisions, rules)
     if rule_result["removed"]:
         logger.info("Priority rules removed %d finding/action line(s) node=%s", rule_result["removed"], host_dir)
@@ -891,10 +916,12 @@ CLUSTER_PROMPT = (
     "candidates. Completely omit Atlas-internal or Atlas-managed components, services, agents, platform "
     "operations, their names, and their driver/CVE findings, even as exclusions or uncertain hypotheses. "
     "If logs show a customer-relevant symptom but its source is unknown, report only the symptom and say "
-    "the source is not identified; do not speculate about internal systems. For each priority give impact, "
-    "evidence (node/namespace/query hash/metrics), "
-    "affected customer application if attributable, owner/action, and confidence; otherwise say "
-    "application attribution unknown. Query Shape Insights may use a recent lookback rather than the "
+    "the source is not identified; do not speculate about internal systems. Keep every priority item short "
+    "and clear: the issue in one sentence (at most about 20 words) and the proposed action in one imperative "
+    "sentence (at most about 20 words), then one compact line with the key evidence (node/namespace/query "
+    "hash/metric), impact, affected customer application if attributable (otherwise say application "
+    "attribution unknown) and confidence. The detailed analysis stays in the node reports: do not copy "
+    "their explanations. Query Shape Insights may use a recent lookback rather than the "
     "log day: don't claim same-day timing without timestamps. Rank customer query shapes by work, "
     "latency, volume and documents examined per returned document. Treat high scan ratio as an index "
     "candidate, not proof of missing index; require explain and index inventory before asserting an "
@@ -940,10 +967,19 @@ NODE_REPORTS_ONLY_INSTRUCTIONS = (
 )
 
 
-def _notification_instructions(config: dict) -> str:
-    """Ask for the machine-readable priority table only when a notification mode is enabled."""
+def _notification_instructions(config: dict, store=None) -> str:
+    """Ask for the machine-readable priority table only when a notification mode is enabled.
+
+    With a store, issues whose Jira ticket was closed as Ignored are listed so the model keeps them to
+    their table row (replaced by one sentence once the notification step has run).
+    """
     from . import notifications
-    return (" " + notifications.TABLE_INSTRUCTIONS) if notifications.enabled(config) else ""
+    if not notifications.enabled(config):
+        return ""
+    text = " " + notifications.TABLE_INSTRUCTIONS
+    if store is not None:
+        text += notifications.ignored_instructions(config, store)
+    return text
 
 
 def _run_notifications(config: dict, log_date: str, store) -> dict | None:
@@ -979,9 +1015,20 @@ def _priority_context(results, rules: dict | None) -> tuple[dict | None, str, st
                           json.dumps(merged, separators=(",", ":"), default=str)))
 
 
+def _link_context(config: dict, results) -> tuple["summary_links.SectionIndex | None", str, str]:
+    """Node report section ids for the cluster-summary prompt (small numbered links to the detail)."""
+    if not summary_links.enabled(config):
+        return None, "", ""
+    index = summary_links.SectionIndex(results)
+    if not index.sections:
+        return index, "", ""
+    return (index, " " + summary_links.INSTRUCTIONS,
+            "\n\n" + _doc("node_report_sections", {"ids": f"R1-R{len(index.sections)}"}, index.prompt_doc()))
+
+
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
-                            rules: dict | None = None) -> str:
+                            rules: dict | None = None, links=None) -> str:
     """Shared generation, executive-summary retry and customer-safety validation."""
     from . import trend_alerts
     summary = llm.generate(system, user)
@@ -1003,11 +1050,16 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
     summary, removed_internal = _strip_internal_content(summary)
     if removed_internal:
         logger.info("Removed %d internal-only content block(s) from cluster summary", removed_internal)
-    return _validate_customer_summary(summary, allowed_cves)
+    summary = _validate_customer_summary(summary, allowed_cves)
+    if links is not None:
+        summary, linked = summary_links.add_links(summary, links)
+        logger.info("Cluster summary node-report links=%d", linked)
+    return summary
 
 
 def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date: str, results,
-                                      rules: dict | None = None) -> str:
+                                      rules: dict | None = None, notify_text: str | None = None,
+                                      link_context=None) -> str:
     """Alternative cluster summary whose only input is the stored node report.md files.
 
     Written next to cluster-summary.md so both versions can be compared; no extract, trend or
@@ -1018,9 +1070,13 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
     user = (f"Cluster `{config['cluster_name']}`, day {log_date}. Inputs: {len(results)} node reports "
             "(no extracts).\n\n" + body)
     merged, rules_text, decisions_doc = _priority_context(results, rules)
+    if notify_text is None:
+        notify_text = _notification_instructions(config, store)
+    links, links_text, links_doc = link_context or _link_context(config, results)
     summary = _finish_cluster_summary(llm, CLUSTER_PROMPT + " " + NODE_REPORTS_ONLY_INSTRUCTIONS
-                                      + _notification_instructions(config) + rules_text, user + decisions_doc,
-                                      allowed_cves=_report_cves(results), decisions=merged, rules=rules)
+                                      + notify_text + rules_text + links_text, user + decisions_doc + links_doc,
+                                      allowed_cves=_report_cves(results), decisions=merged, rules=rules,
+                                      links=links)
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
@@ -1049,11 +1105,14 @@ def _trend_alerts(store, layout, log_date: str, nodes, config) -> dict | None:
     return trend_alerts.cluster_alerts(per_node, config) if per_node else None
 
 
+PARTIAL_REPORT_MARKER = "> **Partial report.**"
+
+
 def write_fallback_report(store, layout, log_date, host_dir, log_name, error, config=None) -> dict:
     """Always leave one report per node: deterministic content when the model-based report failed."""
     config = config or {}
     lines = [f"# MongoDB Log Diagnostic — node `{host_dir}` ({log_name} log), {log_date}", "",
-             "> **Partial report.** The model-based report could not be generated for this node "
+             f"{PARTIAL_REPORT_MARKER} The model-based report could not be generated for this node "
              f"(`{type(error).__name__}`: {str(error)[:300]}). The sections below are produced "
              "deterministically from the extract and metrics; rerun `--stage report` after fixing the cause.", ""]
     current, _ = _load_extract(store, layout, log_date, host_dir, log_name, "extractionOccurence.json")
@@ -1086,6 +1145,45 @@ def write_fallback_report(store, layout, log_date, host_dir, log_name, error, co
             "uploads": {"report": uri}, "report_md": report_md}
 
 
+def _stored_node_result(store, layout, log_date: str, host: str, name: str, status: str | None = None) -> dict:
+    """A node result built from the stored report.md (and its priority decisions when present)."""
+    key = layout.report(log_date, host, name, "report.md")
+    decisions_key = layout.report(log_date, host, name, "priority-decisions.json")
+    decisions = None
+    if store.exists(decisions_key):
+        try:
+            decisions = json.loads(store.get_text(decisions_key))
+        except (TypeError, ValueError):
+            logger.warning("Unparsable %s; cluster priorities not enforced for this node", decisions_key)
+    result = {"node": host, "log_name": name, "report_md": store.get_text(key),
+              "uploads": {"report": store.uri(key)}, "priority_decisions": decisions}
+    if status:
+        result["status"] = status
+    return result
+
+
+def existing_node_report(store, layout, log_date: str, host: str, name: str) -> dict | None:
+    """Stored complete node report to reuse, or None. A partial fallback report is always regenerated."""
+    key = layout.report(log_date, host, name, "report.md")
+    if not store.exists(key):
+        return None
+    result = _stored_node_result(store, layout, log_date, host, name, "skipped_existing")
+    if PARTIAL_REPORT_MARKER in result["report_md"][:2000]:
+        return None
+    return result
+
+
+def _node_failure(store, layout, log_date, host, name, error, config, failed) -> dict | None:
+    """Record a failed node report and store its fallback report (None when that fails too)."""
+    logger.error("Report failed for %s/%s", host, name, exc_info=error)
+    failed.append({"node": host, "log_name": name, "error": str(error)[:1000]})
+    try:
+        return write_fallback_report(store, layout, log_date, host, name, error, config)
+    except Exception:
+        logger.exception("Fallback report failed for %s/%s", host, name)
+        return None
+
+
 def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = False) -> dict:
     from .providers import get_llm, get_store
     layout = Layout.from_config(config)
@@ -1101,6 +1199,9 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                        "extractionOccurence.json: %s", len(nodes), log_date, expected,
                        hosts_without_extract(store, layout, log_date, nodes) or "none")
     results, failed = [], []
+    # Like downloads, extracts and observability files: reports already stored are kept unless forced.
+    skip_existing = config.get("report_skip_existing", True)
+    regenerated = 0  # node reports (re)generated in this run
     rules = priority_rules.load_rules(config)
     if summary_only:
         if len(nodes) < 2:
@@ -1111,35 +1212,61 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             raise RuntimeError("Missing existing node reports: " + ", ".join(missing) +
                                "; run --stage report first")
         for host, name in nodes:
-            key = layout.report(log_date, host, name, "report.md")
-            decisions_key = layout.report(log_date, host, name, "priority-decisions.json")
-            decisions = None
-            if store.exists(decisions_key):
-                try:
-                    decisions = json.loads(store.get_text(decisions_key))
-                except (TypeError, ValueError):
-                    logger.warning("Unparsable %s; cluster priorities not enforced for this node", decisions_key)
-            results.append({"node": host, "log_name": name, "report_md": store.get_text(key),
-                            "uploads": {"report": store.uri(key)}, "priority_decisions": decisions})
+            results.append(_stored_node_result(store, layout, log_date, host, name))
     else:
         # None -> per-node default: 60k chars, 90k when resource investigation runs for the node.
         max_chars = config.get("report_max_input_chars")
         system_prompt = build_system_prompt(rules)
-        for host, name in nodes:
+        # Batch API (opt-in): every node prompt goes in ONE batch; results keep the node order.
+        batch = getattr(llm, "batch", False) is True and hasattr(llm, "generate_many")
+        slots: dict[int, dict | None] = {}
+        prepared: list[tuple[int, str, str, dict]] = []
+        for index, (host, name) in enumerate(nodes):
+            stored = existing_node_report(store, layout, log_date, host, name) if skip_existing else None
+            if stored is not None:
+                logger.info("Node report already present node=%s/%s: skipped (--force-report regenerates)",
+                            host, name)
+                slots[index] = stored
+                continue
+            regenerated += 1
             try:
-                results.append(report_node(store, layout, llm, system_prompt, log_date,
-                                           host, name, max_chars, config=config, rules=rules))
+                if batch:
+                    prepared.append((index, host, name, prepare_node_report(
+                        store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
+                else:
+                    slots[index] = report_node(store, layout, llm, system_prompt, log_date,
+                                               host, name, max_chars, config=config, rules=rules)
             except Exception as error:
-                logger.exception("Report failed for %s/%s", host, name)
-                failed.append({"node": host, "log_name": name, "error": str(error)[:1000]})
+                slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
+        if prepared:
+            logger.info("Node reports via the Batch API nodes=%d", len(prepared))
+            answers = llm.generate_many(system_prompt, [ctx["user"] for _, _, _, ctx in prepared])
+            for (index, host, name, ctx), answer in zip(prepared, answers):
                 try:
-                    results.append(write_fallback_report(store, layout, log_date, host, name, error, config))
-                except Exception:
-                    logger.exception("Fallback report failed for %s/%s", host, name)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    slots[index] = finish_node_report(store, layout, ctx, answer)
+                except Exception as error:
+                    slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
+        results.extend(slots[i] for i in sorted(slots) if slots[i] is not None)
     cluster_uri, trend_uri, node_reports_uri = None, None, None
     source = _cluster_summary_source(config)
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1
-    if want_summary and source in ("extract", "both"):
+    # A stored summary is kept only when every node report was kept too (same inputs).
+    kept_summaries: dict[str, str] = {}
+    if want_summary and skip_existing and not regenerated:
+        for variant, name in (("extract", "cluster-summary.md"), ("node_reports", NODE_REPORTS_SUMMARY_FILE)):
+            key = layout.cluster_report(log_date, name)
+            if source in (variant, "both") and store.exists(key):
+                kept_summaries[variant] = store.uri(key)
+                logger.info("Cluster summary already present file=%s: skipped (--force-report regenerates)", name)
+        if kept_summaries and all(v in kept_summaries for v in (("extract", "node_reports") if source == "both"
+                                                                 else (source,))):
+            want_summary = False
+    # Computed once: may refresh the Jira status of known tickets (ignored issues stay one sentence).
+    notify_text = _notification_instructions(config, store) if want_summary else ""
+    link_context = _link_context(config, results) if want_summary else (None, "", "")
+    if want_summary and source in ("extract", "both") and "extract" not in kept_summaries:
         evidence = summarize_query_stats(store, layout, log_date, nodes)
         logger.info("Cluster summary inputs nodes=%d query_stats=%s summary_only=%s",
                     len(nodes), [(x["node"], x["status"], x.get("shapes_found")) for x in evidence],
@@ -1159,26 +1286,43 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             logger.info("Trend alerts status=%s nodes_compared=%s items=%d uri=%s", alerts["status"],
                         alerts["nodes_compared"], sum(len(n.get("items", [])) for n in alerts["nodes"]), trend_uri)
         merged, rules_text, decisions_doc = _priority_context(results, rules)
-        system = CLUSTER_PROMPT + _notification_instructions(config) + rules_text
+        system = CLUSTER_PROMPT + notify_text + rules_text
         user = (f"Cluster `{config['cluster_name']}`, day {log_date}.\n\n"
                 + _doc("query_shape_insights", {"date": log_date}, json.dumps(evidence)) + decisions_doc)
         if trend_md:
             system += " " + TREND_INSTRUCTIONS.format(pct=alerts["thresholds"]["increase_pct"])
             user += "\n\n" + _doc("trend_alerts", {"date": log_date, "baselines": "n-1,n-8"},
                                   json.dumps(trend_alerts.model_view(alerts), default=str))
-        user += "\n\n" + body
-        summary = _finish_cluster_summary(llm, system, user, trend_md, allowed_cves=_report_cves(results),
-                                          decisions=merged, rules=rules)
+        user += "\n\n" + body + link_context[2]
+        summary = _finish_cluster_summary(llm, system + link_context[1], user, trend_md,
+                                          allowed_cves=_report_cves(results), decisions=merged, rules=rules,
+                                          links=link_context[0])
         cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                      summary, "text/markdown; charset=utf-8")
-    if want_summary and source in ("node_reports", "both"):
+    if want_summary and source in ("node_reports", "both") and "node_reports" not in kept_summaries:
         try:
             node_reports_uri = cluster_summary_from_node_reports(store, layout, llm, config, log_date, results,
-                                                                 rules=rules)
+                                                                 rules=rules, notify_text=notify_text,
+                                                                 link_context=link_context)
         except Exception as exc:
             if source == "node_reports":
                 raise
             logger.warning("Node-report cluster summary failed error_type=%s", type(exc).__name__)
+    generated = bool(regenerated or cluster_uri or node_reports_uri)
+    manifest_key = layout.cluster_report(log_date, "manifest.json")
+    if not generated and results and store.exists(manifest_key):
+        # Nothing regenerated: keep the stored manifest, notifications and Related documents as they are.
+        try:
+            manifest = json.loads(store.get_text(manifest_key))
+        except (TypeError, ValueError):
+            manifest = None
+        if isinstance(manifest, dict):
+            logger.info("Reports already present for %s: nothing regenerated (use --force-report or "
+                        "MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false)", log_date)
+            return {**manifest, "status": "skipped_existing",
+                    "skipped_existing": [f"{r['node']}/{r['log_name']}" for r in results]}
+    cluster_uri = cluster_uri or kept_summaries.get("extract")
+    node_reports_uri = node_reports_uri or kept_summaries.get("node_reports")
     catalog = offline_cve.load_catalog()
     manifest = {
         "cluster": config["cluster_name"], "log_date": log_date, "cloud": config.get("cloud"),
@@ -1194,15 +1338,22 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
         "cluster_summary": cluster_uri, "cluster_summary_source": source,
         "cluster_summary_from_node_reports": node_reports_uri, "failed": failed,
         "trend_alerts": trend_uri,
+        "skipped_existing": [f"{r['node']}/{r['log_name']}" for r in results if r.get("status") == "skipped_existing"]
+                            + [f"cluster/{v}" for v in kept_summaries],
     }
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
-    if cluster_uri or node_reports_uri:
+    if (cluster_uri or node_reports_uri) and generated:
         notified = _run_notifications(config, log_date, store)
         if notified is not None:
             manifest["notifications"] = notified
             store.put_text(layout.cluster_report(log_date, "manifest.json"),
                            json.dumps(manifest, indent=2), "application/json")
+    if (cluster_uri or node_reports_uri) and generated and summary_links.enabled(config):
+        try:  # after notifications, so the tickets of the day are listed
+            summary_links.update_related_documents(store, layout, log_date)
+        except Exception as exc:
+            logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
     if summary_only and not (cluster_uri or node_reports_uri):
         raise RuntimeError("Cluster summary generation disabled or failed")
     if not results:

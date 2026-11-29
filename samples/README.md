@@ -12,7 +12,9 @@ Vertex, AWS and GCP test scripts, `local-atlas-storage.sh` and `restore-vendored
 ./samples/macos-local-atlas-folder-test.sh --profile prod         # answers from profile "prod"
 ./samples/macos-local-atlas-folder-test.sh --profile prod --yes   # replay "prod" without questions
 ./samples/macos-local-atlas-folder-test.sh --list-profiles
+./samples/macos-local-atlas-folder-test.sh --copy-profile prod staging   # new "staging" from "prod"
 ./samples/macos-local-atlas-folder-test.sh --delete-profile prod
+./samples/macos-local-atlas-folder-test.sh --force-report   # regenerate reports already stored
 ```
 
 Run it from any directory; it switches to the repository root itself.
@@ -54,6 +56,62 @@ refreshed. Export `MONGODB_LOG_DIAG_METRICS_SKIP_EXISTING=false` (or run
 Enter `YYYY-MM-DD`, a day count `N` (the last N days ending yesterday, oldest first), or leave it
 blank/`yesterday`. Every day is downloaded and extracted. Reports and notifications run for the last
 day only.
+
+### Reruns
+
+A rerun on the same day keeps what is already stored and only produces what is missing. To redo a
+step, ask for it explicitly:
+
+| Step | Kept on rerun | Force it again |
+|---|---|---|
+| Download | raw `<host>/mongodb/*.gz` | `python -m agent.handler --stage download --no-skip-existing` |
+| Extract | complete `<host>/extracts/<log>/` | `python -m agent.handler --stage extract --force-reextract` |
+| Observability | complete-day `metrics.json`, query stats with rows | `--refresh-observability`, or `MONGODB_LOG_DIAG_METRICS_SKIP_EXISTING=false` / `MONGODB_LOG_DIAG_QUERY_STATS_SKIP_EXISTING=false` |
+| Reports | `<host>/reports/<log>/report.md` and the cluster summaries | this script with `--force-report`, `python -m agent.handler --stage report --force-report`, or `MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false` |
+
+Reports, in more detail:
+
+- A node report is regenerated (one model call) only when its `report.md` is missing or is a
+  partial fallback report (`Partial report.` after a model error).
+- `cluster-summary.md` (and `cluster-summary.from-node-reports.md`) is kept when every node report
+  was kept. It is rebuilt when one node report was (re)generated or the file is missing. The
+  `cluster-summary` and `cluster-summary-md` stages follow the same rule; with `--force-report` they
+  rebuild only the summaries and still reuse the node reports.
+- When nothing is regenerated, `manifest.json`, `notifications.json` and the Related documents
+  section are not touched. With notifications on, the script runs `--stage notify` if the day has
+  no `notifications.json` yet.
+- `--force-report` regenerates every node report and summary: one model call per node plus one per
+  summary.
+
+### Token cost
+
+Three settings reduce what the model calls cost:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `MONGODB_LOG_DIAG_REPORT_MAX_TOKENS` | `32000` | Output limit per call. A report that reaches it needs a continuation call that resends the whole prompt; only generated tokens are billed, so the higher limit costs nothing by itself. |
+| `MONGODB_LOG_DIAG_PROMPT_CACHE` | `true` | Caches the system prompt (rules and skill references, the same for every node). The first node writes the cache; the other nodes and continuations read it at about 10% of the input price. Anthropic, Vertex Claude and Bedrock Claude. Gemini caches implicitly. |
+| `MONGODB_LOG_DIAG_LLM_BATCH` or `--batch` | `false` | Provider Batch API, about 50% cheaper per call. All node reports go in one batch, then each summary call. Anthropic and Vertex only. |
+
+About batch mode:
+
+- The script waits until the provider ends the batch: often a few minutes, sometimes hours (the
+  provider limit is 24 h). Use it for scheduled or overnight runs, not when you wait at the prompt.
+- `MONGODB_LOG_DIAG_LLM_BATCH_TIMEOUT_SECONDS` (default `3600`) cancels the batch after that time.
+  Requests that failed, expired or timed out are retried as on-demand calls
+  (`MONGODB_LOG_DIAG_LLM_BATCH_FALLBACK_SYNC=false` writes the partial fallback report instead).
+- Vertex stages the batch input and output as JSONL in Cloud Storage: by default
+  `gs://<bucket>/<results prefix>/_llm-batch` with GCS storage, else set
+  `MONGODB_LOG_DIAG_LLM_BATCH_GCS_URI=gs://bucket/prefix`. The files are deleted after reading.
+- Anthropic with a Messages URL override uses `<override>/batches`. Your gateway must support the
+  Message Batches API; if it does not, the requests fall back to on-demand calls.
+- Bedrock and `claude_cli` ignore `--batch` and log a warning. Bedrock batch jobs need an IAM role,
+  S3 staging and a minimum number of records per job, more than one cluster provides.
+
+```bash
+./samples/macos-local-atlas-folder-test.sh --profile prod --yes --batch
+python -m agent.handler --stage report --log-date 2026-11-28 --batch
+```
 
 ### `bucket` mode layout
 
@@ -148,6 +206,16 @@ temporary 0600 file in the format of `secret.notifications.example.json`.
    without a new confirmation only when the profile already has that mode (it was confirmed when it
    was saved). Without `--yes`, real Jira/Slack calls are always confirmed again. `--yes` does not
    change the profile.
+4. **`--copy-profile BASE NAME`** creates profile `NAME` from the saved answers of profile `BASE`,
+   then exits. Use it to start a new environment from an existing one, for example
+   `--copy-profile prod staging`, then run `--profile staging` and change only the answers that
+   differ (cluster, prefix, Jira project...).
+   - `Copy them to NAME too?` (default `no`) is asked only when `BASE` has saved secrets. With `no`,
+     the next `--profile NAME` run asks for the secrets.
+   - If `NAME` already exists, the script asks before replacing it (default `no`). A replaced
+     profile never keeps its old secrets: they are replaced by `BASE`'s or removed.
+   - `BASE` is not changed. The same file checks as `--profile` apply (regular files owned by you,
+     secrets file mode 0600).
 
 Files, in `~/.localsample.profiles/` (0700; override with `LOCALSAMPLE_PROFILES_DIR`):
 
