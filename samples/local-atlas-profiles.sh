@@ -45,6 +45,9 @@ Usage: samples/macos-local-atlas-folder-test.sh [options]
   --force-report         regenerate the node reports and cluster summaries already stored for the
                          day. Without it they are kept, like downloaded logs, extracts and metrics
                          (or export MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false)
+  --batch                generate the reports with the provider Batch API: about 50% cheaper, but
+                         the script waits for the batch (often minutes, up to hours). Anthropic and
+                         Vertex only (or export MONGODB_LOG_DIAG_LLM_BATCH=true)
   -h, --help             show this help
 
 Profiles live in $LOCALSAMPLE_PROFILES_DIR (default ~/.localsample.profiles).

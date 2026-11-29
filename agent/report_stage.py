@@ -368,6 +368,16 @@ def _keep_windows(analysis, findings):
 
 def report_node(store, layout, llm, system_prompt, log_date, host_dir, log_name, max_chars,
                 config: dict | None = None, rules: dict | None = None) -> dict:
+    ctx = prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars, config=config, rules=rules)
+    return finish_node_report(store, layout, ctx, llm.generate(system_prompt, ctx["user"]))
+
+
+def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
+                        config: dict | None = None, rules: dict | None = None) -> dict:
+    """Everything before the model call: evidence, deterministic decisions and the bounded user prompt.
+
+    Split from finish_node_report so a run can send every node prompt in one Batch API request.
+    """
     current, cur_key = _load_extract(store, layout, log_date, host_dir, log_name, "extractionOccurence.json")
     if current is None:
         raise FileNotFoundError(cur_key)
@@ -542,7 +552,22 @@ def report_node(store, layout, llm, system_prompt, log_date, host_dir, log_name,
                        max_chars, budget.get("levels"), budget.get("dropped"), budget["sizes_before"][:4])
     logger.info("Report input node=%s chars=%d current_file=%s baselines=%s",
                 host_dir, len(user), current_file, [b[0] for b in baselines])
-    report_md = llm.generate(system_prompt, user)
+    return {"user": user, "host_dir": host_dir, "log_name": log_name, "log_date": log_date, "config": config,
+            "rules": rules, "current": current, "current_file": current_file, "max_chars": max_chars,
+            "baselines": baselines, "diffs": diffs, "diff_doc": diff_doc, "decisions": decisions,
+            "analysis": analysis, "findings": findings, "metrics_payload": metrics_payload,
+            "offline_cves": offline_cves, "offline_server_cves": offline_server_cves}
+
+
+def finish_node_report(store, layout, ctx: dict, report_md: str) -> dict:
+    """Deterministic post-processing and uploads of one generated node report."""
+    from . import resource_investigation as ri
+    host_dir, log_name, log_date = ctx["host_dir"], ctx["log_name"], ctx["log_date"]
+    config, rules, decisions = ctx["config"], ctx["rules"], ctx["decisions"]
+    analysis, findings, current = ctx["analysis"], ctx["findings"], ctx["current"]
+    offline_cves, offline_server_cves = ctx["offline_cves"], ctx["offline_server_cves"]
+    metrics_payload, diffs, diff_doc = ctx["metrics_payload"], ctx["diffs"], ctx["diff_doc"]
+    current_file, max_chars, baselines = ctx["current_file"], ctx["max_chars"], ctx["baselines"]
     report_md, rule_result = priority_rules.apply(report_md, decisions, rules)
     if rule_result["removed"]:
         logger.info("Priority rules removed %d finding/action line(s) node=%s", rule_result["removed"], host_dir)
@@ -1148,6 +1173,17 @@ def existing_node_report(store, layout, log_date: str, host: str, name: str) -> 
     return result
 
 
+def _node_failure(store, layout, log_date, host, name, error, config, failed) -> dict | None:
+    """Record a failed node report and store its fallback report (None when that fails too)."""
+    logger.error("Report failed for %s/%s", host, name, exc_info=error)
+    failed.append({"node": host, "log_name": name, "error": str(error)[:1000]})
+    try:
+        return write_fallback_report(store, layout, log_date, host, name, error, config)
+    except Exception:
+        logger.exception("Fallback report failed for %s/%s", host, name)
+        return None
+
+
 def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = False) -> dict:
     from .providers import get_llm, get_store
     layout = Layout.from_config(config)
@@ -1181,24 +1217,38 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
         # None -> per-node default: 60k chars, 90k when resource investigation runs for the node.
         max_chars = config.get("report_max_input_chars")
         system_prompt = build_system_prompt(rules)
-        for host, name in nodes:
+        # Batch API (opt-in): every node prompt goes in ONE batch; results keep the node order.
+        batch = getattr(llm, "batch", False) is True and hasattr(llm, "generate_many")
+        slots: dict[int, dict | None] = {}
+        prepared: list[tuple[int, str, str, dict]] = []
+        for index, (host, name) in enumerate(nodes):
             stored = existing_node_report(store, layout, log_date, host, name) if skip_existing else None
             if stored is not None:
                 logger.info("Node report already present node=%s/%s: skipped (--force-report regenerates)",
                             host, name)
-                results.append(stored)
+                slots[index] = stored
                 continue
             regenerated += 1
             try:
-                results.append(report_node(store, layout, llm, system_prompt, log_date,
-                                           host, name, max_chars, config=config, rules=rules))
+                if batch:
+                    prepared.append((index, host, name, prepare_node_report(
+                        store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
+                else:
+                    slots[index] = report_node(store, layout, llm, system_prompt, log_date,
+                                               host, name, max_chars, config=config, rules=rules)
             except Exception as error:
-                logger.exception("Report failed for %s/%s", host, name)
-                failed.append({"node": host, "log_name": name, "error": str(error)[:1000]})
+                slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
+        if prepared:
+            logger.info("Node reports via the Batch API nodes=%d", len(prepared))
+            answers = llm.generate_many(system_prompt, [ctx["user"] for _, _, _, ctx in prepared])
+            for (index, host, name, ctx), answer in zip(prepared, answers):
                 try:
-                    results.append(write_fallback_report(store, layout, log_date, host, name, error, config))
-                except Exception:
-                    logger.exception("Fallback report failed for %s/%s", host, name)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    slots[index] = finish_node_report(store, layout, ctx, answer)
+                except Exception as error:
+                    slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
+        results.extend(slots[i] for i in sorted(slots) if slots[i] is not None)
     cluster_uri, trend_uri, node_reports_uri = None, None, None
     source = _cluster_summary_source(config)
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1

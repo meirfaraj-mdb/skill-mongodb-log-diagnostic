@@ -83,6 +83,36 @@ Reports, in more detail:
 - `--force-report` regenerates every node report and summary: one model call per node plus one per
   summary.
 
+### Token cost
+
+Three settings reduce what the model calls cost:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `MONGODB_LOG_DIAG_REPORT_MAX_TOKENS` | `32000` | Output limit per call. A report that reaches it needs a continuation call that resends the whole prompt; only generated tokens are billed, so the higher limit costs nothing by itself. |
+| `MONGODB_LOG_DIAG_PROMPT_CACHE` | `true` | Caches the system prompt (rules and skill references, the same for every node). The first node writes the cache; the other nodes and continuations read it at about 10% of the input price. Anthropic, Vertex Claude and Bedrock Claude. Gemini caches implicitly. |
+| `MONGODB_LOG_DIAG_LLM_BATCH` or `--batch` | `false` | Provider Batch API, about 50% cheaper per call. All node reports go in one batch, then each summary call. Anthropic and Vertex only. |
+
+About batch mode:
+
+- The script waits until the provider ends the batch: often a few minutes, sometimes hours (the
+  provider limit is 24 h). Use it for scheduled or overnight runs, not when you wait at the prompt.
+- `MONGODB_LOG_DIAG_LLM_BATCH_TIMEOUT_SECONDS` (default `3600`) cancels the batch after that time.
+  Requests that failed, expired or timed out are retried as on-demand calls
+  (`MONGODB_LOG_DIAG_LLM_BATCH_FALLBACK_SYNC=false` writes the partial fallback report instead).
+- Vertex stages the batch input and output as JSONL in Cloud Storage: by default
+  `gs://<bucket>/<results prefix>/_llm-batch` with GCS storage, else set
+  `MONGODB_LOG_DIAG_LLM_BATCH_GCS_URI=gs://bucket/prefix`. The files are deleted after reading.
+- Anthropic with a Messages URL override uses `<override>/batches`. Your gateway must support the
+  Message Batches API; if it does not, the requests fall back to on-demand calls.
+- Bedrock and `claude_cli` ignore `--batch` and log a warning. Bedrock batch jobs need an IAM role,
+  S3 staging and a minimum number of records per job, more than one cluster provides.
+
+```bash
+./samples/macos-local-atlas-folder-test.sh --profile prod --yes --batch
+python -m agent.handler --stage report --log-date 2026-11-28 --batch
+```
+
 ### `bucket` mode layout
 
 Raw logs must be in `<bucket>/<prefix>/<YYYY-MM-DD>/<host>/mongodb/<name>.gz`, for example:

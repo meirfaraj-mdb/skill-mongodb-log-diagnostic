@@ -136,6 +136,9 @@ def run_pipeline(event: dict, config: dict | None = None) -> dict:
         if event.get("force_report"):
             # --force-report regenerates node reports and cluster summaries already stored.
             config = {**config, "report_skip_existing": False}
+        if event.get("llm_batch") is not None:
+            # --batch / --no-batch override MONGODB_LOG_DIAG_LLM_BATCH for this run.
+            config = {**config, "llm_batch": bool(event["llm_batch"])}
         if stage == "cluster-summary-md":
             # Only the alternative summary built from the stored node report.md files.
             config = {**config, "cluster_summary_source": "node_reports"}
@@ -169,12 +172,18 @@ def main(argv=None) -> None:
                         help="call the Atlas/Ops Manager APIs again even when metrics or query stats are stored")
     parser.add_argument("--force-report", action="store_true",
                         help="regenerate node reports and cluster summaries even when they are already stored")
+    batch = parser.add_mutually_exclusive_group()
+    batch.add_argument("--batch", dest="llm_batch", action="store_const", const=True, default=None,
+                       help="generate reports with the provider Batch API (about 50%% cheaper, results "
+                            "can take up to hours; Anthropic and Vertex only)")
+    batch.add_argument("--no-batch", dest="llm_batch", action="store_const", const=False,
+                       help="use on-demand model calls even when MONGODB_LOG_DIAG_LLM_BATCH=true")
     args = parser.parse_args(argv)
     result = run_pipeline({"stage": args.stage, "log_date": args.log_date,
                            "skip_existing": not args.no_skip_existing,
                            "force_reextract": args.force_reextract,
                            "refresh_observability": args.refresh_observability,
-                           "force_report": args.force_report})
+                           "force_report": args.force_report, "llm_batch": args.llm_batch})
     print(json.dumps(result, indent=2, default=str))
 
 
