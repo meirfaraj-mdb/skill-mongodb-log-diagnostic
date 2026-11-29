@@ -84,6 +84,7 @@ _ENV_FIELDS.update({
     "mongodb_server_version": "MONGODB_SERVER_VERSION",
     "query_shape_split_to_nodes": "QUERY_SHAPE_SPLIT_TO_NODES",
     "cluster_summary_source": "CLUSTER_SUMMARY_SOURCE",
+    "cluster_summary_links": "CLUSTER_SUMMARY_LINKS",
 })
 # Per-environment notifications (agent/notifications.py). Tokens/webhooks are NOT here: they live in the
 # separate NOTIFICATION_SECRET_ID secret (or NOTIFICATION_CONFIG_FILE locally).
@@ -107,6 +108,7 @@ _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled
                 "metrics_graphs_enabled", "resource_investigation_enabled", "advisor_appendix_enabled",
                 "concurrency_findings_enabled", "concurrency_graphs_enabled",
                 "query_stats_skip_existing", "metrics_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
+                "cluster_summary_links",
                 "jira_comment_on_existing", "anthropic_stream", "vertex_stream"}
 _JSON_FIELDS = {"observability_sources": dict, "atlas_process_ids": dict, "ops_manager_host_ids": dict,
                 "query_plan_requests": list, "metrics_graph_groups": list, "metrics_graph_config": dict,

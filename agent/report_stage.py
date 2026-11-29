@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime, timezone
 
-from . import diffing, offline_cve, priority_rules
+from . import diffing, offline_cve, priority_rules, summary_links
 from .common import Layout, logger, shift
 from .skills import diagnostic_skill_dir
 
@@ -891,10 +891,12 @@ CLUSTER_PROMPT = (
     "candidates. Completely omit Atlas-internal or Atlas-managed components, services, agents, platform "
     "operations, their names, and their driver/CVE findings, even as exclusions or uncertain hypotheses. "
     "If logs show a customer-relevant symptom but its source is unknown, report only the symptom and say "
-    "the source is not identified; do not speculate about internal systems. For each priority give impact, "
-    "evidence (node/namespace/query hash/metrics), "
-    "affected customer application if attributable, owner/action, and confidence; otherwise say "
-    "application attribution unknown. Query Shape Insights may use a recent lookback rather than the "
+    "the source is not identified; do not speculate about internal systems. Keep every priority item short "
+    "and clear: the issue in one sentence (at most about 20 words) and the proposed action in one imperative "
+    "sentence (at most about 20 words), then one compact line with the key evidence (node/namespace/query "
+    "hash/metric), impact, affected customer application if attributable (otherwise say application "
+    "attribution unknown) and confidence. The detailed analysis stays in the node reports: do not copy "
+    "their explanations. Query Shape Insights may use a recent lookback rather than the "
     "log day: don't claim same-day timing without timestamps. Rank customer query shapes by work, "
     "latency, volume and documents examined per returned document. Treat high scan ratio as an index "
     "candidate, not proof of missing index; require explain and index inventory before asserting an "
@@ -988,9 +990,20 @@ def _priority_context(results, rules: dict | None) -> tuple[dict | None, str, st
                           json.dumps(merged, separators=(",", ":"), default=str)))
 
 
+def _link_context(config: dict, results) -> tuple["summary_links.SectionIndex | None", str, str]:
+    """Node report section ids for the cluster-summary prompt (small numbered links to the detail)."""
+    if not summary_links.enabled(config):
+        return None, "", ""
+    index = summary_links.SectionIndex(results)
+    if not index.sections:
+        return index, "", ""
+    return (index, " " + summary_links.INSTRUCTIONS,
+            "\n\n" + _doc("node_report_sections", {"ids": f"R1-R{len(index.sections)}"}, index.prompt_doc()))
+
+
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
-                            rules: dict | None = None) -> str:
+                            rules: dict | None = None, links=None) -> str:
     """Shared generation, executive-summary retry and customer-safety validation."""
     from . import trend_alerts
     summary = llm.generate(system, user)
@@ -1012,11 +1025,16 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
     summary, removed_internal = _strip_internal_content(summary)
     if removed_internal:
         logger.info("Removed %d internal-only content block(s) from cluster summary", removed_internal)
-    return _validate_customer_summary(summary, allowed_cves)
+    summary = _validate_customer_summary(summary, allowed_cves)
+    if links is not None:
+        summary, linked = summary_links.add_links(summary, links)
+        logger.info("Cluster summary node-report links=%d", linked)
+    return summary
 
 
 def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date: str, results,
-                                      rules: dict | None = None, notify_text: str | None = None) -> str:
+                                      rules: dict | None = None, notify_text: str | None = None,
+                                      link_context=None) -> str:
     """Alternative cluster summary whose only input is the stored node report.md files.
 
     Written next to cluster-summary.md so both versions can be compared; no extract, trend or
@@ -1029,9 +1047,11 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
     merged, rules_text, decisions_doc = _priority_context(results, rules)
     if notify_text is None:
         notify_text = _notification_instructions(config, store)
+    links, links_text, links_doc = link_context or _link_context(config, results)
     summary = _finish_cluster_summary(llm, CLUSTER_PROMPT + " " + NODE_REPORTS_ONLY_INSTRUCTIONS
-                                      + notify_text + rules_text, user + decisions_doc,
-                                      allowed_cves=_report_cves(results), decisions=merged, rules=rules)
+                                      + notify_text + rules_text + links_text, user + decisions_doc + links_doc,
+                                      allowed_cves=_report_cves(results), decisions=merged, rules=rules,
+                                      links=links)
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
@@ -1152,6 +1172,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1
     # Computed once: may refresh the Jira status of known tickets (ignored issues stay one sentence).
     notify_text = _notification_instructions(config, store) if want_summary else ""
+    link_context = _link_context(config, results) if want_summary else (None, "", "")
     if want_summary and source in ("extract", "both"):
         evidence = summarize_query_stats(store, layout, log_date, nodes)
         logger.info("Cluster summary inputs nodes=%d query_stats=%s summary_only=%s",
@@ -1179,15 +1200,17 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             system += " " + TREND_INSTRUCTIONS.format(pct=alerts["thresholds"]["increase_pct"])
             user += "\n\n" + _doc("trend_alerts", {"date": log_date, "baselines": "n-1,n-8"},
                                   json.dumps(trend_alerts.model_view(alerts), default=str))
-        user += "\n\n" + body
-        summary = _finish_cluster_summary(llm, system, user, trend_md, allowed_cves=_report_cves(results),
-                                          decisions=merged, rules=rules)
+        user += "\n\n" + body + link_context[2]
+        summary = _finish_cluster_summary(llm, system + link_context[1], user, trend_md,
+                                          allowed_cves=_report_cves(results), decisions=merged, rules=rules,
+                                          links=link_context[0])
         cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                      summary, "text/markdown; charset=utf-8")
     if want_summary and source in ("node_reports", "both"):
         try:
             node_reports_uri = cluster_summary_from_node_reports(store, layout, llm, config, log_date, results,
-                                                                 rules=rules, notify_text=notify_text)
+                                                                 rules=rules, notify_text=notify_text,
+                                                                 link_context=link_context)
         except Exception as exc:
             if source == "node_reports":
                 raise
@@ -1216,6 +1239,11 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             manifest["notifications"] = notified
             store.put_text(layout.cluster_report(log_date, "manifest.json"),
                            json.dumps(manifest, indent=2), "application/json")
+    if (cluster_uri or node_reports_uri) and summary_links.enabled(config):
+        try:  # after notifications, so the tickets of the day are listed
+            summary_links.update_related_documents(store, layout, log_date)
+        except Exception as exc:
+            logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
     if summary_only and not (cluster_uri or node_reports_uri):
         raise RuntimeError("Cluster summary generation disabled or failed")
     if not results:

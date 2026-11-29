@@ -75,7 +75,8 @@ TABLE_INSTRUCTIONS = (
     "NOTIFICATION TABLE: after the executive summary include the section `## Prioritized findings` with "
     "exactly one Markdown table with the columns | Priority | Key | Finding | Nodes | Evidence | Impact | "
     "Recommended action | Confidence |. One row per independent issue, Priority is exactly P0, P1, P2 or "
-    "P3. Key is a short stable kebab-case identifier built only from the issue type and its identifiers "
+    "P3. Finding is the issue in at most 12 words and Recommended action the proposed action in at most 15 "
+    "words, imperative; Evidence keeps only the key numbers. Key is a short stable kebab-case identifier built only from the issue type and its identifiers "
     "(namespace, query hash, error code/name), for example `collscan-shop.orders-abcdef12` or "
     "`auth-failures-authenticationfailed`; reuse the same Key for the same issue on every day and never "
     "put counts, dates or percentages in it. Cells must not contain line breaks or pipes."
@@ -294,6 +295,7 @@ def _column_map(header: list[str]) -> dict[str, int]:
 
 def _plain(text: str, limit: int = 1500) -> str:
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text or "")
+    text = re.sub(r"\s?\[[⁰¹²³⁴⁵⁶⁷⁸⁹]+\]\([^)]*\)", "", text)  # node-report reference links (summary_links)
     text = re.sub(r"<br\s*/?>", "; ", text, flags=re.I)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:limit]
@@ -642,7 +644,7 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
             entry = _ledger_entry(book, item)
             if entry and entry.get("status") == "ignored":  # learnt from Jira in an earlier create run
                 entry["last_seen"] = log_date
-                out["ignored"].append(_ignored_out(item, entry))
+                out["ignored"].append(_ignored_out(item, entry, j["base_url"]))
                 continue
             if entry:
                 entry["last_seen"] = log_date
@@ -656,6 +658,7 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
         if updates:
             out["file"] = store.put_text(layout.cluster_report(log_date, JIRA_EXPORT_FILE),
                                          json.dumps({"issueUpdates": updates}, indent=2), "application/json")
+        _known_ignored(out, book, log_date, j["base_url"])
         return out
     client = JiraClient(s, secrets, http)
     for item in items:
@@ -672,14 +675,15 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
                           "identity": item.get("identity", ""), "resolution": found["resolution"]})
             if _is_ignored(found, j["ignored_resolutions"]):
                 entry["status"] = "ignored"
-                out["ignored"].append(_ignored_out(item, entry))
+                out["ignored"].append(_ignored_out(item, entry, j["base_url"]))
                 continue
             entry["status"] = "done" if found["done"] else "open"
             if found["done"] and j["dedupe_scope"] == "open":
                 pass  # fixed/closed (not ignored) and seen again: open a new ticket below
             else:
                 out["existing"].append({"fingerprint": fp, "key": found["key"], "status": found["status"],
-                                        "source": "jira"})
+                                        "source": "jira", "url": f"{j['base_url']}/browse/{found['key']}",
+                                        "finding": item["finding"]})
                 if not found["done"]:
                     _still_present(client, item, entry, found, s, log_date, out)
                 continue
@@ -690,7 +694,9 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
             continue
         book[fp] = {"key": key, "first_seen": log_date, "last_seen": log_date, "created_at": today,
                     "status": "open", "finding": item["finding"][:200], "identity": item.get("identity", "")}
-        out["created"].append({"fingerprint": fp, "key": key, "url": f"{j['base_url']}/browse/{key}"})
+        out["created"].append({"fingerprint": fp, "key": key, "url": f"{j['base_url']}/browse/{key}",
+                               "finding": item["finding"]})
+    _known_ignored(out, book, log_date, j["base_url"])
     return out
 
 
@@ -702,9 +708,21 @@ def _ledger_entry(book: dict, item: dict) -> dict | None:
     return book.get(fp)
 
 
-def _ignored_out(item: dict, entry: dict) -> dict:
-    return {"fingerprint": item["fingerprint"], "key": entry.get("key"), "finding": item["finding"],
-            "identity": item.get("identity", ""), "resolution": entry.get("resolution", "")}
+def _known_ignored(out: dict, book: dict, log_date: str, base_url: str) -> None:
+    """Ignored issues of the day already replaced by the summary sentence (re-runs no longer parse them)."""
+    listed = {i["fingerprint"] for i in out["ignored"]}
+    for fp, entry in book.items():
+        if entry.get("status") == "ignored" and entry.get("last_seen") == log_date and fp not in listed:
+            out["ignored"].append(_ignored_out({"fingerprint": fp, "finding": entry.get("finding", ""),
+                                                "identity": entry.get("identity", "")}, entry, base_url))
+
+
+def _ignored_out(item: dict, entry: dict, base_url: str = "") -> dict:
+    out = {"fingerprint": item["fingerprint"], "key": entry.get("key"), "finding": item["finding"],
+           "identity": item.get("identity", ""), "resolution": entry.get("resolution", "")}
+    if base_url and entry.get("key"):
+        out["url"] = f"{base_url}/browse/{entry['key']}"
+    return out
 
 
 def _still_present(client, item, entry, found, s, log_date, out) -> None:
@@ -977,6 +995,12 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
     result["status"] = "partial" if errors else "ok"
     result["uri"] = store.put_text(layout.cluster_report(log_date, RESULT_FILE), json.dumps(result, indent=2),
                                    "application/json")
+    from . import summary_links
+    if summary_links.enabled(config):
+        try:  # list today's tickets and notification files at the end of the cluster summary
+            summary_links.update_related_documents(store, layout, log_date, result)
+        except Exception as exc:
+            logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
     logger.info("Notifications env=%s jira=%s created=%d existing=%d ignored=%d exported=%d slack=%s sent=%s "
                 "errors=%d", s["environment"], s["jira_mode"], len(result["jira"].get("created", [])),
                 len(result["jira"].get("existing", [])), len(result["jira"].get("ignored", [])),

@@ -34,6 +34,13 @@ machine-readable `## Prioritized findings` table with a stable `Key` column. The
 - The same ledger stops Slack from re-sending an item for the same day, or within `SLACK_REPEAT_AFTER_DAYS`.
 - Legacy: `JIRA_COMMENT_ON_EXISTING=true` comments every day.
 
+## Links in the cluster summary
+With `CLUSTER_SUMMARY_LINKS=true` (default), the cluster summary ends with `## Related documents`. It lists
+the node reports, the numbered detail references, the tickets of the day (created, open, ignored; Jira URLs
+are absolute) and the notification files (`notifications.json`, `jira-issues.json`, `slack-messages.json`).
+Paths are relative to `cluster/reports/`. The section is rewritten after every notification run, including
+`--stage notify`.
+
 ## Credentials
 Notification credentials live in a separate secret (`NOTIFICATION_SECRET_ID`, on AWS Secrets Manager or GCP
 Secret Manager), or in `NOTIFICATION_CONFIG_FILE` for local runs. Allowed keys: `jira_email` + `jira_api_token`
