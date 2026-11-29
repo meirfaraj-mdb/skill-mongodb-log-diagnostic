@@ -44,6 +44,21 @@ from datetime import datetime, timedelta, timezone
 CPU_COMPONENTS = ["SYSTEM_NORMALIZED_CPU_USER", "SYSTEM_NORMALIZED_CPU_KERNEL", "SYSTEM_NORMALIZED_CPU_NICE",
                   "SYSTEM_NORMALIZED_CPU_IOWAIT", "SYSTEM_NORMALIZED_CPU_IRQ", "SYSTEM_NORMALIZED_CPU_SOFTIRQ",
                   "SYSTEM_NORMALIZED_CPU_STEAL"]
+# Models tend to forget it: mandatory in every memory analysis (node prompt, cluster prompt, document).
+CONNECTION_MEMORY_RULE = (
+    "CONNECTION MEMORY (do not forget): when memory usage is high, always account for the memory cost of "
+    "connections, about {mb:g} MB per open connection, held outside the WiredTiger cache. Quote connections × "
+    "{mb:g} MB and its share of RAM at the peak, compare the connection count with the day baseline, and when "
+    "that share is material (or connections rose with memory) rank connection count / pool sizing as a cause "
+    "before recommending more RAM or a larger tier. If the connection count is missing, say the connection "
+    "memory cost was not quantified; never omit it silently."
+)
+
+
+def connection_memory_rule(mb: float = 1.0) -> str:
+    return CONNECTION_MEMORY_RULE.format(mb=float(mb))
+
+
 MEMORY_CONTEXT = ["CONNECTIONS", "CURSORS_TOTAL_OPEN", "GLOBAL_LOCK_CURRENT_QUEUE_TOTAL",
                   "GLOBAL_LOCK_CURRENT_QUEUE_READERS", "GLOBAL_LOCK_CURRENT_QUEUE_WRITERS", "MEMORY_RESIDENT",
                   "CACHE_USED_BYTES", "CACHE_DIRTY_BYTES", "SWAP_USAGE_USED"]
@@ -563,7 +578,13 @@ def analyze(metrics_payload, extract, config=None) -> dict:
                             "method": ("MAX_SYSTEM_MEMORY_USED / (SYSTEM_MEMORY_USED + SYSTEM_MEMORY_AVAILABLE) "
                                        "per sample; approximate") if use_max else
                                       "SYSTEM_MEMORY_USED / (SYSTEM_MEMORY_USED + SYSTEM_MEMORY_AVAILABLE); approximate",
-                            "episodes_over_%g" % th["memory_percent"]: episodes}
+                            "episodes_over_%g" % th["memory_percent"]: episodes,
+                            "connection_memory_rule": connection_memory_rule(th["connection_memory_mb"]),
+                            "connection_memory_mb_per_connection": th["connection_memory_mb"]}
+        conn_points = (series.get("CONNECTIONS") or {}).get("points") or {}
+        if conn_points:
+            result["memory"]["connections_day_median"] = round(_median(conn_points.values()), 1)
+            result["memory"]["connections_day_max"] = max(conn_points.values())
         if coarse:
             result["memory"]["average_spikes"] = spike_eps
             if not use_max:
@@ -730,6 +751,21 @@ def _fmt_corr(corr):
     return lines
 
 
+def _connection_memory_line(at: dict, sec: dict, th: dict) -> str:
+    """Connection memory cost at a memory peak (~1 MB per connection, outside the WiredTiger cache)."""
+    mb = th.get("connection_memory_mb", 1.0)
+    conns, est, share = at.get("connections"), at.get("connection_memory_estimate_mb"), at.get("connection_memory_share_percent")
+    if conns is None:
+        return (f"Connection memory: not quantified (CONNECTIONS metric missing at the peak); each connection "
+                f"costs about {mb:g} MB outside the WiredTiger cache.")
+    line = (f"Connection memory: {conns:g} connections × ~{mb:g} MB ≈ {est:g} MB outside the WiredTiger cache"
+            + (f" ({share:g}% of RAM)" if share is not None else ""))
+    median = sec.get("connections_day_median")
+    if median:
+        line += f"; day median {median:g} connections ({conns / median:.1f}× at the peak)"
+    return line + "."
+
+
 def _fmt_contention(ep):
     c = ep.get("contention") or {}
     if c.get("verdict") == "hot_document_contention_likely":
@@ -831,6 +867,7 @@ def render_markdown(analysis) -> str:
                     out.append(f"  - At peak: {a.get('connections')} connections ≈ {a.get('connection_memory_estimate_mb')} MB "
                                f"({a.get('connection_memory_share_percent')}% of RAM), {a.get('cursors_open')} open cursors, "
                                f"global lock queue {a.get('global_lock_queue_total')}")
+                    out.append("  - " + _connection_memory_line(a, sec, th))
                 out.extend(_fmt_contention(ep))
                 out.extend(_fmt_workload(ep))
                 out.extend(_fmt_corr(ep["correlated"]))
