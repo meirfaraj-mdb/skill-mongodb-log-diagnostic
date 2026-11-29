@@ -89,7 +89,7 @@ class PipelineTest(unittest.TestCase):
         self.assertLess(text.index(sl.RELATED_END), text.index(previews.START))
         self.assertIn("### Slack message", tail)
         self.assertIn("### Jira issues", tail)
-        self.assertIn("created: OPS-1", tail)
+        self.assertIn("tickets: OPS-1", tail)
         self.assertIn("sent to #mongodb-alerts", tail)
         uri = tail.split("![Jira issues](")[1].split(")")[0]
         self.assertTrue(base64.b64decode(uri.split(",", 1)[1]).startswith(PNG))
@@ -100,11 +100,12 @@ class PipelineTest(unittest.TestCase):
         n.run(active(), DAY, store=store, http=http, secrets=SECRETS)
         first = summary(store)
         again = n.run(active(), DAY, store=store, http=http, secrets=SECRETS)  # dedup: nothing new
-        self.assertNotIn("previews", again)
+        self.assertEqual(again["previews"], {"slack": "rendered", "jira": "rendered"})
         self.assertEqual(len(http.created), 1)
         second = summary(store)
         self.assertEqual(second.count(previews.START), 1)
-        self.assertEqual(first.split(previews.START)[1], second.split(previews.START)[1])  # kept as is
+        self.assertIn("tickets: OPS-1", second.split(previews.START)[1])
+        self.assertIn("already sent earlier", second.split(previews.START)[1])
         sl.update_related_documents(store, LAYOUT, DAY)  # report stage re-run keeps previews last
         self.assertTrue(summary(store).rstrip().endswith(previews.END))
         found, _ = n.collect_findings(store, LAYOUT, DAY, n.settings(active()))
@@ -127,6 +128,47 @@ class PipelineTest(unittest.TestCase):
         n.run(cfg(jira_mode="json", slack_mode="json", notify_preview_images="false"), DAY, store=store)
         self.assertNotIn(previews.START, summary(store))
         self.assertFalse(store.exists(LAYOUT.cluster_report(DAY, previews.STORE_FILE)))
+
+    def test_day_notified_before_the_feature_still_gets_previews(self):
+        for mode in (dict(jira_mode="create", jira_base_url="https://acme.atlassian.net", slack_mode="send"),
+                     dict(jira_mode="json", slack_mode="json")):
+            with self.subTest(**mode):
+                store, http = base_store(), FakeJira()
+                n.run(cfg(notify_preview_images="false", **mode), DAY, store=store, http=http, secrets=SECRETS)
+                self.assertNotIn(previews.START, summary(store))
+                n.run(cfg(**mode), DAY, store=store, http=http, secrets=SECRETS)  # tickets/messages deduplicated
+                tail = summary(store).split(previews.START)[1]
+                self.assertIn("![Slack message](data:image/png;base64,", tail)
+                self.assertIn("![Jira issues](data:image/png;base64,", tail)
+
+    def test_png_files_are_stored_and_linked(self):
+        store = base_store()
+        store.upload = lambda path, key, ct, metadata=None: store.put_text(key, Path(path).read_bytes().hex(), ct)
+        n.run(active(), DAY, store=store, http=FakeJira(), secrets=SECRETS)
+        self.assertTrue(store.exists(LAYOUT.cluster_report(DAY, "jira-preview.png")))
+        self.assertIn("[Open the image file](slack-preview.png)", summary(store))
+
+    def test_reason_is_shown_when_images_cannot_be_drawn(self):
+        store = base_store()
+        real = previews._skill
+
+        class NoMpl:
+            def __getattr__(self, name):
+                return getattr(real(), name)
+
+            @staticmethod
+            def _matplotlib_ok():
+                return False
+        previews._skill = lambda: NoMpl()
+        try:
+            n.run(active(), DAY, store=store, http=FakeJira(), secrets=SECRETS)
+        finally:
+            previews._skill = real
+        tail = summary(store).split(previews.START)[1]
+        self.assertIn("_Preview not available: matplotlib is not installed", tail)
+        store = base_store(SUMMARY.replace("| P0 |", "| P3 |"))  # no P0 for Jira today
+        n.run(active(), DAY, store=store, http=FakeJira(), secrets=SECRETS)
+        self.assertIn("no P0 finding for this channel today", summary(store).split(previews.START)[1])
 
 
 if __name__ == "__main__":

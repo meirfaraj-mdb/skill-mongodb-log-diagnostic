@@ -2,17 +2,22 @@
 
 Built by ``notifications.run`` from the exact JSON the channels used (the ``chat.postMessage`` /
 webhook payload; the Jira REST ``fields``), whatever the mode: ``json`` (export file), ``create`` or
-``send``. Rendering lives in the ``notification-preview`` skill (matplotlib, no network).
+``send``. Issues/messages already created, exported or sent earlier for the same day (de-duplicated
+re-runs) are previewed too. Rendering lives in the ``notification-preview`` skill (matplotlib, no network).
 
-The images of the day are kept per channel in ``<prefix>/<day>/cluster/reports/notification-previews.json``
-(base64 PNG + caption), so a re-run that produces nothing new for one channel (de-duplicated tickets,
-already-sent Slack items) keeps that channel's last preview. The Markdown section
-``## Notification previews`` is written between markers as the LAST section of the cluster summaries
-(after ``## Related documents``) and is rewritten idempotently.
+Outputs under ``<prefix>/<day>/cluster/reports/``:
+
+* ``slack-preview.png`` / ``jira-preview.png`` — the images (linked below each embedded image, for
+  viewers that block ``data:`` URIs, e.g. GitHub);
+* ``notification-previews.json`` — base64 PNG + caption per channel, or the reason it is unavailable;
+* section ``## Notification previews`` (between markers), always the LAST section of the cluster
+  summaries, written whenever Jira or Slack is active — with a one-line reason when an image cannot be
+  drawn (no finding for the channel, matplotlib missing, skill missing, rendering error).
 """
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +29,7 @@ SUMMARY_FILES = ("cluster-summary.md", "cluster-summary.from-node-reports.md")
 START = "<!-- mldiag:notification-previews -->"   # same markers as the skill
 END = "<!-- /mldiag:notification-previews -->"
 TITLES = {"slack": "Slack message", "jira": "Jira issues"}
+PNG_FILES = {"slack": "slack-preview.png", "jira": "jira-preview.png"}
 
 
 def _skill():
@@ -32,7 +38,6 @@ def _skill():
 
 
 def strip(markdown: str) -> str:
-    import re
     pattern = re.compile(re.escape(START) + r".*?" + re.escape(END) + r"\n?", re.S)
     return pattern.sub("", markdown or "").rstrip() + "\n"
 
@@ -48,53 +53,106 @@ def _load(store, layout: Layout, log_date: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _fallback_section(previews: list[dict]) -> str:
+    """Section without the skill (skill missing): reasons only."""
+    lines = [START, "## Notification previews", ""]
+    for p in previews:
+        lines += [f"### {p['title']}", "", f"_Preview not available: {p.get('reason') or 'unknown'}._", ""]
+    return "\n".join(lines + [END])
+
+
 def section(store, layout: Layout, log_date: str) -> str:
-    """Markdown section from the stored previews of the day ('' when there is none)."""
+    """Markdown section from the stored previews of the day ('' when no channel is active)."""
     data = _load(store, layout, log_date)
     previews = [{"title": TITLES[k], **data[k]} for k in ("slack", "jira") if isinstance(data.get(k), dict)]
-    return _skill().section_markdown(previews) if previews else ""
+    if not previews:
+        return ""
+    try:
+        return _skill().section_markdown(previews)
+    except Exception:  # noqa: BLE001 - keep the reasons visible even without the skill
+        return _fallback_section(previews)
+
+
+def _store_png(store, layout, log_date, channel, png) -> str | None:
+    """Store the PNG next to the summary; returns its relative name (None when the store cannot)."""
+    if not hasattr(store, "upload"):
+        return None
+    try:
+        store.upload(png, layout.cluster_report(log_date, PNG_FILES[channel]), "image/png")
+        return PNG_FILES[channel]
+    except Exception as exc:  # noqa: BLE001 - the embedded copy is enough
+        logger.warning("Preview image upload skipped channel=%s error_type=%s", channel, type(exc).__name__)
+        return None
+
+
+def _unavailable(reason: str, now: datetime) -> dict:
+    return {"image": None, "reason": reason, "generated_at": now.isoformat(timespec="seconds")}
 
 
 def render(store, layout: Layout, log_date: str, s: dict, result: dict, payloads: dict) -> dict:
-    """Render the channels that produced a payload this run; returns {channel: status}."""
-    skill = _skill()
-    data = _load(store, layout, log_date)
-    status = {}
+    """Render every active channel; returns {channel: rendered|unavailable: <reason>}."""
+    data, status = _load(store, layout, log_date), {}
     now = datetime.now(timezone.utc)
+    active = {"slack": s["slack_mode"] != "off", "jira": s["jira_mode"] != "off"}
+    try:
+        skill = _skill()
+        missing = None if skill._matplotlib_ok() else "matplotlib is not installed in this runtime (pip install matplotlib)"
+    except Exception as exc:  # noqa: BLE001
+        skill, missing = None, f"notification-preview skill not found ({type(exc).__name__}); deploy skills/notification-preview"
     with tempfile.TemporaryDirectory(prefix="mldiag-preview-") as tmp:
-        slack = payloads.get("slack")
-        if slack:
-            mode = s["slack_mode"]
-            png = str(Path(tmp) / "slack-preview.png")
-            ok = skill.render_slack_preview(slack, png, channel=s["slack"]["channel"] or None, timestamp=now,
-                                            mode_note="export file — not sent" if mode == "json" else "sent")
-            if ok:
-                n = len((result.get("slack") or {}).get("items") or [])
-                where = s["slack"]["channel"] or "the webhook channel"
-                how = "exported to [slack-messages.json](slack-messages.json), not sent" if mode == "json" \
-                    else f"sent to {where}"
-                data["slack"] = {"image": skill.data_uri(png), "generated_at": now.isoformat(timespec="seconds"),
-                                 "caption": f"{n} finding(s), {how}."}
-            status["slack"] = "rendered" if ok else "skipped"
-        jira = payloads.get("jira")
-        if jira:
-            mode = s["jira_mode"]
-            png = str(Path(tmp) / "jira-preview.png")
-            ok = skill.render_jira_preview(jira, png, base_url=s["jira"]["base_url"] or None,
-                                           mode_note="import file — not created" if mode == "json" else "created")
-            if ok:
-                keys = [i["key"] for i in jira if i.get("key")]
-                how = ("exported to [jira-issues.json](jira-issues.json), not created" if mode == "json"
-                       else "created: " + ", ".join(keys))
-                shown = min(len(jira), skill.MAX_JIRA_ISSUES)
-                data["jira"] = {"image": skill.data_uri(png), "generated_at": now.isoformat(timespec="seconds"),
-                                "caption": f"{len(jira)} issue(s) ({shown} drawn), {how}."}
-            status["jira"] = "rendered" if ok else "skipped"
-        if any(v == "skipped" for v in status.values()) and not skill._matplotlib_ok():
-            status["reason"] = "matplotlib is not installed in this runtime"
-    if data:
-        store.put_text(layout.cluster_report(log_date, STORE_FILE), json.dumps(data), "application/json")
+        for channel in ("slack", "jira"):
+            if not active[channel]:
+                continue
+            payload = payloads.get(channel)
+            out = result.get(channel) or {}
+            if not payload:
+                reason = "; ".join(e.get("error", "") for e in out.get("errors") or [])[:200] or \
+                    f"no {'/'.join(s[channel + '_priorities'])} finding for this channel today"
+                if not (isinstance(data.get(channel), dict) and data[channel].get("image")):
+                    data[channel] = _unavailable(reason, now)  # keep an earlier image of the same day
+                status[channel] = "unavailable: " + reason
+                continue
+            if missing:
+                data[channel], status[channel] = _unavailable(missing, now), "unavailable: " + missing
+                continue
+            png = str(Path(tmp) / PNG_FILES[channel])
+            try:
+                ok, caption = _draw(skill, channel, payload, png, s, out)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Preview rendering failed channel=%s", channel)
+                ok, caption = False, f"rendering error {type(exc).__name__}"
+            if not ok:
+                data[channel], status[channel] = _unavailable(caption, now), "unavailable: " + caption
+                continue
+            data[channel] = {"image": skill.data_uri(png), "caption": caption,
+                             "file": _store_png(store, layout, log_date, channel, png),
+                             "generated_at": now.isoformat(timespec="seconds")}
+            status[channel] = "rendered"
+    store.put_text(layout.cluster_report(log_date, STORE_FILE), json.dumps(data), "application/json")
+    logger.info("Notification previews %s", ", ".join(f"{k}={v}" for k, v in status.items()) or "none")
     return status
+
+
+def _draw(skill, channel, payload, png, s, out) -> tuple[bool, str]:
+    if channel == "slack":
+        mode, note = s["slack_mode"], out.get("_preview_note")
+        badge = note or ("export file — not sent" if mode == "json" else "sent")
+        ok = skill.render_slack_preview(payload, png, channel=s["slack"]["channel"] or None,
+                                        timestamp=datetime.now(timezone.utc), mode_note=badge)
+        n = sum(1 for b in payload.get("blocks") or [] if b.get("type") == "section"
+                and str((b.get("text") or {}).get("text", "")).startswith("*P"))
+        where = s["slack"]["channel"] or "the webhook channel"
+        how = ("exported to [slack-messages.json](slack-messages.json), not sent" if mode == "json"
+               else f"sent to {where}")
+        return ok, f"{n} finding(s), {how}" + (f" ({note})." if note else ".") if ok else "nothing to render"
+    mode = s["jira_mode"]
+    ok = skill.render_jira_preview(payload, png, base_url=s["jira"]["base_url"] or None,
+                                   mode_note="import file — not created" if mode == "json" else "Jira REST API")
+    keys = [i["key"] for i in payload if i.get("key")]
+    how = ("exported to [jira-issues.json](jira-issues.json), not created" if mode == "json" and not keys
+           else "tickets: " + ", ".join(keys) if keys else "not created")
+    shown = min(len(payload), skill.MAX_JIRA_ISSUES)
+    return ok, (f"{len(payload)} issue(s) ({shown} drawn), {how}." if ok else "nothing to render")
 
 
 def apply(store, layout: Layout, log_date: str) -> list[str]:

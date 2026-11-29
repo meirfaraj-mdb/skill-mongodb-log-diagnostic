@@ -74,7 +74,7 @@ def load_jira_issues(obj) -> list[dict]:
             continue
         fields = item.get("fields") if isinstance(item.get("fields"), dict) else item
         if isinstance(fields, dict) and fields.get("summary"):
-            out.append({"key": item.get("key"), "fields": fields})
+            out.append({"key": item.get("key"), "fields": fields, "status": item.get("status")})
     return out
 
 
@@ -420,7 +420,7 @@ def render_jira_preview(issues, png_path: str, *, base_url: str | None = None, m
             c.y += 8
             c.rect(0, c.y, WIDTH, 6, t["panel"])
             c.y += 18
-        status = "To Do" if issue.get("key") else "Not created yet (import file)"
+        status = issue.get("status") or ("To Do" if issue.get("key") else "Not created yet (import file)")
         _issue_block(c, issue, project, base_url, status)
     if len(items) > len(shown):
         c.y += 6
@@ -455,6 +455,8 @@ def section_markdown(previews: list[dict], heading: str = "## Notification previ
             lines.append(f"![{p['title']}]({src})")
         else:
             lines.append(f"_Preview not available: {p.get('reason') or 'nothing to render'}._")
+        if image and p.get("file"):
+            lines += ["", f"[Open the image file]({p['file']}) (if your viewer hides embedded images)"]
         if p.get("caption"):
             lines += ["", p["caption"]]
         lines.append("")
