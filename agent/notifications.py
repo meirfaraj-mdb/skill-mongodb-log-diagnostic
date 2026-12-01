@@ -1000,6 +1000,7 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_
         out["_preview_note"] = "already sent earlier" if mode == "send" else "already exported earlier"
         return out
     payload = slack_payload(fresh, s, log_date, links, other_items)
+    logger.info("[SLACK_MESSAGE] %s", json.dumps(payload, ensure_ascii=False))
     if mode == "json":
         out["file"] = store.put_text(layout.cluster_report(log_date, SLACK_EXPORT_FILE),
                                      json.dumps({"messages": [payload]}, indent=2), "application/json")
