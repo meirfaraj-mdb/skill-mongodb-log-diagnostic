@@ -10,13 +10,18 @@ Input (written by ``report_stage.run`` under ``<prefix>/<day>/cluster/reports/``
 Each channel has three modes, selected per deployment/environment:
 
 ==========  ===================================================================================
-``off``     nothing is generated (default; the pipeline behaves as before)
+``off``     nothing is generated
 ``json``    write an importable file only: ``jira-issues.json`` (Jira REST bulk-create body,
             ``POST /rest/api/2/issue/bulk``) / ``slack-messages.json`` (Slack ``chat.postMessage``
             / incoming-webhook payloads)
-``create``  (Jira) create the issues through the Jira REST API
-``send``    (Slack) post the message through an incoming webhook or a bot token
+``create``  (Jira, **default**) create the issues through the Jira REST API
+``send``    (Slack, **default**) post the message through an incoming webhook or a bot token
 ==========  ===================================================================================
+
+Defaults: when ``JIRA_MODE`` / ``SLACK_MODE`` is not set, Jira uses ``create`` and Slack ``send``. A channel left
+on its default that is not configured (Jira: no ``JIRA_PROJECT_KEY``/``JIRA_BASE_URL``; either: no notification
+secret or no credential for it) is skipped and the reason is written to ``notifications.json`` under
+``not_configured``. A mode set explicitly is validated strictly and fails when its configuration is missing.
 
 De-duplication: every finding gets a stable fingerprint (environment + cluster + issue identity). The
 identity is the query shape hash for query findings, the error code/name for a repeating error, and
@@ -47,6 +52,7 @@ from .common import Layout, logger
 
 JIRA_MODES = ("off", "json", "create")
 SLACK_MODES = ("off", "json", "send")
+DEFAULT_JIRA_MODE, DEFAULT_SLACK_MODE = "create", "send"  # used when the mode is not set
 SOURCES = ("auto", "cluster_summary", "node_reports")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 SECRET_FIELDS = frozenset({"jira_email", "jira_api_token", "jira_pat", "slack_webhook_url", "slack_bot_token"})
@@ -73,6 +79,8 @@ SLACK_EXPORT_FILE = "slack-messages.json"
 LABEL_PREFIX = "mldiag-"
 AGENT_LABEL = "mongodb-log-diagnostic"  # set on every ticket the agent creates
 IGNORED_MARKER = "<!-- mldiag:jira-ignored -->"  # marks the one-sentence note in the cluster summary
+# Keys written by index_health (redundant/unused indexes aggregated across nodes, P2/P3).
+INDEX_KEY_PREFIXES = ("redundant-index-", "unused-index-")
 
 # Appended to the cluster-summary prompt only when a notification mode is enabled, so P0/P1 items
 # are machine-readable. The parser also accepts headings and bullets when the table is missing.
@@ -172,8 +180,11 @@ def settings(config: dict) -> dict:
         "environment": env,
         "cluster": str(config.get("cluster_name") or "MongoDB cluster"),
         "source": str(cfg.get("notify_source") or "auto").strip().lower().replace("-", "_"),
-        "jira_mode": str(cfg.get("jira_mode") or "off").strip().lower(),
-        "slack_mode": str(cfg.get("slack_mode") or "off").strip().lower(),
+        "jira_mode": str(cfg.get("jira_mode") or "").strip().lower() or DEFAULT_JIRA_MODE,
+        "slack_mode": str(cfg.get("slack_mode") or "").strip().lower() or DEFAULT_SLACK_MODE,
+        "defaulted": {"jira": not str(cfg.get("jira_mode") or "").strip(),
+                      "slack": not str(cfg.get("slack_mode") or "").strip()},
+        "not_configured": {},
         "jira_priorities": _csv(cfg.get("jira_priorities")) or ["P0"],
         "slack_priorities": _csv(cfg.get("slack_priorities")) or ["P1"],
         "jira": {
@@ -208,8 +219,40 @@ def settings(config: dict) -> dict:
         "timeout": _int(config.get("http_timeout_seconds"), 30),
         "preview_images": _bool(cfg.get("notify_preview_images"), True),
     }
+    _apply_defaults(s)
     _validate(s)
     return s
+
+
+def _credential_source() -> bool:
+    return bool(os.environ.get("NOTIFICATION_CONFIG_FILE") or os.environ.get("NOTIFICATION_SECRET_ID"))
+
+
+def _skip_default(s: dict, channel: str, reason: str) -> None:
+    """Turn a channel that is only on by default off, recording why (never for an explicit mode)."""
+    if s["defaulted"][channel] and s[f"{channel}_mode"] != "off":
+        s[f"{channel}_mode"] = "off"
+        s["not_configured"][channel] = reason
+
+
+def _apply_defaults(s: dict) -> None:
+    j = s["jira"]
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,19}", j["project_key"]):
+        _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set")
+    elif not j["base_url"].startswith("https://"):
+        _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set")
+    if not _credential_source():
+        _skip_default(s, "jira", "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)")
+        _skip_default(s, "slack", "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)")
+
+
+def _skip_without_credentials(s: dict, secrets: dict) -> None:
+    """After loading the secret: a defaulted channel whose credential is absent is skipped, not failed."""
+    if s["jira_mode"] == "create" and not (secrets.get("jira_pat") or
+                                           (secrets.get("jira_email") and secrets.get("jira_api_token"))):
+        _skip_default(s, "jira", "notification secret has no jira_pat or jira_email + jira_api_token")
+    if s["slack_mode"] == "send" and not (secrets.get("slack_webhook_url") or secrets.get("slack_bot_token")):
+        _skip_default(s, "slack", "notification secret has no slack_webhook_url or slack_bot_token")
 
 
 def _validate(s: dict) -> None:
@@ -403,8 +446,11 @@ def issue_identity(item: dict) -> tuple[str, str]:
 
     Query findings are identified by their query shape hash and repeating errors by the error itself, so a
     reworded ``Key`` or title does not create a second ticket. The ``Key`` (then anchors/text) is the
-    fallback when neither is present.
+    fallback when neither is present. Index-health rows (``redundant-index-*`` / ``unused-index-*`` keys) keep
+    their key, so a P3 -> P2 escalation of the same index stays on the same ticket.
     """
+    if str(item.get("key", "")).lower().startswith(INDEX_KEY_PREFIXES):
+        return "index", item["key"]
     for text, labelled_only in ((item.get("key", ""), False), (item.get("finding", ""), False),
                                 (item.get("evidence", ""), True)):
         if hashes := _hashes(text, labelled_only):
@@ -466,7 +512,9 @@ def collect_findings(store, layout: Layout, log_date: str, s: dict) -> tuple[lis
                 if found:
                     findings, used = found, [name]
                     break
-    if not findings and s["source"] in ("auto", "node_reports"):
+    # Rows added by index_health alone do not replace the node-report fallback of an empty summary.
+    index_only = bool(findings) and all(f["key"].lower().startswith(INDEX_KEY_PREFIXES) for f in findings)
+    if (not findings or index_only) and s["source"] in ("auto", "node_reports"):
         for report in manifest.get("reports") or []:
             node, log = report.get("node"), report.get("log_name")
             if not node or not log:
@@ -994,9 +1042,17 @@ def _days(a: str, b: str) -> int:
 def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None = None) -> dict:
     """Generate the configured notifications for one day; returns (and stores) ``notifications.json``."""
     s = settings(config)
+    if secrets is None and ("create" == s["jira_mode"] or "send" == s["slack_mode"]):
+        secrets = load_secrets(config)
+    secrets = secrets or {}
+    _skip_without_credentials(s, secrets)
     result = {"environment": s["environment"], "cluster": s["cluster"], "log_date": log_date,
               "jira_mode": s["jira_mode"], "slack_mode": s["slack_mode"],
               "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    if s["not_configured"]:
+        result["not_configured"] = dict(s["not_configured"])
+        for channel, reason in s["not_configured"].items():
+            logger.warning("Notification channel %s skipped (default mode, not configured): %s", channel, reason)
     if s["jira_mode"] == "off" and s["slack_mode"] == "off":
         result["status"] = "disabled"
         return result
@@ -1004,9 +1060,6 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
     layout = Layout.from_config(config)
     store = store or get_store(config)
     findings, used = collect_findings(store, layout, log_date, s)
-    if secrets is None and ("create" == s["jira_mode"] or "send" == s["slack_mode"]):
-        secrets = load_secrets(config)
-    secrets = secrets or {}
     links = {"cluster summary": store.uri(layout.cluster_report(log_date, used[0])) if used and
              not used[0].endswith("report.md") else None,
              "cluster reports": store.uri(layout.cluster_report(log_date, ""))}
