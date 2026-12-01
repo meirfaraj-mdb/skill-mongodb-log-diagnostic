@@ -50,6 +50,11 @@ SLACK_MODES = ("off", "json", "send")
 SOURCES = ("auto", "cluster_summary", "node_reports")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 SECRET_FIELDS = frozenset({"jira_email", "jira_api_token", "jira_pat", "slack_webhook_url", "slack_bot_token"})
+# Aliases so NOTIFICATION_SECRET_ID can reference an existing shared secret unchanged, e.g.
+# {"site": ..., "email": ..., "api_token": ...} as consumed by jira.configure(site, email, api_token).
+SECRET_ALIASES = {"email": "jira_email", "api_token": "jira_api_token"}
+# Accepted but not used: the Jira base URL always comes from MONGODB_LOG_DIAG_JIRA_BASE_URL.
+SECRET_IGNORED = frozenset({"site"})
 # Keys that NOTIFY_ENV_OVERRIDES may override per environment (never credentials).
 OVERRIDABLE = frozenset({
     "jira_mode", "jira_priorities", "jira_project_key", "jira_issue_type", "jira_assignee",
@@ -248,6 +253,20 @@ def enabled(config: dict) -> bool:
     return s["jira_mode"] != "off" or s["slack_mode"] != "off"
 
 
+def _apply_secret_aliases(raw: dict) -> dict:
+    """Map alias keys (email/api_token) to canonical names and drop ignored keys (site)."""
+    out: dict = {}
+    for key, value in raw.items():
+        if key in SECRET_IGNORED:
+            continue
+        canonical = SECRET_ALIASES.get(key, key)
+        if canonical in out and out[canonical] != value:
+            raise ValueError(f"Notification secret sets {canonical} twice (canonical name and alias) "
+                             "with different values")
+        out[canonical] = value
+    return out
+
+
 def load_secrets(config: dict, cloud: str | None = None) -> dict:
     """Notification credentials only; separate from the Atlas secret (which holds Atlas keys only)."""
     path = os.environ.get("NOTIFICATION_CONFIG_FILE")
@@ -268,6 +287,7 @@ def load_secrets(config: dict, cloud: str | None = None) -> dict:
         return {}
     if not isinstance(raw, dict):
         raise ValueError("Notification secret must be a JSON object")
+    raw = _apply_secret_aliases(raw)
     if unexpected := set(raw) - SECRET_FIELDS:
         raise ValueError("Notification secret may contain only " + ", ".join(sorted(SECRET_FIELDS)) +
                          f"; unexpected: {sorted(unexpected)}")
