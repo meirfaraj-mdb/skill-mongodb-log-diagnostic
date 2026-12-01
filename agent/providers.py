@@ -95,7 +95,7 @@ _ENV_FIELDS.update({
 # separate NOTIFICATION_SECRET_ID secret (or NOTIFICATION_CONFIG_FILE locally).
 _ENV_FIELDS.update({
     "environment": "ENVIRONMENT", "notify_source": "NOTIFY_SOURCE", "notify_after_report": "NOTIFY_AFTER_REPORT",
-    "notify_env_overrides": "NOTIFY_ENV_OVERRIDES",
+    "notify_env_overrides": "NOTIFY_ENV_OVERRIDES", "notify_preview_images": "NOTIFY_PREVIEW_IMAGES",
     "jira_mode": "JIRA_MODE", "jira_priorities": "JIRA_PRIORITIES", "jira_base_url": "JIRA_BASE_URL",
     "jira_deployment": "JIRA_DEPLOYMENT", "jira_project_key": "JIRA_PROJECT_KEY", "jira_issue_type": "JIRA_ISSUE_TYPE",
     "jira_assignee": "JIRA_ASSIGNEE", "jira_assignee_field": "JIRA_ASSIGNEE_FIELD", "jira_labels": "JIRA_LABELS",
@@ -113,7 +113,7 @@ _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled
                 "metrics_graphs_enabled", "resource_investigation_enabled", "advisor_appendix_enabled",
                 "concurrency_findings_enabled", "concurrency_graphs_enabled",
                 "query_stats_skip_existing", "metrics_skip_existing", "report_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
-                "cluster_summary_links",
+                "cluster_summary_links", "notify_preview_images",
                 "jira_comment_on_existing", "anthropic_stream", "vertex_stream",
                 "prompt_cache", "llm_batch", "llm_batch_fallback_sync"}
 _JSON_FIELDS = {"observability_sources": dict, "atlas_process_ids": dict, "ops_manager_host_ids": dict,

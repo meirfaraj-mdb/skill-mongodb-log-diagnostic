@@ -472,6 +472,8 @@ source .venv-local-atlas-folder/bin/activate
 python -m pip install --upgrade pip
 # Faster log decoding for the extractor (optional; results are identical without it).
 python -m pip install 'msgspec>=0.18' || note "msgspec unavailable; extractor uses orjson or stdlib json"
+# Metric graphs (report APPENDIX 1) and Slack/Jira preview images at the end of the cluster summary.
+python -m pip install 'matplotlib>=3.8' || note "matplotlib unavailable; graphs and notification previews are skipped"
 python - <<'PYCODE'
 import sys; sys.path.insert(0, "skills/mongodb-log-diagnostic/scripts")
 import extract_mongodb_log as m

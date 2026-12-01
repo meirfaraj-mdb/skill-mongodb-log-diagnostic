@@ -14,9 +14,13 @@ sys.path.insert(0, str(ROOT))
 class ModelTests(unittest.TestCase):
     def setUp(self):
         self.saved = {k: os.environ.get(k) for k in (
-            "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "ATLAS_SECRET_ID")}
+            "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "ATLAS_SECRET_ID",
+            "MONGODB_LOG_DIAG_ADK_MODEL", "MONGODB_LOG_DIAG_VERTEX_PROJECT", "MONGODB_LOG_DIAG_VERTEX_LOCATION")}
         self.raw = {"llm_provider": "vertex", "vertex_model": "publishers/google/models/gemini-2.5-flash",
                     "vertex_project": "report-project", "vertex_location": "global"}
+        os.environ["MONGODB_LOG_DIAG_ADK_MODEL"] = self.raw["vertex_model"]
+        os.environ["MONGODB_LOG_DIAG_VERTEX_PROJECT"] = self.raw["vertex_project"]
+        os.environ["MONGODB_LOG_DIAG_VERTEX_LOCATION"] = self.raw["vertex_location"]
         self.providers = types.ModuleType("agent.providers")
         self.providers.load_raw_config = lambda cloud: self.raw
         self.agent_package = types.ModuleType("agent")
@@ -51,11 +55,13 @@ class ModelTests(unittest.TestCase):
 
     def test_bare_model(self):
         self.raw["vertex_model"] = "gemini-2.5-pro"
+        os.environ["MONGODB_LOG_DIAG_ADK_MODEL"] = self.raw["vertex_model"]
         self.assertEqual(importlib.import_module("google_adk_agent.agent").root_agent["model"], "gemini-2.5-pro")
 
     def test_rejects_claude_and_bad_publisher(self):
         for value in ("claude-sonnet-5", "publishers/anthropic/models/claude-sonnet-5", "publishers/google/models/evil/path"):
             self.raw["vertex_model"] = value
+            os.environ["MONGODB_LOG_DIAG_ADK_MODEL"] = value
             with self.subTest(value=value), self.assertRaises(ValueError):
                 importlib.import_module("google_adk_agent.agent")
             sys.modules.pop("google_adk_agent.agent", None)

@@ -144,6 +144,12 @@ exceeded.
   increased workload, unoptimised queries, or under-provisioned RAM.
 - **Memory estimate to quote:** connections × 1 MB + WT cache size + aggregation/sort usage. Do not invent the
   latter; say "not measured".
+- **Do not forget the connection memory cost.** Whenever memory usage is high, the analysis must state the
+  connection share: **~1 MB per connection, outside the WT cache** (`connection_memory_mb`). Example: 3,000
+  connections ≈ 3 GB, about 19% of a 16 GB node, before any cache or sort memory. Compare the count with the
+  day median; a connection storm or oversized driver pools (`maxPoolSize` × application instances) is a cause
+  to fix before recommending more RAM or a larger tier. If the connection count is missing, say the
+  connection memory cost was not quantified.
 
 ## 4. Disk: IOPS, latency, queue depth (disk pressure)
 **Metrics.**

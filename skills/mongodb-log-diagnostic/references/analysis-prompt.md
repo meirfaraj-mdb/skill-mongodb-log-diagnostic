@@ -29,6 +29,7 @@ Analyze the attached file `/home/user/extraction.json` and generate a complete, 
    - hypothesis requiring validation
    - unsupported conclusion
 6. Do not infer causality from frequency, temporal proximity, or a MongoDB component name alone. Do not invent missing metric values, client identities, indexes, or workload behavior.
+7. **Memory analysis — do not forget the connection memory cost.** When memory usage is high (system memory, resident memory, swap, OOM or memory warnings), always account for the memory used by connections: **about 1 MB per open connection, outside the WiredTiger cache**. Quote `connections × 1 MB` and its share of RAM when the connection count is available (metrics, `connectionCount` in connection log lines, connection summaries), compare it with the usual connection count, and rank connection storms or oversized driver pools as a cause before recommending more RAM or a larger tier. If the connection count is not available, state that the connection memory cost was not quantified.
 
 ## Required report structure
 

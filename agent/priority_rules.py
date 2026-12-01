@@ -32,6 +32,8 @@ _ACTION_HEADING = re.compile(r"finding|issue|action|execution|next|priorit|execu
 _MAX_SLOW_DECISIONS = 60
 _PRIORITY_CELL = re.compile(r"^\s*\**\s*P([0-3])\s*\**\s*$")
 _RANK = {p: i for i, p in enumerate(PRIORITIES)}  # P0 = most severe
+# A line naming a query hash is about that query: the high-usage rule never re-prioritizes it.
+_HASH_IN_LINE = re.compile(r"\b(?:query ?hash|queryHash)\b|\b[0-9A-F]{8}\b")
 
 
 # --------------------------------------------------------------------------- loading
@@ -50,6 +52,18 @@ def validate_rules(rules: dict) -> None:
     slow = body.get("slow_low_volume", {})
     if slow.get("enabled") and slow.get("priority") not in PRIORITIES:
         raise ValueError("priority rules: slow_low_volume.priority must be P0-P3")
+    for rule_id in ("high_resource_usage", "slow_high_volume"):
+        rule = body.get(rule_id, {})
+        if rule.get("enabled") and rule.get("priority") not in PRIORITIES:
+            raise ValueError(f"priority rules: {rule_id}.priority must be P0-P3")
+    high = body.get("high_resource_usage", {})
+    if high.get("enabled"):
+        for spec in (high.get("resources") or {}).values():
+            re.compile(spec.get("report_keywords", ""))
+        re.compile(high.get("usage_keywords", ""))
+    volume = body.get("slow_high_volume", {})
+    if volume.get("enabled") and not isinstance(_num(volume.get("count_gt")), (int, float)):
+        raise ValueError("priority rules: slow_high_volume.count_gt must be a number")
     hot = body.get("hot_document_contention", {})
     if hot.get("enabled") and hot.get("priority") not in PRIORITIES:
         raise ValueError("hot_document_contention.priority must be one of P0-P3")
@@ -147,7 +161,7 @@ def _trend_map(diffs) -> dict:
 
 
 # --------------------------------------------------------------------------- evaluation
-def _slow_decision(op: dict, rules: dict, trends: dict) -> dict | None:
+def _slow_decision(op: dict, rules: dict, trends: dict, hash_counts: dict | None = None) -> dict | None:
     body = rules["rules"]
     count = _num(op.get("count")) or 0
     dur_max = _num(_get(op, "duration_ms", "max"))
@@ -174,6 +188,14 @@ def _slow_decision(op: dict, rules: dict, trends: dict) -> dict | None:
                               "check restart/failover resume impact."}
         return {**decision, "rule": "change_stream_collscan", "priority": None, "placement": ANALYSIS_ONLY,
                 "reason": "Change-stream oplog scan below the long-scan thresholds: expected behaviour."}
+
+    volume = body.get("slow_high_volume", {})
+    hash_total = (hash_counts or {}).get(op.get("query_hash")) or count
+    if volume.get("enabled") and hash_total > volume["count_gt"]:
+        return {**decision, "rule": "slow_high_volume", "priority": volume["priority"], "placement": ISSUES,
+                "query_hash_count": hash_total,
+                "reason": f"{hash_total:,} occurrences of this query in the log day (> {volume['count_gt']:,}) "
+                          f"-> {volume['priority']}."}
 
     slow = body.get("slow_low_volume", {})
     if not slow.get("enabled"):
@@ -273,19 +295,59 @@ def _contention_decisions(findings, rules: dict) -> list[dict]:
     return out
 
 
-def evaluate(extraction: dict, rules: dict, diffs=None, concurrency=None) -> dict:
+def _resource_decisions(analysis, rules: dict) -> list[dict]:
+    """One decision per resource (CPU / memory / disk) whose rule triggered in resource_investigation."""
+    rule = rules["rules"].get("high_resource_usage", {})
+    if not rule.get("enabled") or not isinstance(analysis, dict):
+        return []
+    out = []
+    for kind, spec in (rule.get("resources") or {}).items():
+        sec = analysis.get(kind) or {}
+        if sec.get("status") != "triggered":
+            continue
+        if kind == "disk":
+            parts = [p for p in sec.get("partitions") or [] if p.get("pressure")]
+            peak = max((p.get("max_queue_depth") or 0 for p in parts), default=None)
+            episodes = [e for p in parts for e in p.get("episodes") or []]
+            detail = f"disk queue depth peak {peak} on {', '.join(str(p.get('partition')) for p in parts)}"
+        else:
+            episodes = [e for k, v in sec.items() if k.endswith("episodes") or "_episodes_" in k
+                        or k.startswith("episodes_") for e in (v if isinstance(v, list) else [])]
+            peak = sec.get("max_percent")
+            detail = f"peak {peak}% at {str(sec.get('max_at_utc'))[:16]} UTC"
+        windows = [f"{str(e.get('start_utc'))[:16]}-{str(e.get('end_utc'))[11:16]} UTC" for e in episodes[:5]]
+        out.append({"rule": "high_resource_usage", "resource": kind, "label": spec.get("label", kind),
+                    "peak": peak, "episodes": len(episodes), "windows": windows,
+                    "priority": rule["priority"], "placement": ISSUES,
+                    "reason": f"{spec.get('label', kind)} rule triggered ({detail}) -> {rule['priority']}."})
+    return out
+
+
+def _hash_counts(ops, rules: dict) -> dict:
+    """Occurrences per query hash over all slow groups (change streams and excluded namespaces skipped)."""
+    counts: dict = {}
+    for op in ops:
+        if (not isinstance(op, dict) or not op.get("query_hash") or is_change_stream_group(op)
+                or _excluded(op.get("namespace"), rules)):
+            continue
+        counts[op["query_hash"]] = counts.get(op["query_hash"], 0) + (_num(op.get("count")) or 0)
+    return counts
+
+
+def evaluate(extraction: dict, rules: dict, diffs=None, concurrency=None, resources=None) -> dict:
     trends = _trend_map(diffs)
     ops = _get(extraction, "slow", "operations")
     if ops is None:
         ops = extraction.get("slow_operations") or []
+    hash_counts = _hash_counts(ops, rules)
     slow = []
     for op in ops:
         if not isinstance(op, dict) or _excluded(op.get("namespace"), rules, is_change_stream_group(op)):
             continue
-        decision = _slow_decision(op, rules, trends)
+        decision = _slow_decision(op, rules, trends, hash_counts)
         if decision:
             slow.append(decision)
-    slow.sort(key=lambda d: (d["placement"] != ISSUES, -(d["count"] or 0)))
+    slow.sort(key=lambda d: (d["placement"] != ISSUES, d.get("priority") or "P9", -(d["count"] or 0)))
     notes = []
     cs_global = _num(_get(extraction, "slow", "global_stats", "change_stream_count")) or 0
     if cs_global and not any(d["rule"] == "change_stream_collscan" for d in slow):
@@ -299,7 +361,8 @@ def evaluate(extraction: dict, rules: dict, diffs=None, concurrency=None) -> dic
     return {"rules_version": rules.get("version"), "basis": "per node, per log day",
             "log_coverage": coverage, "slow_operations": slow[:_MAX_SLOW_DECISIONS],
             "auth_failures": _auth_decisions(extraction, rules),
-            "hot_document_contention": _contention_decisions(concurrency, rules), "notes": notes}
+            "hot_document_contention": _contention_decisions(concurrency, rules),
+            "high_resource_usage": _resource_decisions(resources, rules), "notes": notes}
 
 
 # --------------------------------------------------------------------------- prompt
@@ -330,7 +393,8 @@ def render_prompt(rules: dict) -> str:
     lines = [
         f"=== Report priority rules (references/priority-rules.json, version {rules.get('version')}) ===",
         "These rules OVERRIDE conflicting prioritization in analysis-prompt.md, including 'Prioritize P0, P1, and P2 findings'.",
-        "A <document label=\"priority_decisions\"> lists the decision for each matched slow group and auth-failure type. "
+        "A <document label=\"priority_decisions\"> lists the decision for each matched slow group, auth-failure type, "
+        "write-contention window and triggered high-resource-usage rule. "
         "Use its priority and placement exactly; do not raise or lower them.",
         "Placement meanings:",
         f"- {ISSUES}: one row in the Prioritized findings table with exactly that priority, and one matching action in the "
@@ -351,6 +415,9 @@ def render_prompt(rules: dict) -> str:
             values["total_duration_hours"] = rule["total_duration_ms_lt"] / 3_600_000
         lines.append(f"Rule {rule_id}:")
         lines += [f"- {_fmt(g, values)}" for g in rule.get("guidance", [])]
+        if rule_id == "high_resource_usage":
+            labels = ", ".join(f"{k} ('{v.get('label', k)}')" for k, v in (rule.get("resources") or {}).items())
+            lines.append(f"- Resources: {labels}; the priority_decisions document lists the triggered ones.")
         if rule_id == "auth_failures":
             labels = ", ".join(f"'{t.get('label', n)}'" for n, t in rule.get("types", {}).items())
             lines.append(f"- Bands per type ({labels}): {_band_text(rule['bands'])}.")
@@ -358,13 +425,18 @@ def render_prompt(rules: dict) -> str:
 
 
 # --------------------------------------------------------------------------- enforcement / audit
-def merge_decisions(decision_docs: list[dict]) -> dict:
+def merge_decisions(decision_docs: list[dict], rules: dict | None = None) -> dict:
     """Cluster view: an auth type is suppressed only when it is suppressed on every node that saw it.
 
     Rules are evaluated per node and per log day, so the cluster priority of an auth type is the most
     severe node-level priority; the summed count is informative only and is never re-banded.
+    With ``rules``, slow_high_volume is re-evaluated on the occurrences of each query hash summed across
+    nodes (a query seen 60k times on each of two nodes is P1 for the cluster).
     """
-    merged = {"rules_version": None, "slow_operations": [], "auth_failures": [], "hot_document_contention": []}
+    merged = {"rules_version": None, "slow_operations": [], "auth_failures": [], "hot_document_contention": [],
+              "high_resource_usage": []}
+    volume = ((rules or {}).get("rules") or {}).get("slow_high_volume") or {}
+    volume = volume if volume.get("enabled") else None
     by_type: dict[str, list[dict]] = {}
     for doc in decision_docs:
         if not doc:
@@ -372,8 +444,10 @@ def merge_decisions(decision_docs: list[dict]) -> dict:
         merged["rules_version"] = merged["rules_version"] or doc.get("rules_version")
         merged["slow_operations"] += doc.get("slow_operations", [])
         merged["hot_document_contention"] += doc.get("hot_document_contention", [])
+        merged["high_resource_usage"] += doc.get("high_resource_usage", [])
         for d in doc.get("auth_failures", []):
             by_type.setdefault(d["type"], []).append(d)
+    merged["slow_operations"] = _merge_high_volume(merged["slow_operations"], volume)
     for kind, items in by_type.items():
         total = sum(d["count"] for d in items)
         listed = [d for d in items if d["placement"] != APPENDIX_ONLY and d.get("priority") in _RANK]
@@ -385,6 +459,28 @@ def merge_decisions(decision_docs: list[dict]) -> dict:
         merged["auth_failures"].append({**top, "placement": ISSUES, "count": total,
                                         "node_counts": [d["count"] for d in items]})
     return merged
+
+
+def _merge_high_volume(slow: list[dict], volume: dict | None) -> list[dict]:
+    """Cluster view of slow_high_volume: occurrences of one query hash are added up across nodes."""
+    if not volume:
+        return slow
+    by_hash: dict[str, list[dict]] = {}
+    for d in slow:
+        if d.get("query_hash") and d.get("rule") != "change_stream_collscan":
+            by_hash.setdefault(str(d["query_hash"]), []).append(d)
+    out = [d for d in slow if not (d.get("query_hash") and str(d["query_hash"]) in by_hash)]
+    for qh, items in by_hash.items():
+        total = sum(_num(d.get("count")) or 0 for d in items)
+        if total > volume["count_gt"]:
+            top = max(items, key=lambda d: _num(d.get("count")) or 0)
+            out.append({**top, "rule": "slow_high_volume", "priority": volume["priority"], "placement": ISSUES,
+                        "count": total, "query_hash_count": total,
+                        "node_counts": [_num(d.get("count")) or 0 for d in items],
+                        "reason": f"{total:,} occurrences across nodes (> {volume['count_gt']:,}) -> {volume['priority']}."})
+        else:
+            out += items
+    return out
 
 
 def _suppression_matchers(decisions: dict, rules: dict):
@@ -454,6 +550,12 @@ def audit(report_md: str, decisions: dict, rules: dict) -> list[str]:
             found = {f"P{x}" for x in _P_TOKEN.findall(r)}
             if d["priority"] not in found:
                 warnings.append(f"{d['rule']}: row for hash {anchor} has {sorted(found)}, expected {d['priority']}")
+    resources = rules["rules"].get("high_resource_usage", {}).get("resources") or {}
+    for d in decisions.get("high_resource_usage", []):
+        spec = resources.get(d.get("resource")) or {}
+        if spec.get("report_keywords") and not any(re.search(spec["report_keywords"], r, re.I)
+                                                   and d["priority"] in r for r in rows):
+            warnings.append(f"high_resource_usage: no {d['priority']} findings row for {d['label']}")
     types = rules["rules"].get("auth_failures", {}).get("types", {})
     for d in decisions.get("auth_failures", []):
         if d["placement"] != ISSUES or d["type"] not in types:
@@ -486,6 +588,14 @@ def _expected_priority(text: str, decisions: dict, rules: dict) -> str | None:
     for d in decisions.get("hot_document_contention", []):
         if d.get("priority") in _RANK and d.get("target_id") and str(d["target_id"]) in text:
             expected.add(d["priority"])
+    high = rules["rules"].get("high_resource_usage", {})
+    resources = high.get("resources") or {}
+    if high.get("usage_keywords") and not (expected or _HASH_IN_LINE.search(text)) and re.search(
+            high["usage_keywords"], text, re.I):
+        for d in decisions.get("high_resource_usage", []):
+            spec = resources.get(d.get("resource")) or {}
+            if d.get("priority") in _RANK and spec.get("report_keywords") and re.search(spec["report_keywords"], text, re.I):
+                expected.add(d["priority"])
     # A line matched by decisions with different priorities is left as is; audit() reports it.
     return expected.pop() if len(expected) == 1 else None
 

@@ -1,6 +1,6 @@
 {
-  "version": "2026-11-10.1",
-  "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone). agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, and enforces suppressions on the generated Markdown.",
+  "version": "2026-11-29.1",
+  "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, and enforces suppressions on the generated Markdown.",
   "excluded_namespace_prefixes": [
     "admin.",
     "config.",
@@ -23,6 +23,41 @@
         "It can still cost CPU and I/O, especially after a restart, failover or consumer outage, when cursors resume from an old resume token and scan a large oplog range.",
         "List it in the findings table and action plan only for a very long scan (max duration >= {long_scan_duration_ms_gte:,} ms or max documents examined >= {long_scan_docs_examined_gte:,}), as {long_priority}. Otherwise describe it in one or two sentences in Query and latency analysis only.",
         "For a listed long scan, say whether it coincides with restart, election or failover events in the extracted timeline. Possible checks: consumer lag and resume behaviour, number of concurrent change-stream cursors, early $match filtering and fullDocument lookup cost (these reduce downstream work but do not remove the oplog scan). Validate by comparing change-stream scan duration after the next restart."
+      ]
+    },
+    "high_resource_usage": {
+      "enabled": true,
+      "priority": "P0",
+      "resources": {
+        "cpu": {
+          "label": "High CPU usage",
+          "report_keywords": "\\bCPU\\b"
+        },
+        "memory": {
+          "label": "High memory usage",
+          "report_keywords": "\\bmemory\\b|\\bRAM\\b|\\bswap\\b|\\bOOM\\b"
+        },
+        "disk": {
+          "label": "Disk pressure",
+          "report_keywords": "\\bdisk\\b|\\bIOPS\\b|queue depth"
+        }
+      },
+      "usage_keywords": "high|saturat|pressure|exhaust|usage|utili[sz]|peak|spike|over \\d|> ?\\d|\\d{2,3}(?:\\.\\d+)? ?%",
+      "guidance": [
+        "Every resource rule triggered in the resource_investigation document (CPU, memory or disk status 'triggered') is a {priority} finding: one row per triggered resource in the Prioritized findings table and one matching action at the top of the Recommended execution order.",
+        "The row gives the episode window (UTC and project timezone) and the peak, and names the most likely cause from the evidence (query shape, connections, write contention, workload increase). For memory, include the connection memory cost (connections x about 1 MB).",
+        "The cause can have its own row with its own priority (for example a query shape at P1); the high-usage row stays {priority}. A max-only short_peak on hourly data is still {priority}, with confidence Low.",
+        "A resource rule with status not_triggered or no_data is not a finding."
+      ]
+    },
+    "slow_high_volume": {
+      "enabled": true,
+      "count_gt": 100000,
+      "priority": "P1",
+      "guidance": [
+        "A slow query (one query hash, change streams excluded) that appears more than {count_gt:,} times in the log day is {priority}, whatever its average duration: the volume alone makes it a significant cost.",
+        "Count all slow-operation groups with the same query hash on the node; in the cluster summary the counts of the nodes are added up (more than {count_gt:,} in total is {priority}).",
+        "Give the count, average and max duration, plan summary and docs examined per returned document; propose the index or query change to validate with explain(\"executionStats\")."
       ]
     },
     "slow_low_volume": {
@@ -105,7 +140,7 @@
       "min_target_share": 0.5,
       "guidance": [
         "A concurrency_findings incident window with verdict hot_document_contention_likely (at least {min_window_write_conflicts:,} write conflicts in the window and at least {min_target_share:.0%} of them on one hashed write target) is {priority}: one document is written by many concurrent operations.",
-        "Rank it above CPU-capacity, index and individual-query findings in the same window: each write conflict is a retry that burns CPU and holds a write ticket, so unrelated operations on the node slow down too. Never recommend a larger tier or a new index as the fix.",
+        "Rank it above index and individual-query findings in the same window: each write conflict is a retry that burns CPU and holds a write ticket, so unrelated operations on the node slow down too. When a high_resource_usage row (P0) covers the same window, keep it P0 and name this contention as its first-ranked cause. Never recommend a larger tier or a new index as the fix.",
         "Possible checks: which application flow updates the document concurrently (apps and query hashes in the finding), retry/backoff behaviour, transactions touching it. Fixes: serialize or queue writes per document, move counters/appended arrays to separate documents, keep transactions short. Validate with a concurrent-write load test and FTDC metrics.operation.writeConflicts.",
         "Never try to reveal the hashed target value; quote target_id, namespace and filter field names only."
       ]

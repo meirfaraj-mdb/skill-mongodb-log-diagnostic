@@ -58,7 +58,7 @@ OVERRIDABLE = frozenset({
     "jira_comment_on_existing", "jira_comment_every_days", "jira_ignored_resolutions", "jira_max_issues",
     "jira_summary_template", "jira_base_url",
     "jira_deployment", "slack_mode", "slack_priorities", "slack_channel", "slack_mentions",
-    "slack_repeat_after_days", "slack_max_findings", "notify_source",
+    "slack_repeat_after_days", "slack_max_findings", "notify_source", "notify_preview_images",
 })
 SUMMARY_FILE = "cluster-summary.md"
 NODE_REPORTS_SUMMARY_FILE = "cluster-summary.from-node-reports.md"
@@ -201,6 +201,7 @@ def settings(config: dict) -> dict:
             "max_findings": _int(cfg.get("slack_max_findings"), 10),
         },
         "timeout": _int(config.get("http_timeout_seconds"), 30),
+        "preview_images": _bool(cfg.get("notify_preview_images"), True),
     }
     _validate(s)
     return s
@@ -440,7 +441,8 @@ def collect_findings(store, layout: Layout, log_date: str, s: dict) -> tuple[lis
         for name in order:
             key = layout.cluster_report(log_date, name)
             if store.exists(key):
-                found = parse_findings(store.get_text(key), name)
+                from . import notification_previews
+                found = parse_findings(notification_previews.strip(store.get_text(key)), name)
                 if found:
                     findings, used = found, [name]
                     break
@@ -650,8 +652,12 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
                 entry["last_seen"] = log_date
                 out["existing"].append({"fingerprint": item["fingerprint"], "key": entry.get("key"),
                                         "first_seen": entry.get("first_seen"), "source": "ledger"})
+                out.setdefault("_preview", []).append({"key": entry.get("key"), "fields": jira_fields(
+                    item, s, log_date, links), "status": "Open" if entry.get("key") else "Already exported"})
                 continue
             updates.append({"fields": jira_fields(item, s, log_date, links)})
+            out.setdefault("_preview", []).append({"key": None, "fields": updates[-1]["fields"],
+                                                   "status": "Not created yet (import file)"})
             book[item["fingerprint"]] = {"key": None, "first_seen": log_date, "last_seen": log_date,
                                          "exported_at": today, "finding": item["finding"][:200]}
             out["exported"].append(item["fingerprint"])
@@ -684,14 +690,18 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
                 out["existing"].append({"fingerprint": fp, "key": found["key"], "status": found["status"],
                                         "source": "jira", "url": f"{j['base_url']}/browse/{found['key']}",
                                         "finding": item["finding"]})
+                out.setdefault("_preview", []).append({"key": found["key"], "status": found["status"] or "Open",
+                                                       "fields": jira_fields(item, s, log_date, links)})
                 if not found["done"]:
                     _still_present(client, item, entry, found, s, log_date, out)
                 continue
+        fields = jira_fields(item, s, log_date, links)
         try:
-            key = client.create(jira_fields(item, s, log_date, links))
+            key = client.create(fields)
         except Exception as exc:
             out["errors"].append({"fingerprint": fp, "error": str(exc)[:500]})
             continue
+        out.setdefault("_preview", []).append({"key": key, "fields": fields, "status": "To Do"})
         book[fp] = {"key": key, "first_seen": log_date, "last_seen": log_date, "created_at": today,
                     "status": "open", "finding": item["finding"][:200], "identity": item.get("identity", "")}
         out["created"].append({"fingerprint": fp, "key": key, "url": f"{j['base_url']}/browse/{key}",
@@ -905,7 +915,9 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http) -> d
         else:
             fresh.append(item)
     out["items"] = [i["fingerprint"] for i in fresh]
-    if not fresh:
+    if not fresh:  # already sent/exported earlier: still preview what the channel received
+        out["_preview"] = slack_payload(items, s, log_date, links)
+        out["_preview_note"] = "already sent earlier" if mode == "send" else "already exported earlier"
         return out
     payload = slack_payload(fresh, s, log_date, links)
     if mode == "json":
@@ -933,6 +945,7 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http) -> d
             out["errors"].append({"error": f"Slack post failed status={status} detail={detail}"})
             return out
         out["sent"] = True
+    out["_preview"] = payload
     for item in fresh:
         book[item["fingerprint"]] = {"last_sent": log_date, "mode": mode, "finding": item["finding"][:200]}
     return out
@@ -983,6 +996,8 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
             logger.exception("Notification channel %s failed", name)
             result[name] = {"mode": s[f"{name}_mode"], "errors": [{"error": str(exc)[:500]}]}
         errors += result[name].get("errors") or []
+    payloads = {name: result[name].pop("_preview", None) for name in ("jira", "slack")}
+    preview_notes = {name: result[name].pop("_preview_note", None) for name in ("jira", "slack")}
     if (result.get("jira") or {}).get("ignored"):
         try:
             result["summaries_marked_ignored"] = mark_ignored_in_summaries(store, layout, log_date, s, ledger)
@@ -992,6 +1007,14 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
     ledger["updated_at"] = result["generated_at"]
     store.put_text(lkey, json.dumps(ledger, indent=2, sort_keys=True), "application/json")
     result["ledger"] = store.uri(lkey)
+    from . import notification_previews as previews
+    if s["preview_images"]:
+        try:  # images of the Slack message / Jira issues, embedded at the end of the cluster summary
+            view = {k: {**(result.get(k) or {}), "_preview_note": preview_notes[k]} for k in ("jira", "slack")}
+            result["previews"] = previews.render(store, layout, log_date, s, view, payloads)
+        except Exception as exc:
+            logger.warning("Notification previews skipped error_type=%s", type(exc).__name__)
+            result["previews"] = {"error": type(exc).__name__}
     result["status"] = "partial" if errors else "ok"
     result["uri"] = store.put_text(layout.cluster_report(log_date, RESULT_FILE), json.dumps(result, indent=2),
                                    "application/json")
@@ -1001,6 +1024,11 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
             summary_links.update_related_documents(store, layout, log_date, result)
         except Exception as exc:
             logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+    if s["preview_images"]:
+        try:  # last section of the summary (after Related documents, which keeps it in place)
+            previews.apply(store, layout, log_date)
+        except Exception as exc:
+            logger.warning("Notification previews section skipped error_type=%s", type(exc).__name__)
     logger.info("Notifications env=%s jira=%s created=%d existing=%d ignored=%d exported=%d slack=%s sent=%s "
                 "errors=%d", s["environment"], s["jira_mode"], len(result["jira"].get("created", [])),
                 len(result["jira"].get("existing", [])), len(result["jira"].get("ignored", [])),
