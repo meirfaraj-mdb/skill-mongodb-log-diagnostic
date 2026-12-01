@@ -893,7 +893,7 @@ def _esc(text: str) -> str:
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def slack_payload(items: list[dict], s: dict, log_date: str, links: dict) -> dict:
+def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_items: list[dict] | None = None) -> dict:
     env = s["environment"].upper()
     title = f"[{env}] {len(items)} {'/'.join(s['slack_priorities'])} finding(s) — {s['cluster']} — {log_date}"
     blocks = [{"type": "header", "text": {"type": "plain_text", "text": title[:150]}}]
@@ -908,6 +908,17 @@ def slack_payload(items: list[dict], s: dict, log_date: str, links: dict) -> dic
     if len(items) > s["slack"]["max_findings"]:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
                        f"+{len(items) - s['slack']['max_findings']} more in the cluster summary"}]})
+    other_counts = []
+    for priority in PRIORITIES:
+        count = sum(1 for item in (other_items or []) if item["priority"] == priority)
+        if count:
+            noun = "issue" if count == 1 else "issues"
+            other_counts.append(f"{count} {priority} {noun}")
+    if other_counts:
+        count_text = (other_counts[0] if len(other_counts) == 1 else
+                      ", ".join(other_counts[:-1]) + " and " + other_counts[-1])
+        blocks.append({"type": "section", "text": {"type": "mrkdwn",
+                       "text": f"Also found {count_text} at other priority levels; details omitted."}})
     refs = " · ".join(f"{k}: `{_esc(v)}`" for k, v in links.items() if v)
     if refs:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": refs[:2900]}]})
@@ -917,7 +928,7 @@ def slack_payload(items: list[dict], s: dict, log_date: str, links: dict) -> dic
     return payload
 
 
-def _slack(items, s, log_date, links, ledger, store, layout, secrets, http) -> dict:
+def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_findings=None) -> dict:
     mode = s["slack_mode"]
     book = ledger.setdefault("slack", {})
     out = {"mode": mode, "priorities": s["slack_priorities"], "candidates": len(items), "sent": False,
@@ -935,11 +946,12 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http) -> d
         else:
             fresh.append(item)
     out["items"] = [i["fingerprint"] for i in fresh]
+    other_items = [item for item in (all_findings or []) if item["priority"] not in s["slack_priorities"]]
     if not fresh:  # already sent/exported earlier: still preview what the channel received
-        out["_preview"] = slack_payload(items, s, log_date, links)
+        out["_preview"] = slack_payload(items, s, log_date, links, other_items)
         out["_preview_note"] = "already sent earlier" if mode == "send" else "already exported earlier"
         return out
-    payload = slack_payload(fresh, s, log_date, links)
+    payload = slack_payload(fresh, s, log_date, links, other_items)
     if mode == "json":
         out["file"] = store.put_text(layout.cluster_report(log_date, SLACK_EXPORT_FILE),
                                      json.dumps({"messages": [payload]}, indent=2), "application/json")
@@ -1011,7 +1023,11 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
     errors = []
     for name, func, prios in (("jira", _jira, s["jira_priorities"]), ("slack", _slack, s["slack_priorities"])):
         try:
-            result[name] = func(by(prios), s, log_date, links, ledger, store, layout, secrets, http)
+            args = (by(prios), s, log_date, links, ledger, store, layout, secrets, http)
+            if name == "slack":
+                result[name] = func(*args, all_findings=findings)
+            else:
+                result[name] = func(*args)
         except Exception as exc:
             logger.exception("Notification channel %s failed", name)
             result[name] = {"mode": s[f"{name}_mode"], "errors": [{"error": str(exc)[:500]}]}

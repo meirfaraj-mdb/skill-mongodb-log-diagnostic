@@ -92,8 +92,10 @@ def _unavailable(reason: str, now: datetime) -> dict:
 def render(store, layout: Layout, log_date: str, s: dict, result: dict, payloads: dict) -> dict:
     """Render every active channel; returns {channel: rendered|unavailable: <reason>}."""
     data, status = _load(store, layout, log_date), {}
-    now = datetime.now(timezone.utc)
     active = {"slack": s["slack_mode"] != "off", "jira": s["jira_mode"] != "off"}
+    if not any(active.values()):
+        return {}
+    now = datetime.now(timezone.utc)
     try:
         skill = _skill()
         missing = None if skill._matplotlib_ok() else "matplotlib is not installed in this runtime (pip install matplotlib)"
@@ -102,6 +104,7 @@ def render(store, layout: Layout, log_date: str, s: dict, result: dict, payloads
     with tempfile.TemporaryDirectory(prefix="mldiag-preview-") as tmp:
         for channel in ("slack", "jira"):
             if not active[channel]:
+                data.pop(channel, None)
                 continue
             payload = payloads.get(channel)
             out = result.get(channel) or {}

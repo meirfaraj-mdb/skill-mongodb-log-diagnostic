@@ -3,6 +3,7 @@ import json
 import sys
 import unittest
 import urllib.parse
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -300,6 +301,32 @@ class SlackModesTest(unittest.TestCase):
         self.assertNotIn("COLLSCAN", text)  # P0 goes to Jira, not Slack, by default
         self.assertIn("<!subteam^S1>", text)
 
+    def test_json_payload_summarizes_unconfigured_priorities_without_details(self):
+        store = base_store()
+        n.run(cfg(slack_mode="json"), DAY, store=store)
+        msg = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])["messages"][0]
+        text = json.dumps(msg)
+        self.assertIn("1 P0 issue", text)
+        self.assertIn("1 P2 issue", text)
+        self.assertIn("details omitted", text)
+        self.assertNotIn("COLLSCAN", text)
+        self.assertNotIn("TLS warnings", text)
+
+    def test_preview_receives_the_count_only_slack_payload(self):
+        from agent import notification_previews as previews
+        preview_payloads = {}
+
+        def capture(*args, **kwargs):
+            preview_payloads.update(args[-1])
+            return {}
+
+        with mock.patch.object(previews, "render", side_effect=capture), \
+                mock.patch.object(previews, "apply", return_value=[]):
+            n.run(cfg(slack_mode="json"), DAY, store=base_store())
+        preview_text = json.dumps(preview_payloads["slack"])
+        self.assertIn("1 P0 issue", preview_text)
+        self.assertNotIn("COLLSCAN", preview_text)
+
     def test_send_mode_once_per_day_and_repeat_window(self):
         store, http = base_store(), FakeJira()
         conf = cfg(slack_mode="send", slack_repeat_after_days=3)
@@ -319,6 +346,16 @@ class SlackModesTest(unittest.TestCase):
         self.assertEqual((s["slack_mode"], s["jira_mode"]), ("off", "json"))
         with self.assertRaises(ValueError):
             n.settings(cfg(notify_env_overrides={"production": {"jira_api_token": "x"}}))
+
+
+class NotificationPreviewTest(unittest.TestCase):
+    def test_preview_is_not_generated_when_both_channels_are_disabled(self):
+        from agent import notification_previews as previews
+        store = base_store()
+        with mock.patch.object(previews, "_skill", side_effect=AssertionError("preview should be skipped")):
+            result = previews.render(store, LAYOUT, DAY, n.settings(cfg()), {}, {})
+        self.assertEqual(result, {})
+        self.assertNotIn(LAYOUT.cluster_report(DAY, previews.STORE_FILE), store.items)
 
 
 class NodeReportFallbackTest(unittest.TestCase):

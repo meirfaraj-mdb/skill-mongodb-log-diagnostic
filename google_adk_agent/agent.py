@@ -1,8 +1,19 @@
-"""Google ADK orchestration wrapper around the shared diagnostic pipeline."""
+"""Google ADK orchestration wrapper around the shared diagnostic pipeline.
+
+Streaming: Agent Engine ``stream_query`` emits one event per model turn, tool
+call and tool result. A single ``stage="all"`` call therefore shows nothing until
+the whole pipeline returns. By default the agent runs the stages one by one
+(download -> extract -> observability -> report, the same split as
+deploy/gcp/workflow.yaml) so the client sees a call/result pair and a status line
+per stage. Set MONGODB_LOG_DIAG_ADK_STAGEWISE=false to restore the single-call tools.
+"""
+
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import time
 from typing import Literal
 
 from .tls_diagnostics import log_gateway_tls_trust
@@ -16,36 +27,112 @@ from .runtime import configure_gcp_runtime
 
 logger = logging.getLogger(__name__)
 
+_FALSE = {"0", "false", "no", "off"}
+
 
 def _run(stage: str, log_date: str | None = None, skip_existing: bool = True) -> dict:
     """Run a deterministic pipeline stage and return an execution receipt."""
     configure_gcp_runtime()
     from agent.handler import run_pipeline
+
     return run_pipeline({"stage": stage, "log_date": log_date, "skip_existing": skip_existing,
                          "force_reextract": not skip_existing,
                          "refresh_observability": not skip_existing})
 
 
-def run_daily_diagnostics(log_date: str | None = None) -> dict:
-    """Run the daily pipeline (omitted date means D-1 in configured timezone)."""
-    return _run("all", log_date)
+async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = True) -> dict:
+    """Run the blocking pipeline in a worker thread so ADK keeps streaming events.
+
+    A synchronous tool would hold the event loop for the whole stage and delay every
+    event, including the function_call event that tells the client the stage started.
+    """
+    started = time.monotonic()
+    logger.info("ADK stage start stage=%s log_date=%s skip_existing=%s", stage, log_date, skip_existing)
+    try:
+        result = await asyncio.to_thread(_run, stage, log_date, skip_existing)
+    except Exception as error:  # report it as a tool result instead of aborting the stream
+        elapsed = round(time.monotonic() - started, 1)
+        logger.exception("ADK stage failed stage=%s log_date=%s elapsed_s=%s", stage, log_date, elapsed)
+        return {"stage": stage, "log_date": log_date, "status": "failed",
+                "error": f"{type(error).__name__}: {str(error)[:500]}", "elapsed_seconds": elapsed}
+    elapsed = round(time.monotonic() - started, 1)
+    logger.info("ADK stage done stage=%s log_date=%s elapsed_s=%s", stage, result.get("log_date"), elapsed)
+    return {**result, "status": result.get("status", "completed"), "elapsed_seconds": elapsed}
 
 
-def run_existing_bucket_diagnostics(log_date: str) -> dict:
+async def run_daily_diagnostics(log_date: str | None = None) -> dict:
+    """Run the daily pipeline in one call (omitted date means D-1 in configured timezone)."""
+    return await _run_off_loop("all", log_date)
+
+
+async def run_existing_bucket_diagnostics(log_date: str) -> dict:
     """Analyze GCS logs at <prefix>/<date>/<host>/<log>.gz without Atlas access.
 
     Set MONGODB_LOG_DIAG_INPUT_MODE=existing_bucket and provide a date.
     """
-    return _run("all", log_date)
+    return await _run_off_loop("all", log_date)
 
 
-def run_diagnostic_stage(
+async def run_diagnostic_stage(
     stage: Literal["download", "extract", "observability", "report"],
     log_date: str | None = None,
     skip_existing: bool = True,
 ) -> dict:
-    """Run one recovery/backfill stage for a YYYY-MM-DD date."""
-    return _run(stage, log_date, skip_existing)
+    """Run one pipeline stage for a YYYY-MM-DD date and return its receipt.
+
+    An omitted log_date means D-1 in the configured timezone; the resolved date is
+    returned in the receipt as log_date and must be reused for the following stages.
+    The receipt has status "completed" or "failed" (with error) and elapsed_seconds.
+    """
+    return await _run_off_loop(stage, log_date, skip_existing)
+
+
+def _stagewise() -> bool:
+    return os.environ.get("MONGODB_LOG_DIAG_ADK_STAGEWISE", "true").strip().lower() not in _FALSE
+
+
+def _existing_bucket_mode() -> bool:
+    return os.environ.get("MONGODB_LOG_DIAG_INPUT_MODE", "atlas_api").strip().lower() == "existing_bucket"
+
+
+_LEGACY_INSTRUCTION = (
+    "You operate the MongoDB Atlas log diagnostic workflow. "
+    "For a daily Atlas API run, call run_daily_diagnostics. "
+    "When the user asks to analyze existing GCS data without Atlas API access, "
+    "call run_existing_bucket_diagnostics and require a date. For a requested backfill or "
+    "recovery, call run_diagnostic_stage with exactly one requested stage. In existing-bucket mode, "
+    "do not run observability because it deliberately has no MongoDB or Atlas access. "
+    "Do not claim a run completed until the tool returns. Summarize only tool results."
+)
+
+
+def _stagewise_instruction(existing_bucket: bool) -> str:
+    if existing_bucket:
+        sequence = (
+            "This deployment analyzes logs already stored in GCS without Atlas API access. "
+            "A full run requires a YYYY-MM-DD date from the user; ask for it if missing. "
+            "Call run_diagnostic_stage with stage extract, then report, with that date. "
+            "Never run download or observability in this mode.\n"
+        )
+    else:
+        sequence = (
+            "For a full or daily run, call run_diagnostic_stage four times, one call per turn, in this "
+            "order: download, extract, observability, report. Pass the user's date to download, or omit it "
+            "for yesterday (D-1); then pass the log_date returned by download to every later stage.\n"
+        )
+    return (
+        "You operate the MongoDB Atlas log diagnostic workflow. The user sees your messages live, "
+        "so report progress as you go.\n"
+        + sequence +
+        "Before each stage call, write one short line such as 'Starting extract for 2026-11-30.' "
+        "After each result, write one line with the stage, its status and elapsed_seconds.\n"
+        "If a stage returns status failed: after a failed extract continue with the next stage "
+        "(as the scheduled workflow does) and say so; after any other failure stop and report the error.\n"
+        "For a requested backfill or recovery of a single stage, call run_diagnostic_stage only for that "
+        "stage. Pass skip_existing=false only when the user asks to force or redo the work.\n"
+        "Do not claim a stage or run completed until its tool returns. Summarize only tool results; "
+        "end with a short summary of all stages."
+    )
 
 
 def _orchestration_model_from_env() -> str:
@@ -76,20 +163,21 @@ def build_root_agent():
     """Construct the ADK agent with non-secret model configuration."""
     model = _orchestration_model_from_env()
     from google.adk.agents import LlmAgent
+
+    if _stagewise():
+        instruction = _stagewise_instruction(_existing_bucket_mode())
+        tools = [run_diagnostic_stage]
+    else:
+        instruction = _LEGACY_INSTRUCTION
+        tools = [run_daily_diagnostics, run_existing_bucket_diagnostics, run_diagnostic_stage]
+    logger.info("ADK tools=%s stagewise=%s", [t.__name__ for t in tools], _stagewise())
+
     return LlmAgent(
         name="mongodb_log_diagnostic",
         model=model,
         description="Runs MongoDB Atlas log diagnostics and uploads reports to Google Cloud Storage.",
-        instruction=(
-            "You operate the MongoDB Atlas log diagnostic workflow. "
-            "For a daily Atlas API run, call run_daily_diagnostics. "
-            "When the user asks to analyze existing GCS data without Atlas API access, "
-            "call run_existing_bucket_diagnostics and require a date. For a requested backfill or "
-            "recovery, call run_diagnostic_stage with exactly one requested stage. In existing-bucket mode, "
-            "do not run observability because it deliberately has no MongoDB or Atlas access. "
-            "Do not claim a run completed until the tool returns. Summarize only tool results."
-        ),
-        tools=[run_daily_diagnostics, run_existing_bucket_diagnostics, run_diagnostic_stage],
+        instruction=instruction,
+        tools=tools,
     )
 
 
