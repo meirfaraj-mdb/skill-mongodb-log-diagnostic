@@ -1,0 +1,159 @@
+"""Offline tests for the streaming-friendly ADK agent; never contact Vertex or Atlas."""
+import asyncio
+import importlib
+import os
+import sys
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+ENV_KEYS = ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+            "MONGODB_LOG_DIAG_ADK_MODEL", "MONGODB_LOG_DIAG_VERTEX_PROJECT",
+            "MONGODB_LOG_DIAG_ADK_STAGEWISE", "MONGODB_LOG_DIAG_INPUT_MODE")
+
+
+class StreamingAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = {k: os.environ.get(k) for k in ENV_KEYS}
+        os.environ["MONGODB_LOG_DIAG_ADK_MODEL"] = "gemini-2.5-flash"
+        os.environ["MONGODB_LOG_DIAG_VERTEX_PROJECT"] = "p"
+        for key in ("MONGODB_LOG_DIAG_ADK_STAGEWISE", "MONGODB_LOG_DIAG_INPUT_MODE"):
+            os.environ.pop(key, None)
+        self.calls = []
+        self.delay = 0.0
+        self.fail = None
+
+        def run_pipeline(event):
+            self.calls.append({**event, "thread": threading.current_thread().name})
+            time.sleep(self.delay)
+            if self.fail:
+                raise self.fail
+            return {"stage": event["stage"], "log_date": event["log_date"] or "2026-11-30"}
+
+        handler = types.ModuleType("agent.handler")
+        handler.run_pipeline = run_pipeline
+        agent_pkg = types.ModuleType("agent")
+        agent_pkg.__path__ = []
+        runtime = types.ModuleType("google_adk_agent.runtime")
+        runtime.configure_gcp_runtime = lambda: None
+        tls = types.ModuleType("google_adk_agent.tls_diagnostics")
+        tls.log_gateway_tls_trust = lambda: None
+        agents = types.ModuleType("google.adk.agents")
+        agents.LlmAgent = lambda **kwargs: kwargs
+        self.modules = patch.dict(sys.modules, {
+            "agent": agent_pkg, "agent.handler": handler,
+            "google_adk_agent.runtime": runtime, "google_adk_agent.tls_diagnostics": tls,
+            "google": types.ModuleType("google"), "google.adk": types.ModuleType("google.adk"),
+            "google.adk.agents": agents})
+        self.modules.start()
+        sys.modules.pop("google_adk_agent.agent", None)
+
+    def tearDown(self):
+        sys.modules.pop("google_adk_agent.agent", None)
+        self.modules.stop()
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def load(self):
+        return importlib.import_module("google_adk_agent.agent")
+
+    def test_default_is_stagewise_with_async_stage_tool(self):
+        module = self.load()
+        tools = module.root_agent["tools"]
+        self.assertEqual([t.__name__ for t in tools], ["run_diagnostic_stage"])
+        self.assertTrue(asyncio.iscoroutinefunction(tools[0]))
+        instruction = module.root_agent["instruction"]
+        order = [instruction.index(s) for s in ("download, extract, observability, report",)]
+        self.assertTrue(order)
+        self.assertIn("log_date returned by download", instruction)
+
+    def test_existing_bucket_instruction_skips_download_and_observability(self):
+        os.environ["MONGODB_LOG_DIAG_INPUT_MODE"] = "existing_bucket"
+        instruction = self.load().root_agent["instruction"]
+        self.assertIn("extract, then report", instruction)
+        self.assertIn("Never run download or observability", instruction)
+
+    def test_legacy_switch_restores_single_call_tools(self):
+        os.environ["MONGODB_LOG_DIAG_ADK_STAGEWISE"] = "false"
+        module = self.load()
+        names = [t.__name__ for t in module.root_agent["tools"]]
+        self.assertEqual(names, ["run_daily_diagnostics", "run_existing_bucket_diagnostics",
+                                 "run_diagnostic_stage"])
+        self.assertTrue(all(asyncio.iscoroutinefunction(t) for t in module.root_agent["tools"]))
+        self.assertIn("call run_daily_diagnostics", module.root_agent["instruction"])
+
+    def test_stage_runs_off_event_loop_and_returns_receipt(self):
+        module = self.load()
+        self.delay = 0.3
+
+        async def scenario():
+            ticks = 0
+            task = asyncio.create_task(module.run_diagnostic_stage("extract", "2026-11-29"))
+            while not task.done():
+                ticks += 1
+                await asyncio.sleep(0.02)
+            return ticks, await task
+
+        ticks, receipt = asyncio.run(scenario())
+        self.assertGreater(ticks, 5, "event loop was blocked while the stage ran")
+        self.assertNotEqual(self.calls[0]["thread"], threading.main_thread().name)
+        self.assertEqual(receipt["stage"], "extract")
+        self.assertEqual(receipt["log_date"], "2026-11-29")
+        self.assertEqual(receipt["status"], "completed")
+        self.assertGreaterEqual(receipt["elapsed_seconds"], 0.2)
+
+    def test_pipeline_event_unchanged(self):
+        module = self.load()
+        asyncio.run(module.run_diagnostic_stage("observability", None, skip_existing=False))
+        call = self.calls[0]
+        self.assertEqual(call["stage"], "observability")
+        self.assertIsNone(call["log_date"])
+        self.assertFalse(call["skip_existing"])
+        self.assertTrue(call["force_reextract"])
+        self.assertTrue(call["refresh_observability"])
+        asyncio.run(module.run_daily_diagnostics())
+        self.assertEqual(self.calls[1]["stage"], "all")
+
+    def test_failure_is_returned_as_result(self):
+        module = self.load()
+        self.fail = RuntimeError("boom " + "x" * 800)
+        receipt = asyncio.run(module.run_diagnostic_stage("report", "2026-11-30"))
+        self.assertEqual(receipt["status"], "failed")
+        self.assertTrue(receipt["error"].startswith("RuntimeError: boom"))
+        self.assertLessEqual(len(receipt["error"]), 520)
+
+
+class DescribeEventTests(unittest.TestCase):
+    def setUp(self):
+        self.describe = importlib.import_module("stream_agent_engine").describe_event
+
+    def test_call_result_text_and_partial(self):
+        call = {"content": {"parts": [{"function_call": {"name": "run_diagnostic_stage",
+                                                          "args": {"stage": "download"}}}]}}
+        self.assertEqual(self.describe(call), [("call", 'run_diagnostic_stage {"stage": "download"}')])
+        result = {"content": {"parts": [{"function_response": {"name": "run_diagnostic_stage", "response": {
+            "stage": "download", "status": "completed", "elapsed_seconds": 12.5}}}]}}
+        self.assertEqual(self.describe(result), [("result", "run_diagnostic_stage download completed (12.5s)")])
+        self.assertEqual(self.describe({"partial": True, "content": {"parts": [{"text": "Sta"}]}}),
+                         [("partial", "Sta")])
+        self.assertEqual(self.describe('{"content": {"parts": [{"text": "done"}]}}'), [("text", "done")])
+
+    def test_failed_result_and_error_event(self):
+        result = {"content": {"parts": [{"function_response": {"name": "run_diagnostic_stage", "response": {
+            "stage": "report", "status": "failed", "error": "RuntimeError: x"}}}]}}
+        self.assertEqual(self.describe(result), [("result", "run_diagnostic_stage report failed - RuntimeError: x")])
+        self.assertEqual(self.describe({"error_code": "MALFORMED"}), [("error", "MALFORMED")])
+
+
+if __name__ == "__main__":
+    unittest.main()
