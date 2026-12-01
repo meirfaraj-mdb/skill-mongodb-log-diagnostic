@@ -72,7 +72,7 @@ class ReportPriorityRules(unittest.TestCase):
         self.assertIn("| P2 | auth-failures-authenticationfailed", summary)
         self.assertIn("- P2: Authentication failures", summary)
         self.assertNotIn("P0", summary)
-        self.assertEqual(manifest["priority_rules_version"], "2026-11-10.1")
+        self.assertEqual(manifest["priority_rules_version"], "2026-11-29.1")
         self.assertNotIn("priority_decisions", manifest["reports"][0])
 
     def test_summary_only_rerun_reloads_node_decisions(self):
@@ -97,6 +97,42 @@ class ReportPriorityRules(unittest.TestCase):
         found = notifications.parse_findings(store.get_text(layout.cluster_report(DAY, "cluster-summary.md")),
                                              "cluster_summary")
         self.assertEqual([f["priority"] for f in found], ["P2"])
+
+
+class HighUsageAndVolumeEndToEnd(unittest.TestCase):
+    """CPU > 90% from metrics -> P0; a query hash seen > 100k times across nodes -> P1 (cluster summary)."""
+    cfg = {"prefix": "atlas-logs", "cluster_name": "c", "expected_node_count": 3}
+
+    def test_model_priorities_are_rewritten(self):
+        from agent import notifications
+        from tests.test_resource_investigation import payload
+        layout = Layout("atlas-logs")
+        op = {"namespace": "shop.orders", "plan_summary": "COLLSCAN", "query_hash": "ABCDEF12", "count": 40_000,
+              "duration_ms": {"min": 100, "median": 200, "max": 900, "avg": 200},
+              "sample_query_shape": {"find": "?", "filter": {"a": "?"}}}
+        extract = {"metadata": {"time_range": {"first": f"{DAY}T00:00:00Z", "last": f"{DAY}T23:59:00Z"}},
+                   "slow": {"operations": [op]}, "error_scan": {"groups": []}}
+        items = {layout.extract(DAY, h, "mongodb", "extractionOccurence.json"): extract for h in NODES}
+        items[layout.observability(DAY, NODES[0], "metrics")] = payload([20] * 12 + [95, 96] + [20] * 10)
+        store = Store(items)
+
+        class Model:
+            def generate(self, system, user):
+                rows = ("| P1 | High CPU usage, normalized CPU 96% | 2 samples | Latency | Fix scan | High |\n"
+                        "| P2 | COLLSCAN on shop.orders query hash ABCDEF12 | 120,000 ops | CPU | Index | High |\n")
+                head = "## Executive summary\n\n- Risks.\n\n" if "Cluster `" in user else "# Report\n\n"
+                return (head + "## Prioritized findings\n\n| Priority | Finding | Evidence | Impact | "
+                        "Recommended resolution | Confidence |\n|---|---|---|---|---|---|\n" + rows)
+
+        report_stage.run(self.cfg, DAY, store=store, llm=Model())
+        node0 = store.get_text(layout.report(DAY, NODES[0], "mongodb", "report.md"))
+        self.assertIn("| P0 | High CPU usage", node0)
+        self.assertIn("| P2 | COLLSCAN on shop.orders", node0)  # 40k on one node: below 100k
+        summary = store.get_text(layout.cluster_report(DAY, "cluster-summary.md"))
+        self.assertIn("| P0 | High CPU usage", summary)
+        self.assertIn("| P1 | COLLSCAN on shop.orders query hash ABCDEF12", summary)  # 3 x 40k = 120k
+        found = notifications.parse_findings(summary, "cluster_summary")
+        self.assertEqual(sorted(f["priority"] for f in found), ["P0", "P1"])
 
 
 if __name__ == "__main__":

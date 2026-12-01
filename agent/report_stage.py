@@ -278,7 +278,9 @@ RESOURCE_INSTRUCTIONS = (
     "query hash, plan summary, occurrences in the window, duration/cpuNanos/docsExamined/storage bytes read, "
     "co-occurring errors) with confidence. Call causes plausible, never confirmed. If no occurrence falls in "
     "the window say 'source not identified from the available evidence'. For a rule not triggered write one "
-    "line with the observed maximum; for status no_data say it was not evaluated and why. Before blaming "
+    "line with the observed maximum; for status no_data say it was not evaluated and why. Every triggered "
+    "rule is also a P0 row in the Prioritized findings table (rule high_resource_usage in priority_decisions). "
+    "Before blaming "
     "CPU capacity or an individual query, read each episode's `contention`: when its verdict is "
     "hot_document_contention_likely the first-ranked cause is write contention on one document (conflict "
     "retries burn CPU and hold write tickets), so say so, refer to the write contention section, and do not "
@@ -297,8 +299,9 @@ CONCURRENCY_INSTRUCTIONS = (
     "hashed target id, writes, write conflicts and their share of the window, peak writes per minute, ratio "
     "of slow operations and slow-operation CPU versus baseline, apps and query hashes), the mechanism (each "
     "write conflict is a retry that burns CPU and holds a write ticket, so the whole node slows down) and "
-    "application-side fixes. Rank it above CPU capacity, index and individual-query findings in the same "
-    "window and say that a larger tier or an index will not remove it. Never try to reveal hashed target "
+    "application-side fixes. Rank it above CPU capacity, index and individual-query causes in the same "
+    "window (a triggered high-resource-usage row stays P0 and names this contention as its cause) and say "
+    "that a larger tier or an index will not remove it. Never try to reveal hashed target "
     "values. List `coverage.heavy_groups_without_samples_in_windows` as a data limitation. When status is "
     "not_extracted, say in one line that write conflicts were not extracted (older parser), never that "
     "there were none. When `conflict_documents` / `conflict_queries` are present (only when writeConflicts > 0 "
@@ -429,11 +432,12 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
                 "baselines_missing": [l for l, _, _ in BASELINES if l not in {d["label"] for d in diffs}],
                 "comparisons": diffs}
     # Deterministic priorities, evaluated on the FULL extract before any size reduction.
-    decisions = priority_rules.evaluate(current, rules, diffs, findings)
-    logger.info("Priority rules node=%s version=%s slow=%d auth=%s contention=%d", host_dir,
+    decisions = priority_rules.evaluate(current, rules, diffs, findings, analysis)
+    logger.info("Priority rules node=%s version=%s slow=%d auth=%s contention=%d high_usage=%s", host_dir,
                 decisions.get("rules_version"), len(decisions["slow_operations"]),
                 [(a["type"], a["count"], a["priority"] or a["placement"]) for a in decisions["auth_failures"]],
-                len(decisions["hot_document_contention"]))
+                len(decisions["hot_document_contention"]),
+                [(d["resource"], d["priority"]) for d in decisions.get("high_resource_usage", [])])
 
     raw_docs = {"enabled": True}
 
@@ -1012,8 +1016,9 @@ def _priority_context(results, rules: dict | None) -> tuple[dict | None, str, st
     """Merged node decisions + the rules text and document for a cluster-summary prompt."""
     if not rules:
         return None, "", ""
-    merged = priority_rules.merge_decisions([r.get("priority_decisions") for r in results])
-    if not (merged["slow_operations"] or merged["auth_failures"] or merged["hot_document_contention"]):
+    merged = priority_rules.merge_decisions([r.get("priority_decisions") for r in results], rules)
+    if not (merged["slow_operations"] or merged["auth_failures"] or merged["hot_document_contention"]
+            or merged["high_resource_usage"]):
         return None, "", ""
     return (merged, "\n\n" + priority_rules.render_prompt(rules),
             "\n\n" + _doc("priority_decisions", {"scope": "cluster"},
