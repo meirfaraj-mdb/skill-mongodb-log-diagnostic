@@ -745,7 +745,8 @@ if [[ "$REPORT_PROVIDER" != none ]]; then
     note "Generating $REPORT_PROVIDER reports into the selected bucket (--force-report: stored reports are replaced)"
     report_args+=(--force-report)
   else
-    # Reports already stored for the day are kept (MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false also regenerates).
+    # Complete reports already stored are kept, node by node; missing/partial node reports and missing or
+    # stale cluster summaries are generated (MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false regenerates all).
     note "Generating $REPORT_PROVIDER reports into the selected bucket (reports already stored are kept; --force-report regenerates)"
   fi
   if [[ "$BATCH" == yes ]]; then

@@ -9,6 +9,9 @@ like ``python -m agent.handler`` but never aborts the caller:
   ones stored (downloads, extracts, metrics and reports are skipped when already present);
 * in all-clusters mode a cluster that still fails is retried on its own, so one bad cluster
   never blocks the others;
+* a report step that left partial node reports (fallback after a model error) or no cluster summary
+  is re-run the same number of times; node reports are checked one by one, so only the partial or
+  missing ones and then the summary are regenerated;
 * partial results (failed hosts, extracts, node reports, observability errors, notifications)
   are recorded as issues, not raised;
 * every issue is appended as one JSON line to ``--issues``; ``--summary`` prints them at the end.
@@ -26,6 +29,8 @@ from typing import Callable
 from .common import logger
 
 STAGE_KEYS = ("download", "extract", "observability", "report", "notify")
+REPORT_STAGES = {"all": "report", "report": "report", "cluster-summary": "cluster-summary",
+                 "cluster-summary-md": "cluster-summary-md"}
 
 
 def _int_env(name: str, default: int) -> int:
@@ -97,6 +102,47 @@ def with_retries(label: str, func: Callable[[], dict], retries: int, delay: floa
     return None, errors
 
 
+def _report_gaps(result: dict) -> list[str]:
+    """Node reports still partial (fallback after a model error) and a cluster summary not written."""
+    part = _stage_result(result, "report")
+    gaps = [f"{f.get('node')}/{f.get('log_name')}" for f in part.get("failed") or [] if isinstance(f, dict)]
+    if part and len(part.get("reports") or []) > 1 and not (part.get("cluster_summary")
+                                                            or part.get("cluster_summary_from_node_reports")):
+        gaps.append("cluster summary")
+    return gaps
+
+
+def retry_partial_reports(label: str, event: dict, config: dict, result: dict, retries: int, delay: float,
+                          sleep: Callable[[float], None] = time.sleep) -> dict:
+    """Re-run the report step while node reports are partial or the cluster summary is missing.
+
+    Node reports are checked one by one, so a re-run regenerates only the partial/missing node
+    reports and then the summary; complete reports are kept. Returns ``result`` with its latest report.
+    """
+    from . import handler
+    stage = REPORT_STAGES.get(event.get("stage") or "all")
+    if not stage or not isinstance(result, dict):
+        return result
+    for attempt in range(1, retries + 1):
+        gaps = _report_gaps(result)
+        if not gaps:
+            break
+        logger.warning("%s: incomplete report (%s), regenerating attempt=%d/%d", label, ", ".join(gaps),
+                       attempt, retries)
+        sleep(delay * attempt)
+        try:
+            again = handler.run_pipeline({**event, "stage": stage, "log_date": result.get("log_date")
+                                          or event.get("log_date")}, config)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as error:
+            logger.warning("%s: report retry failed: %s", label, _error_text(error))
+            continue
+        if isinstance(again.get("report"), dict):
+            result = {**result, "report": again["report"]}
+    return result
+
+
 def run_stage(event: dict, config: dict | None = None, retries: int | None = None, delay: float | None = None,
               sleep: Callable[[float], None] = time.sleep) -> tuple[dict | None, list[dict]]:
     """Run one stage with retries; in all-clusters mode retry each failed cluster on its own."""
@@ -115,6 +161,7 @@ def run_stage(event: dict, config: dict | None = None, retries: int | None = Non
             issues.append({"stage": stage, "cluster": config.get("cluster_name") or None, "item": None,
                            "issue": f"failed after {len(errors)} attempt(s): {errors[-1]}"})
             return None, issues
+        result = retry_partial_reports(f"stage {stage}", event, config, result, retries, delay, sleep)
     else:
         # One pass over every cluster, then only the clusters that failed are retried (never the healthy ones).
         first, errors = with_retries(f"stage {stage}", lambda: handler.run_pipeline(dict(event), config), 0, 0, sleep)
@@ -135,6 +182,11 @@ def run_stage(event: dict, config: dict | None = None, retries: int | None = Non
         targets = dict(handler.cluster_targets(config)) if failed_names else {}
         for name, entry in list(result.get("clusters", {}).items()):
             if entry.get("status") != "failed":
+                if _report_gaps(entry):
+                    cfg = targets.get(name) or handler.cluster_config(config, name)
+                    entry = retry_partial_reports(f"stage {stage} cluster {name}", event, cfg, entry,
+                                                  retries, delay, sleep)
+                    result["clusters"][name] = entry
                 issues.extend(result_issues(entry, stage, name))
                 continue
             cfg = targets.get(name) or handler.cluster_config(config, name)
@@ -154,6 +206,8 @@ def run_stage(event: dict, config: dict | None = None, retries: int | None = Non
                                "issue": f"failed after {attempts} attempt(s): "
                                         f"{(cluster_errors or [entry.get('error')])[-1]}"})
                 continue
+            retried = retry_partial_reports(f"stage {stage} cluster {name}", event, cfg, retried,
+                                            retries, delay, sleep)
             result["clusters"][name] = {"prefix": cfg["prefix"], **retried}
             issues.extend(result_issues(retried, stage, name))
         result["failed_clusters"] = [n for n, c in result.get("clusters", {}).items() if c.get("status") == "failed"]

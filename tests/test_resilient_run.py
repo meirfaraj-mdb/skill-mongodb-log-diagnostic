@@ -112,6 +112,41 @@ class ResilientRunTest(unittest.TestCase):
         self.assertEqual([i["item"] for i in issues], ["h1", None])
         self.assertIn("metrics failed (HTTPError)", issues[0]["issue"])
 
+    def test_partial_node_report_is_regenerated_by_report_retry(self):
+        partial = {"status": "partial", "reports": [{}, {}], "cluster_summary": None,
+                   "failed": [{"node": "h2", "log_name": "mongodb", "error": "LLM timeout"}]}
+        complete = {"status": "completed", "reports": [{}, {}], "cluster_summary": "s3://b/c.md", "failed": []}
+        calls = []
+
+        def report(config, log_date, summary_only=False):
+            calls.append(summary_only)
+            return partial if len(calls) == 1 else complete
+        with mock.patch.object(handler.report_stage, "run", report):
+            result, issues = resilient_run.run_stage({"stage": "report", "log_date": DAY}, config=ONE,
+                                                     retries=2, delay=1, sleep=self.sleeps.append)
+        self.assertEqual(calls, [False, False])
+        self.assertEqual(result["report"]["status"], "completed")
+        self.assertEqual(issues, [])
+        self.assertEqual(self.sleeps, [1])
+
+    def test_report_gaps_still_present_after_retries_are_listed(self):
+        partial = {"status": "partial", "reports": [{}, {}], "cluster_summary": None, "failed": []}
+        calls = []
+        with mock.patch.object(handler.report_stage, "run",
+                               lambda c, d, summary_only=False: calls.append(1) or partial):
+            _, issues = resilient_run.run_stage({"stage": "report", "log_date": DAY}, config=ONE,
+                                                retries=2, delay=0, sleep=self.sleeps.append)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([i["issue"] for i in issues], ["cluster summary not written"])
+
+    def test_report_gaps(self):
+        self.assertEqual(resilient_run._report_gaps({"report": {"reports": [{}, {}], "cluster_summary": "x"}}), [])
+        self.assertEqual(resilient_run._report_gaps({"report": {"reports": [{}], "cluster_summary": None}}), [])
+        self.assertEqual(resilient_run._report_gaps(
+            {"report": {"reports": [{}, {}], "cluster_summary_from_node_reports": "y",
+                        "failed": [{"node": "h1", "log_name": "mongodb"}]}}), ["h1/mongodb"])
+        self.assertEqual(resilient_run._report_gaps({"observability": {}}), [])
+
     def test_failed_downloads_extracts_reports_are_listed(self):
         result = {"download": {"failed": [{"host": "h2", "log_name": "mongodb", "error": "HTTP 503"}]},
                   "extract": {"failed": [{"host_dir": "h3", "error": "parse"}]},
