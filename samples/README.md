@@ -199,7 +199,8 @@ temporary 0600 file in the format of `secret.notifications.example.json`.
      Atlas private key, the Anthropic API key, the MongoDB URI template, and the Jira/Slack tokens
      and webhook URL. Answering `no` deletes secrets saved earlier.
 2. **Next runs** with `--profile NAME`: every question shows the saved answer. Press Enter to keep
-   it, or type `-` to answer blank (for example a blank cluster name = every cluster). Secret
+   it, or type `-` to answer blank (for example a blank cluster name = every
+   dedicated M10+ cluster; shared M0/M2/M5/Flex tiers are skipped). Secret
    questions say `Enter keeps the one saved in profile NAME` and never show the value.
 3. **`--yes`** uses every saved answer and secret without asking. It only asks for secrets the
    profile does not have, and for questions it has no answer for. Jira `create` and Slack `send` run

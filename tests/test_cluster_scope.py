@@ -43,6 +43,12 @@ CLUSTERS = {
                 "/?ssl=true&authSource=admin"}},
     "analytics": {"name": "analytics", "connectionStrings": {}},
     "paused-one": {"name": "paused-one", "paused": True},
+    # Shared tiers below M10: Atlas exposes no logs / observability, never processed in all-clusters mode.
+    "free-m0": {"name": "free-m0", "replicationSpecs": [{"regionConfigs": [
+        {"providerName": "TENANT", "backingProviderName": "AWS", "electableSpecs": {"instanceSize": "M0"}}]}]},
+    "flex-one": {"name": "flex-one", "replicationSpecs": [{"regionConfigs": [
+        {"providerName": "FLEX", "backingProviderName": "AWS", "electableSpecs": {"instanceSize": "FLEX"}}]}]},
+    "legacy-m5": {"name": "legacy-m5", "providerSettings": {"providerName": "TENANT", "instanceSizeName": "M5"}},
 }
 
 
@@ -101,6 +107,40 @@ class TargetHostsTest(unittest.TestCase):
     def test_list_clusters_skips_paused(self):
         self.assertEqual(atlas.list_clusters(FakeAtlas(), "g"), ["prod", "prod-eu", "analytics"])
 
+    def test_list_clusters_skips_shared_tiers_below_m10(self):
+        skipped = []
+        self.assertEqual(atlas.list_clusters(FakeAtlas(), "g", skipped=skipped), ["prod", "prod-eu", "analytics"])
+        self.assertEqual({s["name"]: s["status"] for s in skipped},
+                         {"paused-one": "skipped_paused", "free-m0": "skipped_shared_tier",
+                          "flex-one": "skipped_shared_tier", "legacy-m5": "skipped_shared_tier"})
+        self.assertIn("free-m0", atlas.list_clusters(FakeAtlas(), "g", include_shared=True))
+
+
+class SharedTierTest(unittest.TestCase):
+    def region(self, provider, size, **extra):
+        return {"replicationSpecs": [{"regionConfigs": [
+            {"providerName": provider, "electableSpecs": {"instanceSize": size, "nodeCount": 3}, **extra}]}]}
+
+    def test_shared_tiers(self):
+        self.assertEqual(atlas.shared_tier(self.region("TENANT", "M0")), "M0")
+        self.assertEqual(atlas.shared_tier(self.region("TENANT", "M2")), "M2")
+        self.assertEqual(atlas.shared_tier(self.region("FLEX", "FLEX")), "FLEX")
+        self.assertEqual(atlas.shared_tier({"providerSettings": {"providerName": "TENANT",
+                                                                 "instanceSizeName": "M5",
+                                                                 "effectiveInstanceSizeName": "FLEX"}}), "FLEX/M5")
+        self.assertEqual(atlas.shared_tier({"providerSettings": {"providerName": "SERVERLESS"}}), "SERVERLESS")
+        self.assertEqual(atlas.shared_tier({"replicationSpecs": [{"regionConfigs": [
+            {"providerName": "TENANT", "electableSpecs": {"effectiveInstanceSize": "FLEX"}}]}]}), "FLEX")
+
+    def test_dedicated_tiers_are_kept(self):
+        for size in ("M10", "M20", "M30", "M40_NVME", "R40", "M200"):
+            self.assertIsNone(atlas.shared_tier(self.region("AWS", size)), size)
+        self.assertIsNone(atlas.shared_tier({"providerSettings": {"providerName": "GCP", "instanceSizeName": "M10"}}))
+
+    def test_missing_tier_is_kept(self):
+        self.assertIsNone(atlas.shared_tier({"name": "x"}))
+        self.assertIsNone(atlas.shared_tier({"name": "x", "replicationSpecs": [{"regionConfigs": [{}]}]}))
+
 
 class SelectedClusterStagesTest(unittest.TestCase):
     def test_download_only_cluster_nodes_prefix_unchanged(self):
@@ -142,6 +182,23 @@ class AllClustersTest(unittest.TestCase):
             self.assertTrue(selected(cluster) and any(h.startswith(host) for h in selected(cluster)), key)
         self.assertEqual({e["cluster"] for e in out["download"]["logs"]}, {"prod", "prod-eu", "analytics"})
         self.assertEqual(out["clusters"]["prod"]["prefix"], "atlas-logs/prod")
+
+    def test_shared_tier_clusters_are_skipped_not_downloaded(self):
+        out = handler.run_pipeline({"stage": "download", "log_date": DAY}, config={**BASE, "cluster_name": ""})
+        self.assertEqual(list(out["clusters"]), ["prod", "prod-eu", "analytics"])
+        self.assertEqual(out["skipped_shared_clusters"], {"free-m0": "M0", "flex-one": "FLEX", "legacy-m5": "M5"})
+        self.assertNotIn("failed_clusters", out)
+        self.assertFalse(any(k.split("/")[1] in ("free-m0", "flex-one", "legacy-m5")
+                             for k in self.store.list_keys("atlas-logs/")))
+        self.assertEqual({e["cluster"] for e in out["download"]["logs"]}, {"prod", "prod-eu", "analytics"})
+
+    def test_only_shared_clusters_raise_clear_error(self):
+        saved = dict(CLUSTERS)
+        self.addCleanup(lambda: (CLUSTERS.clear(), CLUSTERS.update(saved)))
+        for name in ("prod", "prod-eu", "analytics"):
+            CLUSTERS.pop(name)
+        with self.assertRaisesRegex(RuntimeError, "No dedicated .M10.. cluster.*free-m0"):
+            handler.run_pipeline({"stage": "download", "log_date": DAY}, config={**BASE, "cluster_name": ""})
 
     def test_cluster_without_hosts_is_skipped_not_fatal(self):
         CLUSTERS["empty"] = {"name": "empty", "connectionStrings": {}}

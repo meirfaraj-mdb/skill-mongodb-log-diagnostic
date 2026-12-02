@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("atlas_logs")
 
-# ``cluster_name`` is optional: empty means "every cluster of the project" (see list_clusters).
+# ``cluster_name`` is optional: empty means "every dedicated (M10+) cluster of the project" (see list_clusters).
 REQUIRED_KEYS = ["atlas_public_key", "atlas_private_key", "group_id", "timezone", "api_version"]
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
 # Label of an Atlas node host name after the cluster prefix: shard-00-00, config-00-01,
@@ -130,8 +130,72 @@ def list_processes(client, group_id: str) -> list[dict]:
         page += 1
 
 
-def list_clusters(client, group_id: str, include_paused: bool = False) -> list[str]:
-    """Names of the project's clusters (paused clusters are skipped: they produce no logs)."""
+# Shared / multi-tenant tiers (M0 free, M2, M5, Flex, Serverless): Atlas exposes no log download,
+# metrics or Performance Advisor for them, so an all-clusters run must skip them.
+_SHARED_PROVIDERS = {"TENANT", "FLEX", "SERVERLESS"}
+_SHARED_SIZES = {"M0", "M2", "M5", "FLEX", "SERVERLESS"}
+_TIER_NUMBER = re.compile(r"^[MR](\d+)")
+MIN_DEDICATED_TIER = 10
+
+
+def _cluster_sizes(cluster: dict) -> tuple[set[str], set[str]]:
+    """(provider names, instance sizes) of a /clusters item, for both API schemas.
+
+    2024-08-05+: replicationSpecs[].regionConfigs[].{providerName, *Specs.instanceSize, effectiveInstanceSize};
+    2023-01-01: providerSettings.{providerName, instanceSizeName, effectiveInstanceSizeName}.
+    """
+    providers, sizes = set(), set()
+
+    def add(value, bucket):
+        if isinstance(value, str) and value.strip():
+            bucket.add(value.strip().upper())
+
+    settings = cluster.get("providerSettings")
+    if isinstance(settings, dict):
+        add(settings.get("providerName"), providers)
+        add(settings.get("instanceSizeName"), sizes)
+        add(settings.get("effectiveInstanceSizeName"), sizes)
+    for spec in cluster.get("replicationSpecs") or []:
+        for region in (spec.get("regionConfigs") or []) if isinstance(spec, dict) else []:
+            if not isinstance(region, dict):
+                continue
+            add(region.get("providerName"), providers)
+            for key in ("electableSpecs", "readOnlySpecs", "analyticsSpecs"):
+                hw = region.get(key)
+                if isinstance(hw, dict) and (hw.get("nodeCount") is None or hw.get("nodeCount")):
+                    add(hw.get("instanceSize"), sizes)
+                    add(hw.get("effectiveInstanceSize"), sizes)
+    return providers, sizes
+
+
+def shared_tier(cluster: dict) -> str | None:
+    """Tier label when ``cluster`` is shared (< M10: M0/M2/M5, Flex, Serverless), else None.
+
+    Unknown or missing sizes are treated as dedicated (never skip a cluster on missing data).
+    """
+    providers, sizes = _cluster_sizes(cluster)
+    shared = sorted(sizes & _SHARED_SIZES)
+    for size in sizes:
+        match = _TIER_NUMBER.match(size)
+        if match and int(match.group(1)) < MIN_DEDICATED_TIER and size not in shared:
+            shared.append(size)
+    if shared:
+        return "/".join(shared)
+    if providers & _SHARED_PROVIDERS:
+        return "/".join(sorted(providers & _SHARED_PROVIDERS))
+    return None
+
+
+def list_clusters(client, group_id: str, include_paused: bool = False, include_shared: bool = False,
+                  skipped: list | None = None) -> list[str]:
+    """Names of the project's clusters usable for log diagnostics.
+
+    Skipped (they produce no downloadable logs or observability data):
+    - paused clusters;
+    - shared tiers below M10 (M0/M2/M5, Flex, Serverless): Atlas log download, metrics and
+      Performance Advisor are not available for them.
+    When ``skipped`` is a list, one ``{"name", "status", "tier"}`` dict is appended per skipped cluster.
+    """
     names, page, size = [], 1, 500
     while True:
         payload = client.get_json(f"/groups/{quote(group_id, safe='')}/clusters",
@@ -143,6 +207,15 @@ def list_clusters(client, group_id: str, include_paused: bool = False) -> list[s
                 continue
             if item.get("paused") and not include_paused:
                 logger.info("Cluster %s is paused: skipped", name)
+                if skipped is not None:
+                    skipped.append({"name": name, "status": "skipped_paused", "tier": None})
+                continue
+            tier = shared_tier(item)
+            if tier and not include_shared:
+                logger.info("Cluster %s is a shared tier (%s, below M10): skipped, Atlas provides no "
+                            "logs or observability for it", name, tier)
+                if skipped is not None:
+                    skipped.append({"name": name, "status": "skipped_shared_tier", "tier": tier})
                 continue
             names.append(name)
         if not batch or len(batch) < size:
@@ -416,7 +489,8 @@ def main(argv=None) -> int:
     if args.cmd == "list-clusters":
         print(json.dumps(list_clusters(AtlasClient(config), config["group_id"]), indent=2))
         return 0
-    # Empty cluster_name: every cluster of the project, each under its own <cluster>/ folder.
+    # Empty cluster_name: every dedicated (M10+) cluster of the project, each under its own <cluster>/
+    # folder. Shared tiers (M0/M2/M5, Flex) are skipped: Atlas exposes no logs for them.
     clusters = [config["cluster_name"]] if config.get("cluster_name") else \
         list_clusters(AtlasClient(config), config["group_id"])
     multi = not config.get("cluster_name")

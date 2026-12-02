@@ -22,6 +22,8 @@ replica set is `<prefix>-shard-N` / `<prefix>-config-N`, where `<prefix>` is the
 `atlas-xxxx` prefix learned from the cluster's own hosts. `cluster-a` never matches `cluster-a-eu`. `host_selector`
 only narrows that set further. Processes with `typeName == NO_DATA` are ignored.
 
-Empty `cluster_name`: `list_clusters()` returns the project clusters (paused ones skipped) and the caller runs each
-cluster separately. The CLI writes `<output-dir>/<cluster>/<date>/...`; the agent writes `<prefix>/<cluster>/<date>/...`.
+Empty `cluster_name`: `list_clusters()` returns the project clusters and the caller runs each cluster separately.
+Paused clusters and shared tiers below M10 (M0/M2/M5, Flex, Serverless: `providerName` `TENANT`/`FLEX`/`SERVERLESS`
+or an instance size below M10) are skipped, because Atlas provides no log download, metrics or Performance
+Advisor for them. A cluster whose tier is missing from the API response is kept. The CLI writes `<output-dir>/<cluster>/<date>/...`; the agent writes `<prefix>/<cluster>/<date>/...`.
 With a cluster selected the layout is unchanged (`<prefix>/<date>/...`).

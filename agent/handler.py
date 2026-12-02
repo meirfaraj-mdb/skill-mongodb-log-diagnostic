@@ -36,17 +36,28 @@ def cluster_config(config: dict, cluster_name: str) -> dict:
 def run_all_clusters(event: dict, config: dict) -> dict:
     """No cluster selected: list the project clusters and run the stages once per cluster.
 
+    Shared tiers below M10 (M0/M2/M5, Flex) and paused clusters are not processed: Atlas exposes
+    no logs or observability for them. Shared ones are listed in ``skipped_shared_clusters`` (name -> tier).
+
     Each cluster is isolated under ``<prefix>/<cluster>/...`` (only its own nodes), so
     extraction, observability, reports and notifications never mix clusters. A failing or
     empty cluster does not stop the others; the run fails only when every cluster failed.
     """
     atlas = skills.atlas_logs()
-    clusters = event.get("clusters") or atlas.list_clusters(atlas.AtlasClient(config), config["group_id"])
+    # Paused clusters and shared tiers below M10 (M0/M2/M5, Flex) are skipped by list_clusters:
+    # Atlas provides no log download or observability (metrics, Performance Advisor) for them.
+    skipped: list[dict] = []
+    clusters = event.get("clusters") or atlas.list_clusters(atlas.AtlasClient(config), config["group_id"],
+                                                            skipped=skipped)
     log_date = event.get("log_date") or os.environ.get("LOG_DATE")
     if not log_date or log_date == "auto":
         log_date = atlas.previous_day(config["timezone"])
+    shared = [s["name"] for s in skipped if s.get("status") == "skipped_shared_tier"]
+    if shared:
+        logger.info("Shared-tier cluster(s) below M10 skipped (no Atlas logs/observability): %s", shared)
     if not clusters:
-        raise RuntimeError(f"No cluster found in project {config.get('group_id')}")
+        detail = f"; shared-tier clusters below M10 skipped: {shared}" if shared else ""
+        raise RuntimeError(f"No dedicated (M10+) cluster found in project {config.get('group_id')}{detail}")
     stage = event.get("stage") or "all"
     # Explicit log selections (AWS Step Functions extract map) carry their cluster.
     by_cluster: dict | None = None
@@ -57,6 +68,10 @@ def run_all_clusters(event: dict, config: dict) -> dict:
         clusters = [c for c in clusters if c in by_cluster] or [c for c in by_cluster if c]
     logger.info("No cluster selected: %d cluster(s) in project: %s", len(clusters), clusters)
     out: dict = {"log_date": log_date, "stage": stage, "cloud": config.get("cloud"), "clusters": {}}
+    if shared:
+        # Not in out["clusters"]: those are the processed clusters, each with its own prefix.
+        out["skipped_shared_clusters"] = {s["name"]: s.get("tier") for s in skipped
+                                          if s.get("status") == "skipped_shared_tier"}
     all_logs, failures = [], []
     for name in clusters:
         cfg = cluster_config(config, name)
