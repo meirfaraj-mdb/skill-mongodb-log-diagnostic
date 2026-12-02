@@ -83,6 +83,25 @@ Reports, in more detail:
 - `--force-report` regenerates every node report and summary: one model call per node plus one per
   summary.
 
+### Retries and failures
+
+The script never stops on a failed step. Each stage (download, extract, observability, report,
+notify) runs through `python -m agent.resilient_run`:
+
+- A step that raises (Atlas 429/5xx, network, model timeout, an unexpected result) is retried
+  `MONGODB_LOG_DIAG_STEP_RETRIES` times (default `2`), waiting `MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS`
+  (default `15`, growing per attempt). A retry reuses what is already stored (see Reruns above).
+- With an empty cluster name, only the clusters that failed are retried; the other clusters keep their result.
+- What still fails, and partial results (failed host downloads, extracts, node reports, observability
+  errors, notifications, a missing cluster summary), are recorded and listed once at the end:
+
+```text
+==> Run completed with 1 issue(s):
+  1. [2026-12-01 observability cluster=prod-sports-events-2] failed after 3 attempt(s): KeyError: 'observability'
+```
+
+Rerun the same day to fill the gaps: the steps that already completed are skipped.
+
 ### Token cost
 
 Three settings reduce what the model calls cost:

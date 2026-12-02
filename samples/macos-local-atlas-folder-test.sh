@@ -654,12 +654,26 @@ PYCODE
 fi
 
 show_atlas_storage_target
+# Every stage is retried (MONGODB_LOG_DIAG_STEP_RETRIES, default 2; delay MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS,
+# default 15 s) and a failure never stops the run: each issue is recorded and listed once at the end.
+ISSUES_FILE="$(mktemp "${TMPDIR:-/tmp}/mldiag-issues.XXXXXX")"
+export MONGODB_LOG_DIAG_ISSUES_FILE="$ISSUES_FILE"
+print_issue_summary() {
+  [[ -n "${ISSUES_FILE:-}" && -e "$ISSUES_FILE" ]] || return 0
+  python -m agent.resilient_run --summary --issues "$ISSUES_FILE" || true
+  rm -f -- "$ISSUES_FILE"
+}
+trap 'print_issue_summary; cleanup_credentials' EXIT
+run_stage() {  # run_stage <stage> <date> [extra args]: retried, never fails the script
+  python -m agent.resilient_run --stage "$1" --log-date "$2" --issues "$ISSUES_FILE" "${@:3}" || \
+    printf '{"log_date": "%s", "stage": "%s", "issue": "runner exited with status %s"}\n' "$2" "$1" "$?" >> "$ISSUES_FILE"
+}
 for CURRENT_DATE in "${LOG_DATES[@]}"; do
   note "Processing $CURRENT_DATE"
   note "Downloading from Atlas into the selected bucket"
-  python -m agent.handler --stage download --log-date "$CURRENT_DATE"
+  run_stage download "$CURRENT_DATE"
   note "Extracting one node/log at a time"
-  python -m agent.handler --stage extract --log-date "$CURRENT_DATE"
+  run_stage extract "$CURRENT_DATE"
   if [[ "$ENABLE_OBSERVABILITY" == yes ]]; then
     note "Collecting observability one node at a time"
     # The unchanged provider loads general settings and keys-only Atlas credentials.
@@ -672,11 +686,11 @@ for CURRENT_DATE in "${LOG_DATES[@]}"; do
     if [[ -n "$MONGODB_URI_TEMPLATE" ]]; then
       export MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE="$MONGODB_URI_TEMPLATE"
     fi
-    python - "$CURRENT_DATE" <<'PYCODE'
+    python - "$CURRENT_DATE" <<'PYCODE' || printf '{"log_date": "%s", "stage": "observability", "issue": "observability step exited with status %s"}\n' "$CURRENT_DATE" "$?" >> "$ISSUES_FILE"
 import json
 import os
 import sys
-from agent.handler import run_pipeline
+from agent import resilient_run
 from agent.providers import load_config
 from agent import skills
 
@@ -699,8 +713,10 @@ cfg.update({
 if os.environ.get("MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"):
     cfg["mongodb_uri_template"] = os.environ["MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"]
 log_date = sys.argv[1] or skills.atlas_logs().previous_day(cfg["timezone"])
-out = run_pipeline({"stage": "observability", "log_date": log_date}, config=cfg)
-result = out.get("observability") or {}
+# Retried; a cluster that still fails does not stop the others (issues are listed at the end of the run).
+out, issues = resilient_run.run_stage({"stage": "observability", "log_date": log_date}, config=cfg)
+resilient_run.append_issues(os.environ.get("MONGODB_LOG_DIAG_ISSUES_FILE"), log_date, issues)
+result = (out or {}).get("observability") or {}
 # Empty cluster name: one observability result per cluster under result["clusters"].
 per_cluster = result.get("clusters") if "clusters" in result else None
 results = list(per_cluster.values()) if per_cluster is not None else [result]
@@ -716,7 +732,7 @@ reused = sum((node.get("artifacts", {}).get("metrics") or {}).get("status") == "
 print(json.dumps({"status": result.get("status"), "nodes": len(nodes), "nodes_with_errors": failed,
                   "metrics_reused": reused, **({"clusters": sorted(per_cluster)} if per_cluster is not None else {})}))
 if result.get("status") != "completed" or failed:
-    raise SystemExit("Observability did not complete successfully; inspect stage logs")
+    print("Observability incomplete: continuing; the issues are listed at the end of the run")
 PYCODE
     unset MONGODB_LOG_DIAG_OBSERVABILITY_ENABLED MONGODB_LOG_DIAG_QUERY_SHAPE_SOURCE \
       MONGODB_LOG_DIAG_QUERY_SHAPE_WINDOW_HOURS MONGODB_LOG_DIAG_INDEX_STATS_ENABLED \
@@ -724,7 +740,7 @@ PYCODE
   fi
 done
 if [[ "$REPORT_PROVIDER" != none ]]; then
-  report_args=(--stage report --log-date "$REPORT_DATE")
+  report_args=()
   if [[ "$FORCE_REPORT" == yes ]]; then
     note "Generating $REPORT_PROVIDER reports into the selected bucket (--force-report: stored reports are replaced)"
     report_args+=(--force-report)
@@ -736,9 +752,9 @@ if [[ "$REPORT_PROVIDER" != none ]]; then
     note "Batch API: about 50% cheaper, but the script waits until the provider finishes (often minutes, up to hours)"
     report_args+=(--batch)
   fi
-  python -m agent.handler "${report_args[@]}"
+  run_stage report "$REPORT_DATE" ${report_args[@]+"${report_args[@]}"}
   # One cluster/reports/ folder per cluster (empty cluster name: <prefix>/<cluster>/<day>/cluster/reports/).
-  python - "$REPORT_DATE" "$CLUSTER_SUMMARY_SOURCE" <<'PYCODE'
+  python - "$REPORT_DATE" "$CLUSTER_SUMMARY_SOURCE" <<'PYCODE' || true
 import sys
 from agent.common import Layout
 from agent.handler import cluster_targets
@@ -794,10 +810,10 @@ if [[ "$ENABLE_NOTIFICATIONS" == yes ]]; then
   # report provider) run the notify stage on the stored reports; it is idempotent (ledger + Jira JQL).
   if [[ "$REPORT_PROVIDER" == none ]] || ! notification_summary "$REPORT_DATE" >/dev/null 2>&1; then
     note "Running notifications (P0 Jira: $JIRA_MODE, P1 Slack: $SLACK_MODE) for $REPORT_DATE"
-    python -m agent.handler --stage notify --log-date "$REPORT_DATE" >/dev/null
+    run_stage notify "$REPORT_DATE" >/dev/null
   fi
   note "Notification result ($NOTIFY_ENVIRONMENT)"
   notification_summary "$REPORT_DATE" || printf 'No notifications.json was written for %s.\n' "$REPORT_DATE"
 fi
-show_atlas_storage_outputs "$REPORT_DATE"
+show_atlas_storage_outputs "$REPORT_DATE" || true
 printf '\nTemporary keys-only credential file(s) will be removed on exit.\n' 
