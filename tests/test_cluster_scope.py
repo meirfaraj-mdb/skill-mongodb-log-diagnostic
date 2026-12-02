@@ -233,6 +233,73 @@ class AllClustersTest(unittest.TestCase):
         self.assertTrue(all(k.startswith(f"atlas-logs/{DAY}/prod-shard-") for k in self.store.list_keys("atlas-logs/")))
 
 
+class AllClustersSummaryAndNotificationsTest(unittest.TestCase):
+    """Empty cluster_name: every cluster gets its own cluster summary and its own notification run,
+    and callers find the per-stage results under the usual top-level keys, keyed by cluster."""
+
+    NODES = {"prod": ["a", "b"], "prod-eu": ["c", "d"], "analytics": ["e", "f"]}
+
+    class Llm:
+        def generate(self, system, user):
+            return "## Executive summary\n\nok" if "Cluster `" in user else "# Report\n\nFindings."
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store, self.notified = LocalStore(self.tmp.name), []
+        from agent import notifications
+        from agent.common import Layout
+        for cluster, hosts in self.NODES.items():
+            layout = Layout(f"atlas-logs/{cluster}")
+            for host in hosts:
+                self.store.put_text(layout.extract(DAY, host, "mongodb", "extractionOccurence.json"),
+                                    '{"slow": {"operations": []}}', "application/json")
+        patches = [mock.patch.object(atlas, "AtlasClient", lambda config=None: FakeAtlas()),
+                   mock.patch("agent.providers.get_store", lambda config: self.store),
+                   mock.patch("agent.providers.get_llm", lambda config: self.Llm()),
+                   mock.patch.object(notifications, "enabled", lambda config: True),
+                   mock.patch.object(notifications, "run", self._notify)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _notify(self, config, log_date, store=None, **kwargs):
+        self.notified.append((config["cluster_name"], config["prefix"]))
+        return {"status": "completed"}
+
+    def test_each_cluster_gets_summary_and_notifications(self):
+        out = handler.run_pipeline({"stage": "report", "log_date": DAY}, config={**BASE, "cluster_name": ""})
+        self.assertEqual(sorted(self.notified), sorted((c, f"atlas-logs/{c}") for c in self.NODES))
+        for cluster in self.NODES:
+            key = f"atlas-logs/{cluster}/{DAY}/cluster/reports/cluster-summary.md"
+            self.assertTrue(self.store.exists(key), key)
+            manifest = out["report"]["clusters"][cluster]
+            self.assertEqual(manifest["cluster"], cluster)
+            self.assertEqual(manifest["notifications"]["status"], "completed")
+        # Shared tiers were never reported nor notified.
+        self.assertFalse(set(out["report"]["clusters"]) & {"free-m0", "flex-one", "legacy-m5"})
+        self.assertEqual(out["report"]["status"], "completed")
+
+    def test_stage_results_are_exposed_by_cluster(self):
+        with mock.patch.object(handler.observability_stage, "run",
+                               lambda config, log_date: {"status": "completed", "nodes": [{"host": config["prefix"]}]}):
+            out = handler.run_pipeline({"stage": "observability", "log_date": DAY},
+                                       config={**BASE, "cluster_name": ""})
+        self.assertEqual(sorted(out["observability"]["clusters"]), sorted(self.NODES))
+        self.assertEqual(out["observability"]["clusters"]["prod"]["nodes"], [{"host": "atlas-logs/prod"}])
+
+    def test_notify_stage_runs_once_per_cluster(self):
+        out = handler.run_pipeline({"stage": "notify", "log_date": DAY}, config={**BASE, "cluster_name": ""})
+        self.assertEqual(sorted(c for c, _ in self.notified), sorted(self.NODES))
+        self.assertEqual(sorted(out["notify"]["clusters"]), sorted(self.NODES))
+
+    def test_cluster_targets(self):
+        self.assertEqual([n for n, _ in handler.cluster_targets({**BASE, "cluster_name": ""})],
+                         ["prod", "prod-eu", "analytics"])
+        self.assertEqual(handler.cluster_targets({**BASE, "cluster_name": "prod"})[0][1]["prefix"], "atlas-logs")
+        self.assertEqual(handler.cluster_targets({**BASE, "cluster_name": ""})[0][1]["prefix"], "atlas-logs/prod")
+
+
 class ConfigTest(unittest.TestCase):
     def test_empty_cluster_name_is_valid_in_atlas_api_mode(self):
         env = {"MONGODB_LOG_DIAG_BUCKET": "b", "MONGODB_LOG_DIAG_GROUP_ID": "g" * 24,

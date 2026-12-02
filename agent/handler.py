@@ -33,6 +33,36 @@ def cluster_config(config: dict, cluster_name: str) -> dict:
             "results_prefix": f"{results_prefix}/{folder}"}
 
 
+STAGE_KEYS = ("extract", "observability", "report", "notify")
+
+
+def cluster_targets(config: dict) -> list[tuple[str, dict]]:
+    """(cluster name, config) of every cluster the run covers: one entry when a cluster is selected,
+    else one per dedicated (M10+) project cluster with its own ``<prefix>/<cluster>`` config."""
+    if not _all_clusters_mode(config):
+        return [(config.get("cluster_name") or "", config)]
+    atlas = skills.atlas_logs()
+    return [(name, cluster_config(config, name))
+            for name in atlas.list_clusters(atlas.AtlasClient(config), config["group_id"])]
+
+
+def _by_stage(out: dict, stage: str) -> None:
+    """Expose each stage result under its usual top-level key, keyed by cluster.
+
+    A selected-cluster run returns ``out["report"]`` (the manifest), ``out["observability"]``...;
+    in all-clusters mode callers (Step Functions ResultSelector, sample runners) read the same key and
+    get ``{"status", "clusters": {<cluster>: <that cluster's stage result>}}``.
+    """
+    for key in STAGE_KEYS:
+        if stage not in ("all", key) and not (key == "report" and stage in ("cluster-summary", "cluster-summary-md")):
+            continue
+        per = {name: c[key] for name, c in out["clusters"].items() if isinstance(c, dict) and key in c}
+        failed = [name for name, c in out["clusters"].items() if c.get("status") == "failed"]
+        if per or failed:
+            out[key] = {"status": "partial" if failed else "completed", "clusters": per,
+                        **({"failed_clusters": failed} if failed else {})}
+
+
 def run_all_clusters(event: dict, config: dict) -> dict:
     """No cluster selected: list the project clusters and run the stages once per cluster.
 
@@ -100,6 +130,7 @@ def run_all_clusters(event: dict, config: dict) -> dict:
         raise RuntimeError(f"All clusters failed: {failures}")
     if failures:
         out["failed_clusters"] = failures
+    _by_stage(out, stage)
     if stage in ("all", "download"):
         # Flat list (each entry tagged with its cluster) for the per-log extract fan-out.
         out["download"] = {"log_date": log_date, "logs": all_logs}

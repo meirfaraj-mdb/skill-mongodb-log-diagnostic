@@ -79,16 +79,19 @@ show_atlas_storage_target() {
 show_atlas_storage_outputs() {
   local day="$1"
   if [[ "$STORAGE_PROVIDER" == local ]]; then
-    note "Files under $BUCKET/$PREFIX/$day"
-    find "$BUCKET/$PREFIX/$day" -type f \( -path '*/mongodb/*.gz' -o -path '*/extracts/*/*' -o -path '*/reports/*/*' -o -path '*/indexStats/*' -o -path '*/queryStats/*' -o -path '*/cluster/reports/*' \) -print 2>/dev/null || true
+    note "Files under $BUCKET/$PREFIX/$day (or $BUCKET/$PREFIX/<cluster>/$day when every cluster is processed)"
+    find "$BUCKET/$PREFIX/$day" "$BUCKET/$PREFIX"/*/"$day" -type f \( -path '*/mongodb/*.gz' -o -path '*/extracts/*/*' -o -path '*/reports/*/*' -o -path '*/indexStats/*' -o -path '*/queryStats/*' -o -path '*/cluster/reports/*' \) -print 2>/dev/null || true
   else
-    note "Objects under $BUCKET/$PREFIX/$day"
-    python - "$PREFIX/$day/" <<'PY'
+    note "Objects under $BUCKET/$PREFIX/$day (or $BUCKET/$PREFIX/<cluster>/$day when every cluster is processed)"
+    python - "$day" <<'PY'
+from agent.common import Layout
+from agent.handler import cluster_targets
 from agent.providers import load_config, get_store
 import sys
-store = get_store(load_config())
-for key in store.list_keys(sys.argv[1]):
-    print(store.uri(key))
+for _, cfg in cluster_targets(load_config()):
+    store = get_store(cfg)
+    for key in store.list_keys(Layout.from_config(cfg).day(sys.argv[1]) + "/"):
+        print(store.uri(key))
 PY
   fi
 }

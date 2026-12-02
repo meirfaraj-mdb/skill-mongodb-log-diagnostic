@@ -699,14 +699,22 @@ cfg.update({
 if os.environ.get("MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"):
     cfg["mongodb_uri_template"] = os.environ["MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"]
 log_date = sys.argv[1] or skills.atlas_logs().previous_day(cfg["timezone"])
-result = run_pipeline({"stage": "observability", "log_date": log_date}, config=cfg)["observability"]
+out = run_pipeline({"stage": "observability", "log_date": log_date}, config=cfg)
+result = out.get("observability") or {}
+# Empty cluster name: one observability result per cluster under result["clusters"].
+per_cluster = result.get("clusters") if "clusters" in result else None
+results = list(per_cluster.values()) if per_cluster is not None else [result]
+if per_cluster is not None and result.get("failed_clusters"):
+    result = {**result, "status": "partial"}
+elif per_cluster is not None:
+    result = {**result, "status": "completed" if all(r.get("status") == "completed" for r in results) else "partial"}
 # Do not print MongoDB URI, Atlas keys, or per-node exception text.
-nodes = result.get("nodes", [])
+nodes = [node for r in results for node in r.get("nodes", [])]
 failed = sum(bool(node.get("errors")) for node in nodes)
 # Metrics already stored for the complete day are reused (MONGODB_LOG_DIAG_METRICS_SKIP_EXISTING=false refetches).
 reused = sum((node.get("artifacts", {}).get("metrics") or {}).get("status") == "skipped_existing" for node in nodes)
 print(json.dumps({"status": result.get("status"), "nodes": len(nodes), "nodes_with_errors": failed,
-                  "metrics_reused": reused}))
+                  "metrics_reused": reused, **({"clusters": sorted(per_cluster)} if per_cluster is not None else {})}))
 if result.get("status") != "completed" or failed:
     raise SystemExit("Observability did not complete successfully; inspect stage logs")
 PYCODE
@@ -729,27 +737,43 @@ if [[ "$REPORT_PROVIDER" != none ]]; then
     report_args+=(--batch)
   fi
   python -m agent.handler "${report_args[@]}"
-  case "$CLUSTER_SUMMARY_SOURCE" in
-    extract) note "Cluster summary: cluster/reports/cluster-summary.md" ;;
-    node_reports) note "Cluster summary: cluster/reports/cluster-summary.from-node-reports.md" ;;
-    both) note "Cluster summaries: cluster/reports/cluster-summary.md and cluster-summary.from-node-reports.md" ;;
-  esac
+  # One cluster/reports/ folder per cluster (empty cluster name: <prefix>/<cluster>/<day>/cluster/reports/).
+  python - "$REPORT_DATE" "$CLUSTER_SUMMARY_SOURCE" <<'PYCODE'
+import sys
+from agent.common import Layout
+from agent.handler import cluster_targets
+from agent.providers import get_store, load_config
+day, source = sys.argv[1], sys.argv[2]
+names = {"extract": ["cluster-summary.md"], "node_reports": ["cluster-summary.from-node-reports.md"],
+         "both": ["cluster-summary.md", "cluster-summary.from-node-reports.md"]}.get(source, ["cluster-summary.md"])
+for cluster, cfg in cluster_targets(load_config()):
+    store, layout = get_store(cfg), Layout.from_config(cfg)
+    for name in names:
+        key = layout.cluster_report(day, name)
+        state = store.uri(key) if store.exists(key) else "not written (needs >= 2 node reports)"
+        print(f"==> Cluster summary [{cluster or 'cluster'}] {name}: {state}")
+PYCODE
 fi
-notification_summary() {  # prints notifications.json; exit 3 when it does not exist for the day
+notification_summary() {  # prints notifications.json per cluster; exit 3 when one is missing for the day
   python - "$1" <<'PYCODE'
 import json
 import sys
 from agent.common import Layout
+from agent.handler import cluster_targets
 from agent.notifications import RESULT_FILE
 from agent.providers import get_store, load_config
-cfg = load_config()
-store, layout = get_store(cfg), Layout.from_config(cfg)
-key = layout.cluster_report(sys.argv[1], RESULT_FILE)
-if not store.exists(key):
-    sys.exit(3)
-r = json.loads(store.get_text(key))
-jira, slack = r.get("jira") or {}, r.get("slack") or {}
-print(json.dumps({
+missing = []
+# Empty cluster name: every dedicated cluster has its own <prefix>/<cluster>/<day>/cluster/reports/.
+for cluster, cfg in cluster_targets(load_config()):
+  store, layout = get_store(cfg), Layout.from_config(cfg)
+  key = layout.cluster_report(sys.argv[1], RESULT_FILE)
+  if not store.exists(key):
+    missing.append(cluster or "cluster")
+    continue
+  r = json.loads(store.get_text(key))
+  jira, slack = r.get("jira") or {}, r.get("slack") or {}
+  print(json.dumps({
+    "cluster": cluster or None,
     "status": r.get("status"), "environment": r.get("environment"), "sources": r.get("sources"),
     "findings": len(r.get("findings") or []),
     "jira": {"mode": r.get("jira_mode"), "created": [c.get("key") for c in jira.get("created", [])],
@@ -760,6 +784,9 @@ print(json.dumps({
               "suppressed": len(slack.get("suppressed", [])), "file": slack.get("file"),
               "errors": len(slack.get("errors", []))},
     "result": store.uri(key), "ledger": r.get("ledger")}, indent=2))
+if missing:
+  print("No notifications.json for: " + ", ".join(missing))
+  sys.exit(3)
 PYCODE
 }
 if [[ "$ENABLE_NOTIFICATIONS" == yes ]]; then
