@@ -188,7 +188,7 @@ class ReportStageEndToEnd(unittest.TestCase):
         self.assertEqual(manifest["storage"], f"gs://out-bkt/diag/{RDAY}")
         self.assertFalse(inp.items)  # nothing written to the (read-only) input bucket
         self.assertFalse([k for k in out.items if k.startswith("atlas-logs/")])
-        self.assertIn("diag/notifications/unspecified/c/ledger.json", out.items)  # default json notifications
+        self.assertIn("diag/notifications/production/c/ledger.json", out.items)  # default json notifications
 
 
 if __name__ == "__main__":

@@ -20,8 +20,9 @@ Each channel has three modes, selected per deployment/environment:
 
 Defaults: when ``JIRA_MODE`` / ``SLACK_MODE`` is not set, both channels use ``json`` (files only;
 nothing is sent and no credential is needed; ``create``/``send`` are opt-in). A channel left
-on its default that is not configured (Jira: no ``JIRA_PROJECT_KEY``) is skipped and the reason is written to ``notifications.json`` under
-``not_configured``. A mode set explicitly is validated strictly and fails when its configuration is missing.
+on its default that cannot run (a live mode without its base URL or credentials) is skipped and the reason is
+written to ``notifications.json`` under ``not_configured``. ``JIRA_PROJECT_KEY`` is required only for ``create``:
+in ``json`` mode the export is written without a ``project`` field when no key is set (add it at import time). A mode set explicitly is validated strictly and fails when its configuration is missing.
 
 De-duplication: every finding gets a stable fingerprint (environment + cluster + issue identity). The
 identity is the query shape hash for query findings, the error code/name for a repeating error, and
@@ -157,8 +158,12 @@ def _int(value, default: int) -> int:
         return default
 
 
+DEFAULT_ENVIRONMENT = "production"
+
+
 def environment_name(config: dict) -> str:
-    env = str(config.get("environment") or os.environ.get("MONGODB_LOG_DIAG_ENVIRONMENT") or "unspecified")
+    """``MONGODB_LOG_DIAG_ENVIRONMENT`` (dev, staging, ...); ``production`` when it is not set."""
+    env = str(config.get("environment") or os.environ.get("MONGODB_LOG_DIAG_ENVIRONMENT") or DEFAULT_ENVIRONMENT)
     env = env.strip().lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", env):
         raise ValueError("MONGODB_LOG_DIAG_ENVIRONMENT must be a short slug such as dev, staging or production")
@@ -224,6 +229,9 @@ def settings(config: dict) -> dict:
     return s
 
 
+PROJECT_KEY_RE = r"[A-Z][A-Z0-9_]{0,19}"
+
+
 def _credential_source() -> bool:
     return bool(os.environ.get("NOTIFICATION_CONFIG_FILE") or os.environ.get("NOTIFICATION_SECRET_ID"))
 
@@ -238,10 +246,11 @@ def _skip_default(s: dict, channel: str, reason: str) -> None:
 def _apply_defaults(s: dict) -> None:
     """Skip a defaulted channel that cannot run; only live modes need a base URL or credentials."""
     j = s["jira"]
-    if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,19}", j["project_key"]):
-        _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set")
-    elif s["jira_mode"] == "create" and not j["base_url"].startswith("https://"):
-        _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set")
+    if s["jira_mode"] == "create":  # json mode needs neither a project key nor a base URL
+        if not re.fullmatch(PROJECT_KEY_RE, j["project_key"]):
+            _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set")
+        elif not j["base_url"].startswith("https://"):
+            _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set")
     if not _credential_source():
         reason = "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)"
         if s["jira_mode"] == "create":
@@ -272,8 +281,11 @@ def _validate(s: dict) -> None:
             raise ValueError(f"{key} accepts only P0..P3, got {bad}")
     j = s["jira"]
     if s["jira_mode"] != "off":
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,19}", j["project_key"]):
-            raise ValueError("MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is required (e.g. OPS) when JIRA_MODE is json/create")
+        if s["jira_mode"] == "create" and not j["project_key"]:
+            raise ValueError("MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is required (e.g. OPS) when JIRA_MODE=create")
+        if j["project_key"] and not re.fullmatch(PROJECT_KEY_RE, j["project_key"]):
+            raise ValueError(f"MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not a valid Jira project key (e.g. OPS): "
+                             f"{j['project_key'][:40]!r}")
         if j["deployment"] not in {"cloud", "datacenter"}:
             raise ValueError("MONGODB_LOG_DIAG_JIRA_DEPLOYMENT must be cloud or datacenter")
         if j["dedupe_scope"] not in {"open", "all"}:
@@ -604,9 +616,11 @@ def jira_fields(item: dict, s: dict, log_date: str, links: dict) -> dict:
         summary = f"[{s['environment'].upper()}] {s['cluster']}: {finding}"
     labels = list(dict.fromkeys([*j["labels"], "mongodb-log-diagnostic", f"{LABEL_PREFIX}env-{s['environment']}",
                                  LABEL_PREFIX + item["fingerprint"]]))
-    fields = {"project": {"key": j["project_key"]}, "issuetype": {"name": j["issue_type"]},
+    fields = {"issuetype": {"name": j["issue_type"]},
               "summary": re.sub(r"\s+", " ", summary)[:250],
               "description": _jira_description(item, s, log_date, links), "labels": labels}
+    if j["project_key"]:  # optional in json mode: the importer chooses the project
+        fields = {"project": {"key": j["project_key"]}, **fields}
     if name := (j["priority_map"] or {}).get(item["priority"]):
         fields["priority"] = {"name": str(name)}
     if j["assignee"]:

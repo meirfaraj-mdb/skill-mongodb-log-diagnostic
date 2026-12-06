@@ -106,6 +106,23 @@ class ReportSkipExisting(unittest.TestCase):
         with patch.object(report_stage, "_run_notifications", side_effect=AssertionError("notified")):
             report_stage.run(self.cfg, DAY, store=store, llm=CountingLlm())
 
+    def test_related_documents_always_written_without_notifications(self):
+        from agent import summary_links
+        layout, store = self.first_run()  # notifications off (cfg)
+        key = layout.cluster_report(DAY, SUMMARY)
+        self.assertIn(summary_links.RELATED_START, store.get_text(key))
+        # a kept summary written without the section (older version) gets it on the next run
+        store.put_text(key, summary_links._strip_related(store.get_text(key)), "text/markdown")
+        llm = CountingLlm()
+        with patch.object(report_stage, "_run_notifications", side_effect=AssertionError("notified")):
+            out = report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual(out["status"], "skipped_existing")
+        self.assertEqual((llm.nodes, llm.summaries), ([], 0))
+        text = store.get_text(key)
+        self.assertIn(summary_links.RELATED_START, text)
+        self.assertIn("**Node reports**", text)
+        self.assertIn("Notifications are not enabled", text)
+
 
 class PerNodeChecks(unittest.TestCase):
     """Every node report and every cluster summary is checked on its own before it is skipped."""

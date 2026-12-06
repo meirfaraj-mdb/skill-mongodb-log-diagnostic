@@ -1004,6 +1004,21 @@ def _run_notifications(config: dict, log_date: str, store) -> dict | None:
     return {k: result.get(k) for k in ("status", "environment", "jira_mode", "slack_mode", "uri")}
 
 
+def _refresh_related(config: dict, store, layout, log_date: str, notified: dict | None = None) -> None:
+    """(Re)write the Related documents section of the stored cluster summaries.
+
+    Runs on every report run that has a cluster summary, whether or not notifications ran, are
+    turned off or failed: the section always lists the node reports and says why there is no ticket.
+    Idempotent (a summary is rewritten only when the section changes)."""
+    if not summary_links.enabled(config):
+        return
+    try:
+        failed = notified if (notified or {}).get("status") == "failed" else None
+        summary_links.update_related_documents(store, layout, log_date, failed)
+    except Exception as exc:
+        logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+
+
 def _cluster_summary_source(config: dict) -> str:
     value = str(config.get("cluster_summary_source") or "extract").strip().lower().replace("-", "_")
     if value not in CLUSTER_SUMMARY_SOURCES:
@@ -1424,12 +1439,13 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     notify_missing = (not generated and bool(kept_summaries) and _notifications.enabled(config)
                       and config.get("notify_after_report", True) and _notifications_missing(store, layout, log_date))
     if not generated and results and store.exists(manifest_key) and not notify_missing:
-        # Nothing regenerated: keep the stored manifest, notifications and Related documents as they are.
+        # Nothing regenerated: keep the stored manifest and notifications; only refresh Related documents.
         try:
             manifest = json.loads(store.get_text(manifest_key))
         except (TypeError, ValueError):
             manifest = None
         if isinstance(manifest, dict):
+            _refresh_related(config, store, layout, log_date)
             logger.info("Reports already present for %s: nothing regenerated (use --force-report or "
                         "MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false)", log_date)
             return {**manifest, "status": "skipped_existing",
@@ -1466,12 +1482,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             manifest["notifications"] = notified
             store.put_text(layout.cluster_report(log_date, "manifest.json"),
                            json.dumps(manifest, indent=2), "application/json")
-    if (cluster_uri or node_reports_uri) and (generated or notify_missing) and summary_links.enabled(config):
-        try:  # after notifications, so the tickets of the day are listed (or why there are none)
-            failed = notified if (notified or {}).get("status") == "failed" else None
-            summary_links.update_related_documents(store, layout, log_date, failed)
-        except Exception as exc:
-            logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+    if cluster_uri or node_reports_uri:  # after notifications, so the tickets of the day are listed (or why not)
+        _refresh_related(config, store, layout, log_date, notified)
     if summary_only and not (cluster_uri or node_reports_uri):
         raise RuntimeError("Cluster summary generation disabled or failed")
     if not results:

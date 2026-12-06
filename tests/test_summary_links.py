@@ -195,14 +195,14 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("- Notification step failed: AccessDenied on ledger.json", failed)
         self.assertNotIn("not enabled", failed)
         skipped = sl.render_related("", [], {"status": "ok", "jira_mode": "off", "slack_mode": "json",
-                                             "not_configured": {"jira": "MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set"},
+                                             "not_configured": {"jira": "MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set"},
                                              "jira": {"mode": "off"}, "slack": {"mode": "json"}},
                                     {"notifications.json"})
-        self.assertIn("- Jira skipped: MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set.", skipped)
+        self.assertIn("- Jira skipped: MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set.", skipped)
 
     def test_default_run_lists_json_exports(self):
         store, llm = store_with_extracts(), Llm()
-        report_stage.run({**CFG, "jira_project_key": "OPS", "jira_priorities": "P2", "slack_priorities": "P2"},
+        report_stage.run({**CFG, "jira_priorities": "P2", "slack_priorities": "P2"},  # no JIRA_PROJECT_KEY needed
                          DAY, store=store, llm=llm)
         related = store.get_text(LAYOUT.cluster_report(DAY, "cluster-summary.md")).split(sl.RELATED_START)[1]
         self.assertIn("[jira-issues.json](jira-issues.json)", related)
