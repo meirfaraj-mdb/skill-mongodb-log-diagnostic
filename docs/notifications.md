@@ -4,10 +4,12 @@ The pipeline can turn the cluster report into Jira tickets for P0 items and a Sl
 deployment (dev, staging, production) sets its own `MONGODB_LOG_DIAG_ENVIRONMENT` and modes. When a single
 configuration is shared across deployments, use `MONGODB_LOG_DIAG_NOTIFY_ENV_OVERRIDES` instead.
 
-| Channel | `off` (default) | `json` | `create` / `send` |
+| Channel | `json` (default) | `off` | `create` / `send` |
 |---|---|---|---|
-| Jira (`JIRA_MODE`, P0) | nothing (unchanged behaviour) | `cluster/reports/jira-issues.json`, a Jira REST bulk-create body | issues created through the Jira REST API |
-| Slack (`SLACK_MODE`, P1) | nothing | `cluster/reports/slack-messages.json`, Block Kit payloads | posted via incoming webhook or bot token |
+| Jira (`JIRA_MODE`, P0) | `cluster/reports/jira-issues.json`, a Jira REST bulk-create body | nothing | issues created through the Jira REST API |
+| Slack (`SLACK_MODE`, P1) | `cluster/reports/slack-messages.json`, Block Kit payloads | nothing | posted via incoming webhook or bot token |
+
+With no mode set, both channels default to `json`: the files are written, nothing is sent, and no credential is needed. A defaulted Jira channel without `JIRA_PROJECT_KEY` is skipped and recorded under `not_configured` in `notifications.json`. Live delivery (`create` / `send`) must be set explicitly.
 
 ## Inputs
 The step reads `<prefix>/<day>/cluster/reports/`:
