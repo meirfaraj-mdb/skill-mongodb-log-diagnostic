@@ -238,7 +238,8 @@ def normalize_config(raw: dict, cloud: str) -> dict:
         raise ValueError("input_mode must be atlas_api or existing_bucket")
     if cfg["input_mode"] == "atlas_api":
         skills.atlas_logs().validate_config(cfg)
-    # atlas_api: an empty cluster_name means "every cluster of the project" (agent.handler.run_all_clusters),
+    # atlas_api: an empty cluster_name means "every dedicated M10+ cluster of the project" (shared tiers
+    # M0/M2/M5/Flex are skipped: no Atlas logs/observability) (agent.handler.run_all_clusters),
     # each stored under <prefix>/<cluster>/. existing_bucket only uses it as a report label.
     cfg["cluster_name"] = str(cfg.get("cluster_name") or "").strip()
     if cfg["input_mode"] != "atlas_api" and not cfg["cluster_name"]:

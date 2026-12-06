@@ -1172,15 +1172,105 @@ def _stored_node_result(store, layout, log_date: str, host: str, name: str, stat
     return result
 
 
-def existing_node_report(store, layout, log_date: str, host: str, name: str) -> dict | None:
-    """Stored complete node report to reuse, or None. A partial fallback report is always regenerated."""
+def node_report_state(store, layout, log_date: str, host: str, name: str) -> tuple[dict | None, str]:
+    """(stored result to reuse, reason). Checked node by node before any skip.
+
+    Only a complete report is reused (reason ``complete``). Anything else is regenerated:
+    ``missing``, ``unreadable``, ``empty``, or ``partial`` (the deterministic fallback written after a
+    model error, recognised by its ``Partial report.`` marker).
+    """
     key = layout.report(log_date, host, name, "report.md")
     if not store.exists(key):
-        return None
-    result = _stored_node_result(store, layout, log_date, host, name, "skipped_existing")
-    if PARTIAL_REPORT_MARKER in result["report_md"][:2000]:
-        return None
-    return result
+        return None, "missing"
+    try:
+        result = _stored_node_result(store, layout, log_date, host, name, "skipped_existing")
+    except Exception as exc:  # unreadable object, bad encoding...
+        logger.warning("Stored node report unreadable node=%s/%s error_type=%s", host, name, type(exc).__name__)
+        return None, "unreadable"
+    text = result.get("report_md") or ""
+    if not text.strip():
+        return None, "empty"
+    if PARTIAL_REPORT_MARKER in text[:5000]:
+        return None, "partial"
+    return result, "complete"
+
+
+def existing_node_report(store, layout, log_date: str, host: str, name: str) -> dict | None:
+    """Stored complete node report to reuse, or None. A partial fallback report is always regenerated."""
+    return node_report_state(store, layout, log_date, host, name)[0]
+
+
+SUMMARY_INPUTS_FILE = "summary-inputs.json"
+_SUMMARY_HEADING = re.compile(r"(?im)^#{1,2}\s*Executive summary\b")
+
+
+def _summary_inputs(results) -> dict:
+    """Fingerprint of the node reports a cluster summary is built from (node/log -> sha256)."""
+    import hashlib
+    return {f"{r['node']}/{r['log_name']}": hashlib.sha256((r.get("report_md") or "").encode("utf-8")).hexdigest()
+            for r in results}
+
+
+def _summary_state(store, layout, log_date: str, name: str, inputs: dict, regenerated: int) -> str:
+    """``current`` when a stored cluster summary can be kept, else why it must be (re)generated.
+
+    Kept only when it exists, is complete (has its executive summary), and was built from exactly the
+    node reports of this run: no node report regenerated now, and the same nodes with the same content
+    as recorded when it was written (``summary-inputs.json``; a summary from an older version without
+    that file is trusted). This also catches a summary left stale by a run that stopped after
+    regenerating node reports but before rebuilding the summary.
+    """
+    key = layout.cluster_report(log_date, name)
+    if not store.exists(key):
+        return "missing"
+    try:
+        text = store.get_text(key) or ""
+    except Exception:
+        return "unreadable"
+    if not text.strip() or not _SUMMARY_HEADING.search(text[:1500]):
+        return "incomplete"
+    if PARTIAL_REPORT_MARKER in text[:5000]:
+        return "partial"
+    if regenerated:
+        return "node_reports_regenerated"
+    stored = None
+    inputs_key = layout.cluster_report(log_date, SUMMARY_INPUTS_FILE)
+    if store.exists(inputs_key):
+        try:
+            stored = (json.loads(store.get_text(inputs_key)) or {}).get(name)
+        except (TypeError, ValueError):
+            stored = None
+    if stored is None:
+        return "current"
+    if set(stored) != set(inputs):
+        return "different_nodes"
+    if stored != inputs:
+        return "node_reports_changed"
+    return "current"
+
+
+def _record_summary_inputs(store, layout, log_date: str, name: str, inputs: dict) -> None:
+    key = layout.cluster_report(log_date, SUMMARY_INPUTS_FILE)
+    data = {}
+    if store.exists(key):
+        try:
+            data = json.loads(store.get_text(key)) or {}
+        except (TypeError, ValueError):
+            data = {}
+    data[name] = inputs
+    store.put_text(key, json.dumps(data, indent=2, sort_keys=True), "application/json")
+
+
+def _notifications_missing(store, layout, log_date: str) -> bool:
+    """No notifications.json for the day, or the last notification run failed."""
+    from .notifications import RESULT_FILE
+    key = layout.cluster_report(log_date, RESULT_FILE)
+    if not store.exists(key):
+        return True
+    try:
+        return (json.loads(store.get_text(key)) or {}).get("status") == "failed"
+    except (TypeError, ValueError):
+        return True
 
 
 def _node_failure(store, layout, log_date, host, name, error, config, failed) -> dict | None:
@@ -1211,65 +1301,71 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     results, failed = [], []
     # Like downloads, extracts and observability files: reports already stored are kept unless forced.
     skip_existing = config.get("report_skip_existing", True)
+    # The cluster-summary stages never force node reports: --force-report there rebuilds the summaries only.
+    node_skip_existing = True if summary_only else skip_existing
     regenerated = 0  # node reports (re)generated in this run
+    regenerate_reasons: dict[str, str] = {}
     rules = priority_rules.load_rules(config)
-    if summary_only:
-        if len(nodes) < 2:
-            raise RuntimeError("Cluster summary requires at least two node extracts")
-        missing = [f"{host}/{name}" for host, name in nodes
-                   if not store.exists(layout.report(log_date, host, name, "report.md"))]
-        if missing:
-            raise RuntimeError("Missing existing node reports: " + ", ".join(missing) +
-                               "; run --stage report first")
-        for host, name in nodes:
-            results.append(_stored_node_result(store, layout, log_date, host, name))
-    else:
-        # None -> per-node default: 60k chars, 90k when resource investigation runs for the node.
-        max_chars = config.get("report_max_input_chars")
-        system_prompt = build_system_prompt(rules)
-        # Batch API (opt-in): every node prompt goes in ONE batch; results keep the node order.
-        batch = getattr(llm, "batch", False) is True and hasattr(llm, "generate_many")
-        slots: dict[int, dict | None] = {}
-        prepared: list[tuple[int, str, str, dict]] = []
-        for index, (host, name) in enumerate(nodes):
-            stored = existing_node_report(store, layout, log_date, host, name) if skip_existing else None
-            if stored is not None:
-                logger.info("Node report already present node=%s/%s: skipped (--force-report regenerates)",
-                            host, name)
-                slots[index] = stored
-                continue
-            regenerated += 1
+    if summary_only and len(nodes) < 2:
+        raise RuntimeError("Cluster summary requires at least two node extracts")
+    # None -> per-node default: 60k chars, 90k when resource investigation runs for the node.
+    max_chars = config.get("report_max_input_chars")
+    system_prompt = build_system_prompt(rules)
+    # Batch API (opt-in): every node prompt goes in ONE batch; results keep the node order.
+    batch = getattr(llm, "batch", False) is True and hasattr(llm, "generate_many")
+    slots: dict[int, dict | None] = {}
+    prepared: list[tuple[int, str, str, dict]] = []
+    # Checked one node at a time: a complete stored report is kept, anything else is regenerated.
+    for index, (host, name) in enumerate(nodes):
+        stored, reason = node_report_state(store, layout, log_date, host, name) if node_skip_existing \
+            else (None, "forced")
+        if stored is not None:
+            logger.info("Node report already present node=%s/%s: skipped (--force-report regenerates)",
+                        host, name)
+            slots[index] = stored
+            continue
+        logger.info("Node report to generate node=%s/%s reason=%s", host, name, reason)
+        regenerate_reasons[f"{host}/{name}"] = reason
+        regenerated += 1
+        try:
+            if batch:
+                prepared.append((index, host, name, prepare_node_report(
+                    store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
+            else:
+                slots[index] = report_node(store, layout, llm, system_prompt, log_date,
+                                           host, name, max_chars, config=config, rules=rules)
+        except Exception as error:
+            slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
+    if prepared:
+        logger.info("Node reports via the Batch API nodes=%d", len(prepared))
+        answers = llm.generate_many(system_prompt, [ctx["user"] for _, _, _, ctx in prepared])
+        for (index, host, name, ctx), answer in zip(prepared, answers):
             try:
-                if batch:
-                    prepared.append((index, host, name, prepare_node_report(
-                        store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
-                else:
-                    slots[index] = report_node(store, layout, llm, system_prompt, log_date,
-                                               host, name, max_chars, config=config, rules=rules)
+                if isinstance(answer, Exception):
+                    raise answer
+                slots[index] = finish_node_report(store, layout, ctx, answer)
             except Exception as error:
                 slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
-        if prepared:
-            logger.info("Node reports via the Batch API nodes=%d", len(prepared))
-            answers = llm.generate_many(system_prompt, [ctx["user"] for _, _, _, ctx in prepared])
-            for (index, host, name, ctx), answer in zip(prepared, answers):
-                try:
-                    if isinstance(answer, Exception):
-                        raise answer
-                    slots[index] = finish_node_report(store, layout, ctx, answer)
-                except Exception as error:
-                    slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
-        results.extend(slots[i] for i in sorted(slots) if slots[i] is not None)
+    results.extend(slots[i] for i in sorted(slots) if slots[i] is not None)
     cluster_uri, trend_uri, node_reports_uri = None, None, None
     source = _cluster_summary_source(config)
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1
-    # A stored summary is kept only when every node report was kept too (same inputs).
+    # A stored summary is kept only when it is complete and built from these exact node reports;
+    # each variant is checked on its own, so only what is missing or stale is generated.
     kept_summaries: dict[str, str] = {}
-    if want_summary and skip_existing and not regenerated:
+    summary_reasons: dict[str, str] = {}
+    inputs = _summary_inputs(results)
+    if want_summary and skip_existing:
         for variant, name in (("extract", "cluster-summary.md"), ("node_reports", NODE_REPORTS_SUMMARY_FILE)):
-            key = layout.cluster_report(log_date, name)
-            if source in (variant, "both") and store.exists(key):
-                kept_summaries[variant] = store.uri(key)
+            if source not in (variant, "both"):
+                continue
+            state = _summary_state(store, layout, log_date, name, inputs, regenerated)
+            if state == "current":
+                kept_summaries[variant] = store.uri(layout.cluster_report(log_date, name))
                 logger.info("Cluster summary already present file=%s: skipped (--force-report regenerates)", name)
+            else:
+                summary_reasons[name] = state
+                logger.info("Cluster summary to generate file=%s reason=%s", name, state)
         if kept_summaries and all(v in kept_summaries for v in (("extract", "node_reports") if source == "both"
                                                                  else (source,))):
             want_summary = False
@@ -1309,18 +1405,25 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                                           links=link_context[0])
         cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                      summary, "text/markdown; charset=utf-8")
+        _record_summary_inputs(store, layout, log_date, "cluster-summary.md", inputs)
     if want_summary and source in ("node_reports", "both") and "node_reports" not in kept_summaries:
         try:
             node_reports_uri = cluster_summary_from_node_reports(store, layout, llm, config, log_date, results,
                                                                  rules=rules, notify_text=notify_text,
                                                                  link_context=link_context)
+            if node_reports_uri:
+                _record_summary_inputs(store, layout, log_date, NODE_REPORTS_SUMMARY_FILE, inputs)
         except Exception as exc:
             if source == "node_reports":
                 raise
             logger.warning("Node-report cluster summary failed error_type=%s", type(exc).__name__)
     generated = bool(regenerated or cluster_uri or node_reports_uri)
     manifest_key = layout.cluster_report(log_date, "manifest.json")
-    if not generated and results and store.exists(manifest_key):
+    # Kept summaries whose notification step is missing (or failed last time) are notified now.
+    from . import notifications as _notifications
+    notify_missing = (not generated and bool(kept_summaries) and _notifications.enabled(config)
+                      and config.get("notify_after_report", True) and _notifications_missing(store, layout, log_date))
+    if not generated and results and store.exists(manifest_key) and not notify_missing:
         # Nothing regenerated: keep the stored manifest, notifications and Related documents as they are.
         try:
             manifest = json.loads(store.get_text(manifest_key))
@@ -1350,16 +1453,19 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
         "trend_alerts": trend_uri,
         "skipped_existing": [f"{r['node']}/{r['log_name']}" for r in results if r.get("status") == "skipped_existing"]
                             + [f"cluster/{v}" for v in kept_summaries],
+        "regenerated": {"node_reports": regenerate_reasons, "cluster_summaries": summary_reasons},
     }
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
-    if (cluster_uri or node_reports_uri) and generated:
+    if (cluster_uri or node_reports_uri) and (generated or notify_missing):
+        if notify_missing:
+            logger.info("Notifications missing or failed for %s: running them on the kept cluster summary", log_date)
         notified = _run_notifications(config, log_date, store)
         if notified is not None:
             manifest["notifications"] = notified
             store.put_text(layout.cluster_report(log_date, "manifest.json"),
                            json.dumps(manifest, indent=2), "application/json")
-    if (cluster_uri or node_reports_uri) and generated and summary_links.enabled(config):
+    if (cluster_uri or node_reports_uri) and (generated or notify_missing) and summary_links.enabled(config):
         try:  # after notifications, so the tickets of the day are listed
             summary_links.update_related_documents(store, layout, log_date)
         except Exception as exc:

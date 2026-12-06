@@ -19,8 +19,9 @@ a storage skill (`aws-storage`, `gcp-storage`) or to a local directory.
 
 ## Configuration (same keys as the original lambda secret)
 See `references/config-schema.md`. Required: `atlas_public_key`, `atlas_private_key`, `group_id`,
-`timezone`, `api_version`. Optional: `cluster_name` (only that cluster's nodes; empty = every cluster of the
-project, one folder per cluster), `hostnames`, `host_selector`, `log_names`
+`timezone`, `api_version`. Optional: `cluster_name` (only that cluster's nodes; empty = every dedicated M10+
+cluster of the project, one folder per cluster; paused clusters and shared tiers M0/M2/M5/Flex are skipped
+because Atlas exposes no logs or observability for them), `hostnames`, `host_selector`, `log_names`
 (`["auto"]`, `mongodb`, `mongos`, `mongodb-audit-log`, `mongos-audit-log`), `atlas_base_url`,
 `http_timeout_seconds`, `max_retries`.
 
@@ -40,8 +41,8 @@ python3 scripts/atlas_logs.py --config atlas.json list-clusters
 python3 scripts/atlas_logs.py --config atlas.json list-hosts
 python3 scripts/atlas_logs.py --config atlas.json download --output-dir ./logs [--log-date 2026-09-22]
 ```
-Prints a JSON result `{log_date, cluster, logs[], failed[]}`. With an empty `cluster_name`, every cluster is
-downloaded under `--output-dir/<cluster>/` and the result is keyed by cluster name.
+Prints a JSON result `{log_date, cluster, logs[], failed[]}`. With an empty `cluster_name`, every dedicated (M10+)
+cluster is downloaded (shared tiers below M10 are skipped) under `--output-dir/<cluster>/` and the result is keyed by cluster name.
 
 ## Library (streaming to any storage)
 ```python

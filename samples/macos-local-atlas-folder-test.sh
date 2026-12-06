@@ -654,12 +654,26 @@ PYCODE
 fi
 
 show_atlas_storage_target
+# Every stage is retried (MONGODB_LOG_DIAG_STEP_RETRIES, default 2; delay MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS,
+# default 15 s) and a failure never stops the run: each issue is recorded and listed once at the end.
+ISSUES_FILE="$(mktemp "${TMPDIR:-/tmp}/mldiag-issues.XXXXXX")"
+export MONGODB_LOG_DIAG_ISSUES_FILE="$ISSUES_FILE"
+print_issue_summary() {
+  [[ -n "${ISSUES_FILE:-}" && -e "$ISSUES_FILE" ]] || return 0
+  python -m agent.resilient_run --summary --issues "$ISSUES_FILE" || true
+  rm -f -- "$ISSUES_FILE"
+}
+trap 'print_issue_summary; cleanup_credentials' EXIT
+run_stage() {  # run_stage <stage> <date> [extra args]: retried, never fails the script
+  python -m agent.resilient_run --stage "$1" --log-date "$2" --issues "$ISSUES_FILE" "${@:3}" || \
+    printf '{"log_date": "%s", "stage": "%s", "issue": "runner exited with status %s"}\n' "$2" "$1" "$?" >> "$ISSUES_FILE"
+}
 for CURRENT_DATE in "${LOG_DATES[@]}"; do
   note "Processing $CURRENT_DATE"
   note "Downloading from Atlas into the selected bucket"
-  python -m agent.handler --stage download --log-date "$CURRENT_DATE"
+  run_stage download "$CURRENT_DATE"
   note "Extracting one node/log at a time"
-  python -m agent.handler --stage extract --log-date "$CURRENT_DATE"
+  run_stage extract "$CURRENT_DATE"
   if [[ "$ENABLE_OBSERVABILITY" == yes ]]; then
     note "Collecting observability one node at a time"
     # The unchanged provider loads general settings and keys-only Atlas credentials.
@@ -672,11 +686,11 @@ for CURRENT_DATE in "${LOG_DATES[@]}"; do
     if [[ -n "$MONGODB_URI_TEMPLATE" ]]; then
       export MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE="$MONGODB_URI_TEMPLATE"
     fi
-    python - "$CURRENT_DATE" <<'PYCODE'
+    python - "$CURRENT_DATE" <<'PYCODE' || printf '{"log_date": "%s", "stage": "observability", "issue": "observability step exited with status %s"}\n' "$CURRENT_DATE" "$?" >> "$ISSUES_FILE"
 import json
 import os
 import sys
-from agent.handler import run_pipeline
+from agent import resilient_run
 from agent.providers import load_config
 from agent import skills
 
@@ -699,16 +713,26 @@ cfg.update({
 if os.environ.get("MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"):
     cfg["mongodb_uri_template"] = os.environ["MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"]
 log_date = sys.argv[1] or skills.atlas_logs().previous_day(cfg["timezone"])
-result = run_pipeline({"stage": "observability", "log_date": log_date}, config=cfg)["observability"]
+# Retried; a cluster that still fails does not stop the others (issues are listed at the end of the run).
+out, issues = resilient_run.run_stage({"stage": "observability", "log_date": log_date}, config=cfg)
+resilient_run.append_issues(os.environ.get("MONGODB_LOG_DIAG_ISSUES_FILE"), log_date, issues)
+result = (out or {}).get("observability") or {}
+# Empty cluster name: one observability result per cluster under result["clusters"].
+per_cluster = result.get("clusters") if "clusters" in result else None
+results = list(per_cluster.values()) if per_cluster is not None else [result]
+if per_cluster is not None and result.get("failed_clusters"):
+    result = {**result, "status": "partial"}
+elif per_cluster is not None:
+    result = {**result, "status": "completed" if all(r.get("status") == "completed" for r in results) else "partial"}
 # Do not print MongoDB URI, Atlas keys, or per-node exception text.
-nodes = result.get("nodes", [])
+nodes = [node for r in results for node in r.get("nodes", [])]
 failed = sum(bool(node.get("errors")) for node in nodes)
 # Metrics already stored for the complete day are reused (MONGODB_LOG_DIAG_METRICS_SKIP_EXISTING=false refetches).
 reused = sum((node.get("artifacts", {}).get("metrics") or {}).get("status") == "skipped_existing" for node in nodes)
 print(json.dumps({"status": result.get("status"), "nodes": len(nodes), "nodes_with_errors": failed,
-                  "metrics_reused": reused}))
+                  "metrics_reused": reused, **({"clusters": sorted(per_cluster)} if per_cluster is not None else {})}))
 if result.get("status") != "completed" or failed:
-    raise SystemExit("Observability did not complete successfully; inspect stage logs")
+    print("Observability incomplete: continuing; the issues are listed at the end of the run")
 PYCODE
     unset MONGODB_LOG_DIAG_OBSERVABILITY_ENABLED MONGODB_LOG_DIAG_QUERY_SHAPE_SOURCE \
       MONGODB_LOG_DIAG_QUERY_SHAPE_WINDOW_HOURS MONGODB_LOG_DIAG_INDEX_STATS_ENABLED \
@@ -716,40 +740,57 @@ PYCODE
   fi
 done
 if [[ "$REPORT_PROVIDER" != none ]]; then
-  report_args=(--stage report --log-date "$REPORT_DATE")
+  report_args=()
   if [[ "$FORCE_REPORT" == yes ]]; then
     note "Generating $REPORT_PROVIDER reports into the selected bucket (--force-report: stored reports are replaced)"
     report_args+=(--force-report)
   else
-    # Reports already stored for the day are kept (MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false also regenerates).
+    # Complete reports already stored are kept, node by node; missing/partial node reports and missing or
+    # stale cluster summaries are generated (MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false regenerates all).
     note "Generating $REPORT_PROVIDER reports into the selected bucket (reports already stored are kept; --force-report regenerates)"
   fi
   if [[ "$BATCH" == yes ]]; then
     note "Batch API: about 50% cheaper, but the script waits until the provider finishes (often minutes, up to hours)"
     report_args+=(--batch)
   fi
-  python -m agent.handler "${report_args[@]}"
-  case "$CLUSTER_SUMMARY_SOURCE" in
-    extract) note "Cluster summary: cluster/reports/cluster-summary.md" ;;
-    node_reports) note "Cluster summary: cluster/reports/cluster-summary.from-node-reports.md" ;;
-    both) note "Cluster summaries: cluster/reports/cluster-summary.md and cluster-summary.from-node-reports.md" ;;
-  esac
+  run_stage report "$REPORT_DATE" ${report_args[@]+"${report_args[@]}"}
+  # One cluster/reports/ folder per cluster (empty cluster name: <prefix>/<cluster>/<day>/cluster/reports/).
+  python - "$REPORT_DATE" "$CLUSTER_SUMMARY_SOURCE" <<'PYCODE' || true
+import sys
+from agent.common import Layout
+from agent.handler import cluster_targets
+from agent.providers import get_store, load_config
+day, source = sys.argv[1], sys.argv[2]
+names = {"extract": ["cluster-summary.md"], "node_reports": ["cluster-summary.from-node-reports.md"],
+         "both": ["cluster-summary.md", "cluster-summary.from-node-reports.md"]}.get(source, ["cluster-summary.md"])
+for cluster, cfg in cluster_targets(load_config()):
+    store, layout = get_store(cfg), Layout.from_config(cfg)
+    for name in names:
+        key = layout.cluster_report(day, name)
+        state = store.uri(key) if store.exists(key) else "not written (needs >= 2 node reports)"
+        print(f"==> Cluster summary [{cluster or 'cluster'}] {name}: {state}")
+PYCODE
 fi
-notification_summary() {  # prints notifications.json; exit 3 when it does not exist for the day
+notification_summary() {  # prints notifications.json per cluster; exit 3 when one is missing for the day
   python - "$1" <<'PYCODE'
 import json
 import sys
 from agent.common import Layout
+from agent.handler import cluster_targets
 from agent.notifications import RESULT_FILE
 from agent.providers import get_store, load_config
-cfg = load_config()
-store, layout = get_store(cfg), Layout.from_config(cfg)
-key = layout.cluster_report(sys.argv[1], RESULT_FILE)
-if not store.exists(key):
-    sys.exit(3)
-r = json.loads(store.get_text(key))
-jira, slack = r.get("jira") or {}, r.get("slack") or {}
-print(json.dumps({
+missing = []
+# Empty cluster name: every dedicated cluster has its own <prefix>/<cluster>/<day>/cluster/reports/.
+for cluster, cfg in cluster_targets(load_config()):
+  store, layout = get_store(cfg), Layout.from_config(cfg)
+  key = layout.cluster_report(sys.argv[1], RESULT_FILE)
+  if not store.exists(key):
+    missing.append(cluster or "cluster")
+    continue
+  r = json.loads(store.get_text(key))
+  jira, slack = r.get("jira") or {}, r.get("slack") or {}
+  print(json.dumps({
+    "cluster": cluster or None,
     "status": r.get("status"), "environment": r.get("environment"), "sources": r.get("sources"),
     "findings": len(r.get("findings") or []),
     "jira": {"mode": r.get("jira_mode"), "created": [c.get("key") for c in jira.get("created", [])],
@@ -760,6 +801,9 @@ print(json.dumps({
               "suppressed": len(slack.get("suppressed", [])), "file": slack.get("file"),
               "errors": len(slack.get("errors", []))},
     "result": store.uri(key), "ledger": r.get("ledger")}, indent=2))
+if missing:
+  print("No notifications.json for: " + ", ".join(missing))
+  sys.exit(3)
 PYCODE
 }
 if [[ "$ENABLE_NOTIFICATIONS" == yes ]]; then
@@ -767,10 +811,10 @@ if [[ "$ENABLE_NOTIFICATIONS" == yes ]]; then
   # report provider) run the notify stage on the stored reports; it is idempotent (ledger + Jira JQL).
   if [[ "$REPORT_PROVIDER" == none ]] || ! notification_summary "$REPORT_DATE" >/dev/null 2>&1; then
     note "Running notifications (P0 Jira: $JIRA_MODE, P1 Slack: $SLACK_MODE) for $REPORT_DATE"
-    python -m agent.handler --stage notify --log-date "$REPORT_DATE" >/dev/null
+    run_stage notify "$REPORT_DATE" >/dev/null
   fi
   note "Notification result ($NOTIFY_ENVIRONMENT)"
   notification_summary "$REPORT_DATE" || printf 'No notifications.json was written for %s.\n' "$REPORT_DATE"
 fi
-show_atlas_storage_outputs "$REPORT_DATE"
+show_atlas_storage_outputs "$REPORT_DATE" || true
 printf '\nTemporary keys-only credential file(s) will be removed on exit.\n' 

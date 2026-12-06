@@ -106,6 +106,114 @@ class ReportSkipExisting(unittest.TestCase):
             report_stage.run(self.cfg, DAY, store=store, llm=CountingLlm())
 
 
+class PerNodeChecks(unittest.TestCase):
+    """Every node report and every cluster summary is checked on its own before it is skipped."""
+    cfg = ReportSkipExisting.cfg
+
+    def first_run(self, llm=None, cfg=None):
+        layout, store = store_for()
+        report_stage.run(cfg or self.cfg, DAY, store=store, llm=llm or CountingLlm())
+        return layout, store
+
+    def mark_partial(self, layout, store, host):
+        key = layout.report(DAY, host, "mongodb", "report.md")
+        store.put_text(key, f"# Node {host}\n\n{report_stage.PARTIAL_REPORT_MARKER} model error\n", "text/markdown")
+
+    def test_node_report_state_reasons(self):
+        layout, store = self.first_run()
+        self.assertEqual(report_stage.node_report_state(store, layout, DAY, NODES[0], "mongodb")[1], "complete")
+        self.mark_partial(layout, store, NODES[1])
+        self.assertEqual(report_stage.node_report_state(store, layout, DAY, NODES[1], "mongodb")[1], "partial")
+        store.put_text(layout.report(DAY, NODES[2], "mongodb", "report.md"), "  \n", "text/markdown")
+        self.assertEqual(report_stage.node_report_state(store, layout, DAY, NODES[2], "mongodb")[1], "empty")
+        del store.items[layout.report(DAY, NODES[2], "mongodb", "report.md")]
+        self.assertEqual(report_stage.node_report_state(store, layout, DAY, NODES[2], "mongodb")[1], "missing")
+
+    def test_partial_and_missing_nodes_regenerated_others_kept(self):
+        layout, store = self.first_run()
+        self.mark_partial(layout, store, NODES[0])
+        del store.items[layout.report(DAY, NODES[2], "mongodb", "report.md")]
+        llm = CountingLlm()
+        out = report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual((sorted(llm.nodes), llm.summaries), (sorted([NODES[0], NODES[2]]), 1))
+        self.assertEqual(out["skipped_existing"], [f"{NODES[1]}/mongodb"])
+        self.assertEqual(out["regenerated"]["node_reports"],
+                         {f"{NODES[0]}/mongodb": "partial", f"{NODES[2]}/mongodb": "missing"})
+        self.assertEqual(out["regenerated"]["cluster_summaries"], {SUMMARY: "node_reports_regenerated"})
+        for h in NODES:
+            self.assertEqual(report_stage.node_report_state(store, layout, DAY, h, "mongodb")[1], "complete")
+
+    def test_incomplete_summary_is_regenerated(self):
+        layout, store = self.first_run()
+        store.put_text(layout.cluster_report(DAY, SUMMARY), "# Cluster c\n\n(truncated", "text/markdown")
+        llm = CountingLlm()
+        out = report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual((llm.nodes, llm.summaries), ([], 1))
+        self.assertEqual(out["regenerated"]["cluster_summaries"], {SUMMARY: "incomplete"})
+        self.assertEqual(out["regenerated"]["node_reports"], {})
+
+    def test_partial_summary_is_regenerated(self):
+        layout, store = self.first_run()
+        key = layout.cluster_report(DAY, SUMMARY)
+        store.put_text(key, store.get_text(key) + f"\n{report_stage.PARTIAL_REPORT_MARKER}\n", "text/markdown")
+        llm = CountingLlm()
+        out = report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual(llm.summaries, 1)
+        self.assertEqual(out["regenerated"]["cluster_summaries"], {SUMMARY: "partial"})
+
+    def test_stale_summary_is_regenerated(self):
+        # A previous run regenerated a node report but stopped before rebuilding the summary.
+        layout, store = self.first_run()
+        key = layout.report(DAY, NODES[1], "mongodb", "report.md")
+        store.put_text(key, store.get_text(key) + "\n\nNew finding.\n", "text/markdown")
+        llm = CountingLlm()
+        out = report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual((llm.nodes, llm.summaries), ([], 1))
+        self.assertEqual(out["regenerated"]["cluster_summaries"], {SUMMARY: "node_reports_changed"})
+        llm = CountingLlm()
+        report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual((llm.nodes, llm.summaries), ([], 0))  # recorded inputs now match
+
+    def test_summary_without_recorded_inputs_is_kept(self):
+        layout, store = self.first_run()  # summaries written before summary-inputs.json existed
+        del store.items[layout.cluster_report(DAY, report_stage.SUMMARY_INPUTS_FILE)]
+        llm = CountingLlm()
+        report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual((llm.nodes, llm.summaries), ([], 0))
+
+    def test_cluster_summary_stage_generates_missing_and_partial_node_reports(self):
+        layout, store = self.first_run()
+        del store.items[layout.report(DAY, NODES[0], "mongodb", "report.md")]
+        self.mark_partial(layout, store, NODES[2])
+        llm = CountingLlm()
+        out = report_stage.run(self.cfg, DAY, store=store, llm=llm, summary_only=True)
+        self.assertEqual((sorted(llm.nodes), llm.summaries), (sorted([NODES[0], NODES[2]]), 1))
+        self.assertEqual(out["skipped_existing"], [f"{NODES[1]}/mongodb"])
+
+    def test_forced_cluster_summary_stage_keeps_complete_node_reports(self):
+        layout, store = self.first_run()
+        self.mark_partial(layout, store, NODES[1])
+        llm = CountingLlm()
+        report_stage.run({**self.cfg, "report_skip_existing": False}, DAY, store=store, llm=llm, summary_only=True)
+        self.assertEqual((llm.nodes, llm.summaries), ([NODES[1]], 1))
+
+    def test_kept_summary_with_missing_notifications_is_notified(self):
+        layout, store = self.first_run()
+        llm = CountingLlm()
+        with patch("agent.notifications.enabled", return_value=True), \
+                patch.object(report_stage, "_run_notifications", return_value={"status": "completed"}) as notify:
+            report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual((llm.nodes, llm.summaries), ([], 0))
+        notify.assert_called_once()
+
+    def test_kept_summary_with_notifications_done_is_not_notified_again(self):
+        layout, store = self.first_run()
+        store.put_text(layout.cluster_report(DAY, "notifications.json"), '{"status": "completed"}', "application/json")
+        with patch("agent.notifications.enabled", return_value=True), \
+                patch.object(report_stage, "_run_notifications", side_effect=AssertionError("notified")):
+            report_stage.run(self.cfg, DAY, store=store, llm=CountingLlm())
+
+
 class Configuration(unittest.TestCase):
     def test_env_variable_and_cli_flag(self):
         with patch.dict(os.environ, {"MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING": "false"}):
