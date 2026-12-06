@@ -177,7 +177,7 @@ class ClusterSummaryTests(unittest.TestCase):
                 extra = "## New or sharply increasing issues\n\ninvented\n\n" if model_writes_section else ""
                 return "# Cluster\n\n## Executive summary\n\nNew COLLSCAN.\n\n" + extra + "## Priorities\n\n1. x\n"
             return "# Report\n"
-        manifest = self.rs.run({"prefix": "p", "cluster_name": "c"}, DAY, store=store,
+        manifest = self.rs.run({"prefix": "p", "cluster_name": "c", "jira_mode": "off", "slack_mode": "off"}, DAY, store=store,
                                llm=types.SimpleNamespace(generate=generate))
         return manifest, store, seen
 

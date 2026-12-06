@@ -49,7 +49,7 @@ def base_store(summary=SUMMARY):
 
 def cfg(**kw):
     return {"prefix": "atlas-logs", "cluster_name": "Cluster0", "environment": "production",
-            "jira_project_key": "OPS", **kw}
+            "jira_project_key": "OPS", "jira_mode": "off", "slack_mode": "off", **kw}
 
 
 class FakeJira:
@@ -95,41 +95,41 @@ class ParsingTest(unittest.TestCase):
 
 
 class JiraModesTest(unittest.TestCase):
-    def test_unconfigured_defaults_are_skipped_and_write_nothing(self):
-        from unittest import mock
-        store = base_store()
-        with mock.patch.dict("os.environ", {}, clear=False) as env:
-            env.pop("NOTIFICATION_SECRET_ID", None), env.pop("NOTIFICATION_CONFIG_FILE", None)
-            out = n.run({"prefix": "atlas-logs", "cluster_name": "C"}, DAY, store=store)
-        self.assertEqual(out["status"], "disabled")
-        self.assertEqual(set(out["not_configured"]), {"jira", "slack"})
-        self.assertFalse(any(k.endswith("notifications.json") for k in store.items))
-
-    def test_default_modes_are_create_and_send(self):
+    def test_default_modes_are_json_and_send_nothing(self):
         from unittest import mock
         store, http = base_store(), FakeJira()
-        secrets = {"jira_email": "a@b.c", "jira_api_token": "t",
-                   "slack_webhook_url": "https://hooks.slack.com/services/T/B/X"}
-        with mock.patch.dict("os.environ", {"NOTIFICATION_SECRET_ID": "projects/p/secrets/s"}):
-            s = n.settings(cfg(jira_base_url="https://acme.atlassian.net"))
-            self.assertEqual((s["jira_mode"], s["slack_mode"]), ("create", "send"))
-            out = n.run(cfg(jira_base_url="https://acme.atlassian.net"), DAY, store=store, http=http, secrets=secrets)
+        unset = cfg(jira_mode="", slack_mode="")  # empty = mode not set
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("NOTIFICATION_SECRET_ID", None), env.pop("NOTIFICATION_CONFIG_FILE", None)
+            s = n.settings(unset)
+            out = n.run(unset, DAY, store=store, http=http)
+        self.assertEqual((s["jira_mode"], s["slack_mode"]), ("json", "json"))
+        self.assertEqual((out["jira_mode"], out["slack_mode"]), ("json", "json"))
         self.assertEqual(out["status"], "ok")
-        self.assertEqual(out["jira"]["created"][0]["key"], "OPS-1")
-        self.assertTrue(out["slack"]["sent"])
         self.assertNotIn("not_configured", out)
+        self.assertEqual(http.calls, [])  # json mode never calls Jira or Slack
+        jira = json.loads(store.items[LAYOUT.cluster_report(DAY, n.JIRA_EXPORT_FILE)])
+        self.assertEqual(len(jira["issueUpdates"]), 1)  # P0 only
+        slack = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])
+        self.assertIn("Repeated authentication failures", json.dumps(slack["messages"][0]))
 
-    def test_default_channel_without_its_credential_is_skipped_not_failed(self):
-        from unittest import mock
-        with mock.patch.dict("os.environ", {"NOTIFICATION_SECRET_ID": "projects/p/secrets/s"}):
-            out = n.run(cfg(jira_base_url="https://acme.atlassian.net"), DAY, store=base_store(), http=FakeJira(),
-                        secrets={"slack_webhook_url": "https://hooks.slack.com/services/T/B/X"})
-            no_url = n.settings(cfg())
+    def test_default_jira_without_project_key_is_skipped_slack_still_exports(self):
+        store = base_store()
+        conf = {"prefix": "atlas-logs", "cluster_name": "C"}
+        out = n.run(conf, DAY, store=store)
+        self.assertTrue(n.enabled(conf))
         self.assertEqual(out["jira_mode"], "off")
-        self.assertIn("jira_api_token", out["not_configured"]["jira"])
-        self.assertTrue(out["slack"]["sent"])
-        self.assertEqual(out["status"], "ok")
-        self.assertIn("JIRA_BASE_URL", no_url["not_configured"]["jira"])
+        self.assertIn("JIRA_PROJECT_KEY", out["not_configured"]["jira"])
+        self.assertEqual(out["slack_mode"], "json")
+        self.assertIn(LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE), store.items)
+        self.assertNotIn(LAYOUT.cluster_report(DAY, n.JIRA_EXPORT_FILE), store.items)
+
+    def test_live_modes_stay_opt_in(self):
+        from unittest import mock
+        conf = cfg(jira_mode="", slack_mode="", jira_base_url="https://acme.atlassian.net")
+        with mock.patch.dict("os.environ", {"NOTIFICATION_SECRET_ID": "projects/p/secrets/s"}):
+            s = n.settings(conf)
+        self.assertEqual((s["jira_mode"], s["slack_mode"]), ("json", "json"))  # a secret never implies create/send
 
     def test_explicit_off_and_explicit_mode_stay_strict(self):
         from unittest import mock

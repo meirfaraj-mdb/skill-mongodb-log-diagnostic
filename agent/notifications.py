@@ -14,13 +14,13 @@ Each channel has three modes, selected per deployment/environment:
 ``json``    write an importable file only: ``jira-issues.json`` (Jira REST bulk-create body,
             ``POST /rest/api/2/issue/bulk``) / ``slack-messages.json`` (Slack ``chat.postMessage``
             / incoming-webhook payloads)
-``create``  (Jira, **default**) create the issues through the Jira REST API
-``send``    (Slack, **default**) post the message through an incoming webhook or a bot token
+``create``  (Jira, opt-in) create the issues through the Jira REST API
+``send``    (Slack, opt-in) post the message through an incoming webhook or a bot token
 ==========  ===================================================================================
 
-Defaults: when ``JIRA_MODE`` / ``SLACK_MODE`` is not set, Jira uses ``create`` and Slack ``send``. A channel left
-on its default that is not configured (Jira: no ``JIRA_PROJECT_KEY``/``JIRA_BASE_URL``; either: no notification
-secret or no credential for it) is skipped and the reason is written to ``notifications.json`` under
+Defaults: when ``JIRA_MODE`` / ``SLACK_MODE`` is not set, both channels use ``json`` (files only;
+nothing is sent and no credential is needed; ``create``/``send`` are opt-in). A channel left
+on its default that is not configured (Jira: no ``JIRA_PROJECT_KEY``) is skipped and the reason is written to ``notifications.json`` under
 ``not_configured``. A mode set explicitly is validated strictly and fails when its configuration is missing.
 
 De-duplication: every finding gets a stable fingerprint (environment + cluster + issue identity). The
@@ -52,7 +52,7 @@ from .common import Layout, logger
 
 JIRA_MODES = ("off", "json", "create")
 SLACK_MODES = ("off", "json", "send")
-DEFAULT_JIRA_MODE, DEFAULT_SLACK_MODE = "create", "send"  # used when the mode is not set
+DEFAULT_JIRA_MODE, DEFAULT_SLACK_MODE = "json", "json"  # used when the mode is not set
 SOURCES = ("auto", "cluster_summary", "node_reports")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 SECRET_FIELDS = frozenset({"jira_email", "jira_api_token", "jira_pat", "slack_webhook_url", "slack_bot_token"})
@@ -236,14 +236,18 @@ def _skip_default(s: dict, channel: str, reason: str) -> None:
 
 
 def _apply_defaults(s: dict) -> None:
+    """Skip a defaulted channel that cannot run; only live modes need a base URL or credentials."""
     j = s["jira"]
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,19}", j["project_key"]):
         _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set")
-    elif not j["base_url"].startswith("https://"):
+    elif s["jira_mode"] == "create" and not j["base_url"].startswith("https://"):
         _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set")
     if not _credential_source():
-        _skip_default(s, "jira", "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)")
-        _skip_default(s, "slack", "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)")
+        reason = "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)"
+        if s["jira_mode"] == "create":
+            _skip_default(s, "jira", reason)
+        if s["slack_mode"] == "send":
+            _skip_default(s, "slack", reason)
 
 
 def _skip_without_credentials(s: dict, secrets: dict) -> None:
