@@ -186,8 +186,9 @@ class ReportStageEndToEnd(unittest.TestCase):
             self.assertIn(f"diag/{RDAY}/{host}/reports/mongodb/report.md", out.items)
         self.assertIn(f"diag/{RDAY}/cluster/reports/cluster-summary.md", out.items)
         self.assertEqual(manifest["storage"], f"gs://out-bkt/diag/{RDAY}")
-        self.assertFalse(inp.items)
+        self.assertFalse(inp.items)  # nothing written to the (read-only) input bucket
         self.assertFalse([k for k in out.items if k.startswith("atlas-logs/")])
+        self.assertIn("diag/notifications/production/c/ledger.json", out.items)  # default json notifications
 
 
 if __name__ == "__main__":

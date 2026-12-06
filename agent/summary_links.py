@@ -219,8 +219,17 @@ def render_related(body: str, reports: list[dict], notifications: dict | None, f
     lines += tickets
     if "jira-issues.json" in files:
         lines.append("- Jira import file (tickets not created yet): [jira-issues.json](jira-issues.json)")
+    skipped = (notifications or {}).get("not_configured") or {}
+    failed = (notifications or {}).get("status") == "failed"
     if not tickets and "jira-issues.json" not in files:
-        lines.append("- No ticket for this day." if notifications else "- Jira notifications are not enabled.")
+        if failed:
+            lines.append("- Notification step failed, no Jira issue generated (see **Notifications**).")
+        elif skipped.get("jira"):
+            lines.append(f"- Jira skipped: {skipped['jira']}.")
+        elif notifications and (notifications.get("jira") or {}).get("mode", notifications.get("jira_mode")) == "off":
+            lines.append("- Jira notifications are turned off (`JIRA_MODE=off`).")
+        else:
+            lines.append("- No ticket for this day." if notifications else "- Jira notifications are not enabled.")
     lines += ["", "**Notifications**", ""]
     notes = []
     if "notifications.json" in files:
@@ -234,6 +243,13 @@ def render_related(body: str, reports: list[dict], notifications: dict | None, f
     slack = (notifications or {}).get("slack") or {}
     if slack.get("sent"):
         notes.append(f"- Slack message sent for {len(slack.get('items') or [])} finding(s).")
+    if failed:
+        notes.append("- Notification step failed: " + _plain_title(str(notifications.get("error") or "unknown error"), 200))
+    if skipped.get("slack"):
+        notes.append(f"- Slack skipped: {skipped['slack']}.")
+    if not notes and notifications:
+        notes.append("- No Slack item for this day." if notifications.get("slack_mode") != "off"
+                     else "- Slack notifications are turned off (`SLACK_MODE=off`).")
     lines += notes or ["- Notifications are not enabled."]
     lines.append(RELATED_END)
     return "\n".join(lines)

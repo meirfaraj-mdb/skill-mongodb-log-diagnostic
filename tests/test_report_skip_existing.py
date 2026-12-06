@@ -28,7 +28,8 @@ class CountingLlm(Llm):
 
 
 class ReportSkipExisting(unittest.TestCase):
-    cfg = {"prefix": "atlas-logs", "cluster_name": "c", "expected_node_count": 3}
+    cfg = {"prefix": "atlas-logs", "cluster_name": "c", "expected_node_count": 3,
+           "jira_mode": "off", "slack_mode": "off"}
 
     def first_run(self, llm=None):
         layout, store = store_for()
@@ -104,6 +105,23 @@ class ReportSkipExisting(unittest.TestCase):
         layout, store = self.first_run()
         with patch.object(report_stage, "_run_notifications", side_effect=AssertionError("notified")):
             report_stage.run(self.cfg, DAY, store=store, llm=CountingLlm())
+
+    def test_related_documents_always_written_without_notifications(self):
+        from agent import summary_links
+        layout, store = self.first_run()  # notifications off (cfg)
+        key = layout.cluster_report(DAY, SUMMARY)
+        self.assertIn(summary_links.RELATED_START, store.get_text(key))
+        # a kept summary written without the section (older version) gets it on the next run
+        store.put_text(key, summary_links._strip_related(store.get_text(key)), "text/markdown")
+        llm = CountingLlm()
+        with patch.object(report_stage, "_run_notifications", side_effect=AssertionError("notified")):
+            out = report_stage.run(self.cfg, DAY, store=store, llm=llm)
+        self.assertEqual(out["status"], "skipped_existing")
+        self.assertEqual((llm.nodes, llm.summaries), ([], 0))
+        text = store.get_text(key)
+        self.assertIn(summary_links.RELATED_START, text)
+        self.assertIn("**Node reports**", text)
+        self.assertIn("Notifications are not enabled", text)
 
 
 class PerNodeChecks(unittest.TestCase):

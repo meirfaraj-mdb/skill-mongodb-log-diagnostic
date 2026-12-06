@@ -113,16 +113,32 @@ class JiraModesTest(unittest.TestCase):
         slack = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])
         self.assertIn("Repeated authentication failures", json.dumps(slack["messages"][0]))
 
-    def test_default_jira_without_project_key_is_skipped_slack_still_exports(self):
+    def test_default_json_without_project_key_exports_both(self):
         store = base_store()
         conf = {"prefix": "atlas-logs", "cluster_name": "C"}
         out = n.run(conf, DAY, store=store)
         self.assertTrue(n.enabled(conf))
-        self.assertEqual(out["jira_mode"], "off")
-        self.assertIn("JIRA_PROJECT_KEY", out["not_configured"]["jira"])
-        self.assertEqual(out["slack_mode"], "json")
+        self.assertEqual((out["jira_mode"], out["slack_mode"]), ("json", "json"))
+        self.assertNotIn("not_configured", out)
         self.assertIn(LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE), store.items)
-        self.assertNotIn(LAYOUT.cluster_report(DAY, n.JIRA_EXPORT_FILE), store.items)
+        jira = json.loads(store.items[LAYOUT.cluster_report(DAY, n.JIRA_EXPORT_FILE)])
+        self.assertTrue(jira["issueUpdates"])
+        self.assertNotIn("project", jira["issueUpdates"][0]["fields"])  # chosen at import time
+
+    def test_explicit_json_without_project_key_is_valid(self):
+        s = n.settings({"jira_mode": "json", "cluster_name": "C"})
+        self.assertEqual(s["jira_mode"], "json")
+        with self.assertRaises(ValueError):  # a key that is set is still checked
+            n.settings({"jira_mode": "json", "jira_project_key": "not a key", "cluster_name": "C"})
+
+    def test_environment_defaults_to_production(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict("os.environ"):
+            os.environ.pop("MONGODB_LOG_DIAG_ENVIRONMENT", None)
+            self.assertEqual(n.environment_name({}), "production")
+            self.assertEqual(n.settings({"cluster_name": "C"})["environment"], "production")
+        self.assertEqual(n.environment_name({"environment": "Staging"}), "staging")
 
     def test_live_modes_stay_opt_in(self):
         from unittest import mock
@@ -182,8 +198,8 @@ class JiraModesTest(unittest.TestCase):
         self.assertEqual(out["status"], "partial")
 
     def test_create_requires_credentials_and_project(self):
-        with self.assertRaises(ValueError):
-            n.settings({"jira_mode": "json", "cluster_name": "C"})
+        with self.assertRaises(ValueError):  # create still needs the project key
+            n.settings({"jira_mode": "create", "jira_base_url": "https://j.example.com", "cluster_name": "C"})
         out = n.run(cfg(jira_mode="create", jira_base_url="https://j.example.com"), DAY, store=base_store(),
                     http=FakeJira(), secrets={})
         self.assertIn("jira_email", out["jira"]["errors"][0]["error"])

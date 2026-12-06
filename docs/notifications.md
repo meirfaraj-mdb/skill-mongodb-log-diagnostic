@@ -1,7 +1,7 @@
 # P0 → Jira and P1 → Slack notifications (per environment)
 
 The pipeline can turn the cluster report into Jira tickets for P0 items and a Slack message for P1 items. Each
-deployment (dev, staging, production) sets its own `MONGODB_LOG_DIAG_ENVIRONMENT` and modes. When a single
+deployment (dev, staging, production) sets its own `MONGODB_LOG_DIAG_ENVIRONMENT` (default: `production`) and modes. When a single
 configuration is shared across deployments, use `MONGODB_LOG_DIAG_NOTIFY_ENV_OVERRIDES` instead.
 
 | Channel | `json` (default) | `off` | `create` / `send` |
@@ -9,7 +9,7 @@ configuration is shared across deployments, use `MONGODB_LOG_DIAG_NOTIFY_ENV_OVE
 | Jira (`JIRA_MODE`, P0) | `cluster/reports/jira-issues.json`, a Jira REST bulk-create body | nothing | issues created through the Jira REST API |
 | Slack (`SLACK_MODE`, P1) | `cluster/reports/slack-messages.json`, Block Kit payloads | nothing | posted via incoming webhook or bot token |
 
-With no mode set, both channels default to `json`: the files are written, nothing is sent, and no credential is needed. A defaulted Jira channel without `JIRA_PROJECT_KEY` is skipped and recorded under `not_configured` in `notifications.json`. Live delivery (`create` / `send`) must be set explicitly.
+With no mode set, both channels default to `json`: the files are written, nothing is sent, and no credential is needed. `JIRA_PROJECT_KEY` is required only for `create`: in `json` mode `jira-issues.json` is written without a `project` field when no key is set (choose the project at import time). Live delivery (`create` / `send`) must be set explicitly.
 
 ## Inputs
 The step reads `<prefix>/<day>/cluster/reports/`:
@@ -66,3 +66,8 @@ python -m agent.handler --stage notify --log-date 2026-11-02
 ```
 
 All settings are listed in `env.example` under "Per-environment notifications".
+
+The cluster summary always ends with a **Related documents** section (node reports, detail references,
+tickets and notification files). It is refreshed on every report run, even when notifications are off,
+failed or were skipped, and then states why there is no ticket. Turn it off with
+`MONGODB_LOG_DIAG_CLUSTER_SUMMARY_LINKS=false`.

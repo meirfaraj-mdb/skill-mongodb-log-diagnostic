@@ -142,7 +142,7 @@ class UnitTest(unittest.TestCase):
 class EndToEndTest(unittest.TestCase):
     def test_summary_links_and_related_documents(self):
         store, llm = store_with_extracts(), Llm()
-        report_stage.run(CFG, DAY, store=store, llm=llm)
+        report_stage.run({**CFG, "jira_mode": "off", "slack_mode": "off"}, DAY, store=store, llm=llm)
         system, user = llm.cluster_calls[0]
         self.assertIn("NODE REPORT LINKS", system)
         self.assertIn('<document label="node_report_sections"', user)
@@ -188,6 +188,26 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("- [OPS-1](https://j/browse/OPS-1) — created — COLLSCAN on orders", out)
         self.assertIn("- [OPS-2](https://j/browse/OPS-2) — open", out)
         self.assertIn("- OPS-3 — ignored — TLS warnings", out)
+
+    def test_related_section_explains_missing_notifications(self):
+        failed = sl.render_related("", [], {"status": "failed", "error": "AccessDenied on ledger.json"}, set())
+        self.assertIn("Notification step failed, no Jira issue generated", failed)
+        self.assertIn("- Notification step failed: AccessDenied on ledger.json", failed)
+        self.assertNotIn("not enabled", failed)
+        skipped = sl.render_related("", [], {"status": "ok", "jira_mode": "off", "slack_mode": "json",
+                                             "not_configured": {"jira": "MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set"},
+                                             "jira": {"mode": "off"}, "slack": {"mode": "json"}},
+                                    {"notifications.json"})
+        self.assertIn("- Jira skipped: MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set.", skipped)
+
+    def test_default_run_lists_json_exports(self):
+        store, llm = store_with_extracts(), Llm()
+        report_stage.run({**CFG, "jira_priorities": "P2", "slack_priorities": "P2"},  # no JIRA_PROJECT_KEY needed
+                         DAY, store=store, llm=llm)
+        related = store.get_text(LAYOUT.cluster_report(DAY, "cluster-summary.md")).split(sl.RELATED_START)[1]
+        self.assertIn("[jira-issues.json](jira-issues.json)", related)
+        self.assertIn("[slack-messages.json](slack-messages.json)", related)
+        self.assertNotIn("not enabled", related)
 
     def test_disabled(self):
         store, llm = store_with_extracts(), Llm()
