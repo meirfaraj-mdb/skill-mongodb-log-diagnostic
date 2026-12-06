@@ -28,7 +28,8 @@ class CountingLlm(Llm):
 
 
 class ReportSkipExisting(unittest.TestCase):
-    cfg = {"prefix": "atlas-logs", "cluster_name": "c", "expected_node_count": 3}
+    cfg = {"prefix": "atlas-logs", "cluster_name": "c", "expected_node_count": 3,
+           "jira_mode": "off", "slack_mode": "off"}
 
     def first_run(self, llm=None):
         layout, store = store_for()

@@ -2,14 +2,16 @@
 
 Stages address every object with one logical key under the INPUT prefix
 (``<prefix>/<day>/<node-or-cluster>/<section>/...``, see ``common.Layout``).
-Only extracts and reports are results: they are stored in the results bucket
-under the results prefix (``MONGODB_LOG_DIAG_RESULTS_PREFIX``, default: the
-input prefix), everything else stays in the input bucket under the input prefix.
+Only extracts, reports and the notification ledger (``<prefix>/notifications/...``)
+are results: they are stored in the results bucket under the results prefix
+(``MONGODB_LOG_DIAG_RESULTS_PREFIX``, default: the input prefix), everything else
+stays in the input bucket under the input prefix.
 No fallback reads from the other bucket/prefix are permitted.
 """
 from __future__ import annotations
 
 RESULT_SECTIONS = frozenset({'extracts', 'reports'})
+RESULT_ROOTS = frozenset({'notifications'})  # <prefix>/notifications/<env>/<cluster>/ledger.json
 
 
 class SplitBucketStore:
@@ -42,6 +44,8 @@ class SplitBucketStore:
         if not key.startswith(base):
             return False
         parts = key[len(base):].split('/')
+        if len(parts) >= 2 and parts[0] in RESULT_ROOTS:  # agent state, e.g. the notification ledger
+            return True
         # date / node-or-cluster / section / ...
         return len(parts) >= 3 and parts[2] in RESULT_SECTIONS
 

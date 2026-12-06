@@ -1457,6 +1457,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     }
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
+    notified = None
     if (cluster_uri or node_reports_uri) and (generated or notify_missing):
         if notify_missing:
             logger.info("Notifications missing or failed for %s: running them on the kept cluster summary", log_date)
@@ -1466,8 +1467,9 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             store.put_text(layout.cluster_report(log_date, "manifest.json"),
                            json.dumps(manifest, indent=2), "application/json")
     if (cluster_uri or node_reports_uri) and (generated or notify_missing) and summary_links.enabled(config):
-        try:  # after notifications, so the tickets of the day are listed
-            summary_links.update_related_documents(store, layout, log_date)
+        try:  # after notifications, so the tickets of the day are listed (or why there are none)
+            failed = notified if (notified or {}).get("status") == "failed" else None
+            summary_links.update_related_documents(store, layout, log_date, failed)
         except Exception as exc:
             logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
     if summary_only and not (cluster_uri or node_reports_uri):
