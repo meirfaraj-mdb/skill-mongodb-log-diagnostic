@@ -30,6 +30,20 @@ logger = logging.getLogger(__name__)
 _FALSE = {"0", "false", "no", "off"}
 
 
+def _diag():
+    """agent.runtime_diagnostics (bundled pipeline package), or None when it cannot be imported."""
+    try:
+        from agent import runtime_diagnostics
+    except Exception:  # diagnostics must never break the agent
+        return None
+    return runtime_diagnostics
+
+
+# Once per uvicorn worker process: pid, limits, and what a previous (dead) worker was doing.
+if _diag() is not None:
+    _diag().log_worker_start("adk")
+
+
 def _run(stage: str, log_date: str | None = None, skip_existing: bool = True) -> dict:
     """Run a deterministic pipeline stage and return an execution receipt."""
     configure_gcp_runtime()
@@ -38,6 +52,25 @@ def _run(stage: str, log_date: str | None = None, skip_existing: bool = True) ->
     return run_pipeline({"stage": stage, "log_date": log_date, "skip_existing": skip_existing,
                          "force_reextract": not skip_existing,
                          "refresh_observability": not skip_existing})
+
+
+def _run_tracked(stage: str, log_date: str | None = None, skip_existing: bool = True) -> dict:
+    """``_run`` with step/memory diagnostics (agent/runtime_diagnostics.py) around the whole stage.
+
+    Complements shutdown_diagnostics (SIGTERM, request ended, detached finish): this records the
+    current pipeline step in a state file, so the worker that replaces a dead one logs what it was doing.
+    """
+    diag = _diag()
+    if diag is not None:
+        diag.stage_started(stage, log_date=log_date, skip_existing=skip_existing)
+    outcome = "failed"
+    try:
+        result = _run(stage, log_date, skip_existing)
+        outcome = "completed"
+        return result
+    finally:
+        if diag is not None:
+            diag.stage_finished(stage, outcome)
 
 
 async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = True) -> dict:
@@ -50,7 +83,7 @@ async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = 
     logger.info("ADK stage start stage=%s log_date=%s skip_existing=%s", stage, log_date, skip_existing)
     try:
         from .shutdown_diagnostics import run_in_thread
-        result = await run_in_thread(stage, log_date, _run, stage, log_date, skip_existing)
+        result = await run_in_thread(stage, log_date, _run_tracked, stage, log_date, skip_existing)
     except Exception as error:  # report it as a tool result instead of aborting the stream
         elapsed = round(time.monotonic() - started, 1)
         logger.exception("ADK stage failed stage=%s log_date=%s elapsed_s=%s", stage, log_date, elapsed)

@@ -55,11 +55,24 @@ def _flush_logs() -> None:
             pass
 
 
+def _step_detail() -> str:
+    """Running pipeline step and memory from agent/runtime_diagnostics.py, when it is importable."""
+    try:
+        from agent import runtime_diagnostics as diag
+        cur = diag.current()
+        if cur.get("step") and cur.get("step") != "idle":
+            diag.set_step(cur["step"], node=cur.get("node"), extra={"sigterm_at": round(time.time(), 1)})
+        return " step=%s node=%s %s" % (cur.get("step"), cur.get("node"), diag.fmt(diag.snapshot()))
+    except Exception:
+        return ""
+
+
 def _sigterm_handler(previous):
     def handler(signum, frame):
         try:
-            logger.warning("SIGTERM received uptime_s=%.0f active_stages=%s",
-                           time.monotonic() - _PROCESS_STARTED, active_stages() or "none")
+            logger.warning("SIGTERM received uptime_s=%.0f active_stages=%s pid=%s%s",
+                           time.monotonic() - _PROCESS_STARTED, active_stages() or "none", os.getpid(),
+                           _step_detail())
             _flush_logs()
         except Exception:
             pass
