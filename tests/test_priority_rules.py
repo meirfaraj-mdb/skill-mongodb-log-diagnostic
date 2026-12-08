@@ -1,4 +1,4 @@
-"""Report priority rules: change-stream COLLSCAN, low-volume slow ops, auth-failure bands."""
+"""Report priority rules: change-stream COLLSCAN, slow-op volume bands, auth-failure bands."""
 import unittest
 from pathlib import Path
 
@@ -9,6 +9,17 @@ RULES_FILE = Path(__file__).resolve().parents[1] / "skills/mongodb-log-diagnosti
 
 def rules():
     return pr.load_rules({"priority_rules_file": str(RULES_FILE)})
+
+
+def rules_with_appendix_band():
+    """Shipped rules plus an appendix_only auth band (< 100), to keep testing the suppression mechanism."""
+    r = rules()
+    r["rules"]["auth_failures"]["bands"] = [{"lt": 100, "placement": "appendix_only"},
+                                            {"lt": 1000, "priority": "P3", "placement": "issues_and_actions"},
+                                            {"lt": 5000, "priority": "P2", "placement": "issues_and_actions"},
+                                            {"priority": "P1", "placement": "issues_and_actions"}]
+    pr.validate_rules(r)
+    return r
 
 
 def slow(ns, count, avg, mx=None, docs=None, qh="ABCD1234", cs=False, plan="IXSCAN { a: 1 }"):
@@ -56,9 +67,22 @@ class RuleEvaluationTest(unittest.TestCase):
         self.assertEqual(s["estimated_total_duration_ms"], 2_997_000)
 
     def test_slow_thresholds_are_strict(self):
-        for count, avg in ((1000, 100), (500, 7200)):  # count == 1k ; total == exactly 1 h
+        for count, avg in ((999, 3700), (500, 7200)):  # total >= 1 h below the medium-volume count
             d = pr.evaluate(extraction([slow("app.users", count, avg)]), self.rules)
             self.assertEqual(d["slow_operations"][0]["placement"], pr.NO_CAP)
+
+    def test_slow_volume_bands(self):
+        cases = {999: ("slow_low_volume", "P3"), 1000: ("slow_medium_volume", "P2"),
+                 9999: ("slow_medium_volume", "P2"), 10_000: ("slow_high_volume", "P1"),
+                 250_000: ("slow_high_volume", "P1")}
+        for count, expected in cases.items():
+            s = pr.evaluate(extraction([slow("app.users", count, 1)]), self.rules)["slow_operations"][0]
+            self.assertEqual((s["rule"], s["priority"]), expected, count)
+            self.assertEqual(s["placement"], pr.ISSUES)
+
+    def test_medium_volume_ignores_total_duration(self):
+        s = pr.evaluate(extraction([slow("app.users", 1500, 60_000)]), self.rules)["slow_operations"][0]
+        self.assertEqual((s["rule"], s["priority"]), ("slow_medium_volume", "P2"))
 
     def test_new_low_volume_group_is_watch_item(self):
         op = slow("app.users", 10, 2000)
@@ -68,8 +92,9 @@ class RuleEvaluationTest(unittest.TestCase):
         self.assertEqual(d["slow_operations"][0]["trend"], {"n-1": "new"})
 
     def test_auth_bands(self):
-        cases = {99: (pr.APPENDIX_ONLY, None), 100: (pr.ISSUES, "P3"), 999: (pr.ISSUES, "P3"),
-                 1000: (pr.ISSUES, "P2"), 4999: (pr.ISSUES, "P2"), 5000: (pr.ISSUES, "P1")}
+        cases = {2: (pr.ISSUES, "P3"), 99: (pr.ISSUES, "P3"), 100: (pr.ISSUES, "P2"),
+                 19_999: (pr.ISSUES, "P2"), 20_000: (pr.ISSUES, "P1"), 100_000: (pr.ISSUES, "P1"),
+                 100_001: (pr.ISSUES, "P0")}
         for count, expected in cases.items():
             groups = [auth_group(count - count // 2, "Authentication failed"),
                       auth_group(count // 2, "Failed to authenticate")]  # summed across groups
@@ -81,7 +106,7 @@ class RuleEvaluationTest(unittest.TestCase):
     def test_authorization_counted_separately(self):
         groups = [auth_group(50, "Authentication failed"), auth_group(1200, "Checking authorization failed")]
         d = {a["type"]: a for a in pr.evaluate(extraction(groups=groups), self.rules)["auth_failures"]}
-        self.assertEqual(d["authentication"]["placement"], pr.APPENDIX_ONLY)
+        self.assertEqual((d["authentication"]["placement"], d["authentication"]["priority"]), (pr.ISSUES, "P3"))
         self.assertEqual(d["authorization"]["priority"], "P2")
 
     def test_auth_by_code_name(self):
@@ -92,7 +117,7 @@ class RuleEvaluationTest(unittest.TestCase):
 
 class EnforcementTest(unittest.TestCase):
     def setUp(self):
-        self.rules = rules()
+        self.rules = rules_with_appendix_band()
 
     REPORT = "\n".join([
         "## 3. Prioritized findings", "",
@@ -122,6 +147,15 @@ class EnforcementTest(unittest.TestCase):
         self.assertIn("3. Watch app.users", out)
         self.assertIn("- Authentication failed: 42 events.", out)  # appendix kept
 
+    def test_shipped_rules_keep_42_auth_failures_as_p3(self):
+        shipped = rules()
+        ops = [slow("app.orders", 5000, 1500, mx=4000, cs=True), slow("app.users", 999, 3000)]
+        d = pr.evaluate(extraction(ops, [auth_group(42, "Authentication failed")]), shipped)
+        out, res = pr.apply(self.REPORT, d, shipped)
+        self.assertIn("| P3 | Authentication failures | 42 events", out)
+        self.assertNotIn("Change stream COLLSCAN", out)
+        self.assertEqual(res["removed"], 2)
+
     def test_long_change_stream_row_is_kept(self):
         d = pr.evaluate(extraction([slow("app.orders", 3, 1500, mx=90000, cs=True)]), self.rules)
         out, _ = pr.enforce(self.REPORT, d, self.rules)
@@ -137,10 +171,12 @@ class EnforcementTest(unittest.TestCase):
         self.assertTrue(any("expected P3" in w for w in warnings), warnings)
 
     def test_prompt_renders_thresholds(self):
-        text = pr.render_prompt(self.rules)
-        for snippet in ("60,000 ms", "1,000,000", "3,600,000 ms (1 h)", "0-99: not a finding (appendix_only)",
-                        "100-999: P3", "1,000-4,999: P2", "5,000 or more: P1"):
+        text = pr.render_prompt(rules())
+        for snippet in ("60,000 ms", "1,000,000", "3,600,000 ms (1 h)", "0-99: P3", "100-19,999: P2",
+                        "20,000-100,000: P1", "100,001 or more: P0", "appears 10,000 times or more",
+                        "appears 1,000 to 9,999 times", "Rule slow_medium_volume:", "Rule slow_query_metrics:"):
             self.assertIn(snippet, text)
+        self.assertIn("0-99: not a finding (appendix_only)", pr.render_prompt(self.rules))
         self.assertNotIn("{", text.replace("{rule id}", ""))
 
     def test_merge_keeps_type_if_any_node_reports_it(self):
@@ -196,7 +232,7 @@ class CorrectionTest(unittest.TestCase):
 
     def test_ambiguous_line_is_left_for_audit(self):
         d = pr.evaluate(extraction(groups=[auth_group(1316, "Authentication failed"),
-                                           auth_group(6000, "Checking authorization failed")]), self.rules)
+                                           auth_group(25_000, "Checking authorization failed")]), self.rules)
         line = "| P0 | Authentication and authorization failures | x | x | x | x |"
         out, fixes = pr.correct(line, d, self.rules)
         self.assertEqual((out, fixes), (line, []))
@@ -204,11 +240,17 @@ class CorrectionTest(unittest.TestCase):
     def test_merge_keeps_most_severe_node_priority(self):
         a = pr.evaluate(extraction(groups=[auth_group(50, "Authentication failed")]), self.rules)
         b = pr.evaluate(extraction(groups=[auth_group(1316, "Authentication failed")]), self.rules)
-        c = pr.evaluate(extraction(groups=[auth_group(6000, "Authentication failed")]), self.rules)
+        c = pr.evaluate(extraction(groups=[auth_group(25_000, "Authentication failed")]), self.rules)
         m = pr.merge_decisions([a, b])["auth_failures"][0]
         self.assertEqual((m["placement"], m["priority"], m["count"]), (pr.ISSUES, "P2", 1366))
         m = pr.merge_decisions([a, b, c])["auth_failures"][0]
-        self.assertEqual((m["priority"], m["node_counts"]), ("P1", [50, 1316, 6000]))
+        self.assertEqual((m["priority"], m["node_counts"]), ("P1", [50, 1316, 25_000]))
+        m = pr.merge_decisions([a, a])["auth_failures"][0]
+        self.assertEqual((m["placement"], m["priority"]), (pr.ISSUES, "P3"))
+
+    def test_merge_appendix_only_on_every_node_stays_appendix(self):
+        legacy = rules_with_appendix_band()
+        a = pr.evaluate(extraction(groups=[auth_group(50, "Authentication failed")]), legacy)
         m = pr.merge_decisions([a, a])["auth_failures"][0]
         self.assertEqual((m["placement"], m["priority"]), (pr.APPENDIX_ONLY, None))
 

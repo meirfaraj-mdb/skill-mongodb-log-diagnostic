@@ -49,6 +49,8 @@ Use a table with these columns:
 
 Prioritize findings by impact; when a priority_decisions document is supplied, its priority and placement are mandatory (see Report priority rules). Keep independent defects separate instead of combining unrelated causes.
 
+Every finding caused by a slow query always shows in its Evidence cell the query targeting (documents and keys examined per returned document), the storage reads (bytes read from disk per operation and the estimated total) and the CPU time (total, average and max, human readable such as `1h 02m 03s` or `850 ms`, never raw nanoseconds). When a priority_decisions entry is supplied, copy its `evidence_metrics` text; say `not reported` for a metric the log does not contain.
+
 ## 4. Confirmed error findings
 For each repeated or material error, explain the MongoDB behavior, likely application or deployment implication, remediation, and validation steps. Include authentication failures, authorization failures, duplicate-key errors, index-build failures, WiredTiger/storage warnings, replication/availability signals, and connection/network errors when present.
 

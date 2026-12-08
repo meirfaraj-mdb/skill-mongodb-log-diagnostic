@@ -1,6 +1,6 @@
 {
-  "version": "2026-11-29.1",
-  "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, and enforces suppressions on the generated Markdown.",
+  "version": "2026-12-08.1",
+  "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume and slow_medium_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, enforces suppressions and fixed priorities on the generated Markdown, and appends the query targeting, storage and CPU metrics to every slow-query finding.",
   "excluded_namespace_prefixes": [
     "admin.",
     "config.",
@@ -52,12 +52,23 @@
     },
     "slow_high_volume": {
       "enabled": true,
-      "count_gt": 100000,
+      "count_gte": 10000,
       "priority": "P1",
       "guidance": [
-        "A slow query (one query hash, change streams excluded) that appears more than {count_gt:,} times in the log day is {priority}, whatever its average duration: the volume alone makes it a significant cost.",
-        "Count all slow-operation groups with the same query hash on the node; in the cluster summary the counts of the nodes are added up (more than {count_gt:,} in total is {priority}).",
+        "A slow query (one query hash, change streams excluded) that appears {count_gte:,} times or more in the log day is {priority}, whatever its average duration: the volume alone makes it a significant cost.",
+        "Count all slow-operation groups with the same query hash on the node; in the cluster summary the counts of the nodes are added up ({count_gte:,} or more in total is {priority}).",
         "Give the count, average and max duration, plan summary and docs examined per returned document; propose the index or query change to validate with explain(\"executionStats\")."
+      ]
+    },
+    "slow_medium_volume": {
+      "enabled": true,
+      "count_gte": 1000,
+      "count_lt": 10000,
+      "priority": "P2",
+      "guidance": [
+        "A slow query (one query hash, change streams excluded) that appears {count_gte:,} to {count_lt_minus_one:,} times in the log day is {priority}, whatever its average duration.",
+        "Count all slow-operation groups with the same query hash on the node; in the cluster summary the counts of the nodes are added up (the summed count decides between {priority} and slow_high_volume).",
+        "List it in the findings table and the action plan with the index or query change to validate with explain(\"executionStats\")."
       ]
     },
     "slow_low_volume": {
@@ -70,7 +81,7 @@
         "Still list it in the findings table and the action plan: a new feature or a growing workload can make it significant later.",
         "Estimated total slow time = duration_ms.avg x count, because the extraction has no per-group duration total. Say it is an estimate.",
         "When priority_decisions marks the group new or increased versus n-1/n-8, state it in the row as a watch item.",
-        "Groups at or above either threshold are not capped by this rule; prioritize them from the evidence."
+        "Groups at or above the total slow time threshold (and below the slow_medium_volume count) are not capped by this rule; prioritize them from the evidence."
       ]
     },
     "auth_failures": {
@@ -111,20 +122,21 @@
       "bands": [
         {
           "lt": 100,
-          "placement": "appendix_only"
-        },
-        {
-          "lt": 1000,
           "priority": "P3",
           "placement": "issues_and_actions"
         },
         {
-          "lt": 5000,
+          "lt": 20000,
           "priority": "P2",
           "placement": "issues_and_actions"
         },
         {
+          "lt": 100001,
           "priority": "P1",
+          "placement": "issues_and_actions"
+        },
+        {
+          "priority": "P0",
           "placement": "issues_and_actions"
         }
       ],
@@ -143,6 +155,14 @@
         "Rank it above index and individual-query findings in the same window: each write conflict is a retry that burns CPU and holds a write ticket, so unrelated operations on the node slow down too. When a high_resource_usage row (P0) covers the same window, keep it P0 and name this contention as its first-ranked cause. Never recommend a larger tier or a new index as the fix.",
         "Possible checks: which application flow updates the document concurrently (apps and query hashes in the finding), retry/backoff behaviour, transactions touching it. Fixes: serialize or queue writes per document, move counters/appended arrays to separate documents, keep transactions short. Validate with a concurrent-write load test and FTDC metrics.operation.writeConflicts.",
         "Never try to reveal the hashed target value; quote target_id, namespace and filter field names only."
+      ]
+    },
+    "slow_query_metrics": {
+      "enabled": true,
+      "guidance": [
+        "Every finding (table row, heading or list item) about a slow query must show, in its Evidence cell, the three metrics of the evidence_metrics field of its priority_decisions entry, copied as written: 'Query targeting: ...', 'Storage: ...' and 'CPU: ...'.",
+        "CPU time is shown human readable (for example '1h 02m 03s total, avg 850 ms, max 4.2 s'); never quote raw cpuNanos values.",
+        "When a metric is not reported by the log say so ('CPU: not reported'); never invent it. The post-processing appends any metric missing from a slow-query row."
       ]
     }
   }

@@ -53,6 +53,20 @@ cluster summary (also when nothing is regenerated) and after every notification 
 `--stage notify` and when notifications are off. `CLUSTER_SUMMARY_LINKS=false` only removes the small
 numbered links to the node report sections in the summary text.
 
+## Slow-query findings: query targeting, storage, CPU
+Every finding caused by a slow query (rule `slow_query_metrics` in `priority-rules.json`) carries three metrics
+in its Evidence cell, computed by `agent/slow_metrics.py` from the slow-operation groups of its query hash
+(summed across nodes in the cluster summary) and appended by the report post-processing when the model
+omitted them:
+
+- `Query targeting: 1,250 docs examined per returned doc (keys 0/returned, max ratio 90,000)`
+- `Storage: avg 1.0 MiB read/op, max 2.0 MiB, ~12 GiB est. total (50% of 2 sampled ops read from disk, avg 6.0 ms reading)`
+  (storage comes from the time-stratified occurrence sample, so the total is an estimate)
+- `CPU: 1h 02m 03s total, avg 850 ms, max 4.2 s` (cpuNanos, human readable)
+
+Slack shows them as `• Query targeting / • Storage / • CPU` lines under the finding; Jira keeps them in the
+Evidence row, and a long evidence text is cut before the metrics, never through them.
+
 ## Atlas project (group) name
 Every Slack message and Jira issue names the Atlas project, so alerts from several projects sharing one
 channel or Jira project can be told apart:

@@ -114,7 +114,9 @@ TABLE_INSTRUCTIONS = (
     "exactly one Markdown table with the columns | Priority | Key | Finding | Nodes | Evidence | Impact | "
     "Recommended action | Confidence |. One row per independent issue, Priority is exactly P0, P1, P2 or "
     "P3. Finding is the issue in at most 12 words and Recommended action the proposed action in at most 15 "
-    "words, imperative; Evidence keeps only the key numbers. Key is a short stable kebab-case identifier built only from the issue type and its identifiers "
+    "words, imperative; Evidence keeps only the key numbers, and for a slow-query finding always the "
+    "'Query targeting: ...', 'Storage: ...' and 'CPU: ...' metrics (CPU time human readable) from "
+    "priority_decisions evidence_metrics. Key is a short stable kebab-case identifier built only from the issue type and its identifiers "
     "(namespace, query hash, error code/name), for example `collscan-shop.orders-abcdef12` or "
     "`auth-failures-authenticationfailed`; reuse the same Key for the same issue on every day and never "
     "put counts, dates or percentages in it. Cells must not contain line breaks or pipes."
@@ -565,10 +567,38 @@ def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[
     return findings
 
 
+# Slow-query metrics appended by priority_rules.annotate_slow_metrics (rule slow_query_metrics).
+def slow_query_metrics(evidence: str) -> dict[str, str]:
+    """{'Query targeting': ..., 'Storage': ..., 'CPU': ...} found in an Evidence cell (first of each)."""
+    found: dict[str, str] = {}
+    for m in re.finditer(r"\b(Query targeting|Storage|CPU):\s*", evidence or ""):
+        label = m.group(1)
+        if label in found:
+            continue
+        rest = evidence[m.end():]
+        stop = re.search(r";\s*(?=(?:Query targeting|Storage|CPU):)|\s*\[rule:|\s*\|", rest)
+        value = (rest[:stop.start()] if stop else rest).strip(" ;")
+        if value:
+            found[label] = value
+    return found
+
+
+def _evidence(evidence: str, limit: int = 1500) -> str:
+    """Plain evidence; when it is cut, the slow-query metrics are kept at the end."""
+    text = _plain(evidence, 100_000)
+    if len(text) <= limit:
+        return text
+    metrics = slow_query_metrics(text)
+    if not metrics:
+        return text[:limit]
+    tail = "; ".join(f"{k}: {v}" for k, v in metrics.items())[:limit // 2]
+    return text[:max(0, limit - len(tail) - 6)].rstrip() + " … " + tail
+
+
 def _finding(priority, finding, origin, node, key="", nodes="", evidence="", impact="", action="", confidence="",
              lines=None):
     item = {"priority": priority, "finding": _plain(finding, 300), "key": _plain(key, 120),
-            "nodes": _plain(nodes, 300) or (node or ""), "evidence": _plain(evidence), "impact": _plain(impact),
+            "nodes": _plain(nodes, 300) or (node or ""), "evidence": _evidence(evidence), "impact": _plain(impact),
             "action": _plain(action), "confidence": _plain(confidence, 40), "origin": origin}
     if lines is not None:
         item["lines"] = lines  # source line span [start, end), used to rewrite the cluster summary
@@ -984,7 +1014,7 @@ def _still_present(client, item, entry, found, s, log_date, out) -> None:
     try:
         client.comment(found["key"], f"Still present on {log_date} ({s['environment']}, {s['cluster']}), "
                                      f"{age} day(s) after {since}: {item['finding']}. "
-                                     f"Evidence: {item['evidence'][:1500]}")
+                                     f"Evidence: {_evidence(item['evidence'])}")
     except Exception as exc:
         out["errors"].append({"fingerprint": item["fingerprint"], "error": "comment: " + str(exc)[:200]})
         return
@@ -1129,6 +1159,10 @@ def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_
         for label, key in (("Nodes", "nodes"), ("Impact", "impact"), ("Action", "action"), ("Confidence", "confidence")):
             if item.get(key):
                 lines.append(f"• {label}: {_esc(item[key][:400])}")
+        # Slow-query findings always show query targeting, storage and CPU (rule slow_query_metrics).
+        metrics = slow_query_metrics(item.get("evidence", ""))
+        for label, value in (metrics.items() if "Query targeting" in metrics else ()):
+            lines.append(f"• {label}: {_esc(value[:300])}")
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)[:2900]}})
     if len(items) > s["slack"]["max_findings"]:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":

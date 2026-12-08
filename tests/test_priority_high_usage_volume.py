@@ -1,4 +1,4 @@
-"""Priority rules: high resource usage is P0; a slow query seen more than 100k times in the day is P1."""
+"""Priority rules: high resource usage is P0; a slow query seen 10k+ times in the day is P1, 1k-10k is P2."""
 import unittest
 
 from agent import priority_rules as pr
@@ -68,37 +68,63 @@ class SlowHighVolumeTest(unittest.TestCase):
     def setUp(self):
         self.rules = rules()
 
-    def test_more_than_100k_is_p1_strictly(self):
-        for count, expected in ((100_000, None), (100_001, "P1")):
+    def test_10k_or_more_is_p1(self):
+        for count, expected in ((9_999, ("slow_medium_volume", "P2")), (10_000, ("slow_high_volume", "P1")),
+                                (100_001, ("slow_high_volume", "P1"))):
             s = pr.evaluate(extraction([slow("app.orders", count, 5)]), self.rules)["slow_operations"][0]
+            self.assertEqual((s["rule"], s["priority"], s["placement"]), (*expected, pr.ISSUES), count)
+
+    def test_legacy_count_gt_still_supported(self):
+        legacy = rules()
+        legacy["rules"]["slow_high_volume"] = {"enabled": True, "count_gt": 100_000, "priority": "P1"}
+        legacy["rules"]["slow_medium_volume"]["enabled"] = False
+        pr.validate_rules(legacy)
+        for count, expected in ((100_000, None), (100_001, "P1")):
+            s = pr.evaluate(extraction([slow("app.orders", count, 5)]), legacy)["slow_operations"][0]
             self.assertEqual(s["priority"], expected, count)
-            if expected:
-                self.assertEqual((s["rule"], s["placement"]), ("slow_high_volume", pr.ISSUES))
 
     def test_groups_of_one_hash_are_added_up(self):
-        ops = [slow("app.orders", 60_000, 5, plan="IXSCAN { a: 1 }"), slow("app.orders", 50_000, 5, plan="COLLSCAN")]
+        ops = [slow("app.orders", 6_000, 5, plan="IXSCAN { a: 1 }"), slow("app.orders", 5_000, 5, plan="COLLSCAN")]
         d = pr.evaluate(extraction(ops), self.rules)["slow_operations"]
-        self.assertEqual({(x["priority"], x["query_hash_count"]) for x in d}, {("P1", 110_000)})
+        self.assertEqual({(x["priority"], x["query_hash_count"]) for x in d}, {("P1", 11_000)})
+        ops = [slow("app.orders", 600, 5, plan="IXSCAN { a: 1 }"), slow("app.orders", 500, 5, plan="COLLSCAN")]
+        d = pr.evaluate(extraction(ops), self.rules)["slow_operations"]
+        self.assertEqual({(x["rule"], x["priority"]) for x in d}, {("slow_medium_volume", "P2")})
 
     def test_change_streams_are_not_counted(self):
         s = pr.evaluate(extraction([slow("app.orders", 500_000, 5, cs=True)]), self.rules)["slow_operations"][0]
         self.assertEqual(s["rule"], "change_stream_collscan")
 
     def test_cluster_sums_nodes(self):
-        a = pr.evaluate(extraction([slow("app.orders", 60_000, 5)]), self.rules)
-        b = pr.evaluate(extraction([slow("app.orders", 60_000, 5)]), self.rules)
-        self.assertIsNone(a["slow_operations"][0]["priority"])
+        a = pr.evaluate(extraction([slow("app.orders", 6_000, 5)]), self.rules)
+        b = pr.evaluate(extraction([slow("app.orders", 6_000, 5)]), self.rules)
+        self.assertEqual(a["slow_operations"][0]["priority"], "P2")
         merged = pr.merge_decisions([a, b], self.rules)["slow_operations"]
         self.assertEqual(len(merged), 1)
-        self.assertEqual((merged[0]["priority"], merged[0]["count"], merged[0]["node_counts"]),
-                         ("P1", 120_000, [60_000, 60_000]))
-        line = "| P2 | Slow find app.orders ABCD1234 | 120,000 ops | x | x | x |"
+        self.assertEqual((merged[0]["rule"], merged[0]["priority"], merged[0]["count"], merged[0]["node_counts"]),
+                         ("slow_high_volume", "P1", 12_000, [6_000, 6_000]))
+        line = "| P2 | Slow find app.orders ABCD1234 | 12,000 ops | x | x | x |"
         self.assertIn("| P1 |", pr.correct(line, pr.merge_decisions([a, b], self.rules), self.rules)[0])
-        self.assertIsNone(pr.merge_decisions([a, b])["slow_operations"][0]["priority"])  # without rules: unchanged
+        self.assertEqual(pr.merge_decisions([a, b])["slow_operations"][0]["priority"], "P2")  # without rules
+
+    def test_cluster_sums_low_volume_nodes_into_medium(self):
+        a = pr.evaluate(extraction([slow("app.orders", 600, 5)]), self.rules)
+        b = pr.evaluate(extraction([slow("app.orders", 600, 5)]), self.rules)
+        self.assertEqual(a["slow_operations"][0]["priority"], "P3")
+        merged = pr.merge_decisions([a, b], self.rules)["slow_operations"]
+        self.assertEqual((len(merged), merged[0]["rule"], merged[0]["priority"], merged[0]["count"]),
+                         (1, "slow_medium_volume", "P2", 1_200))
+        c = pr.evaluate(extraction([slow("app.orders", 300, 5)]), self.rules)
+        merged = pr.merge_decisions([c, c], self.rules)["slow_operations"]
+        self.assertEqual([(m["rule"], m["priority"]) for m in merged], [("slow_low_volume", "P3")] * 2)
 
     def test_invalid_priority_rejected(self):
         bad = rules()
         bad["rules"]["slow_high_volume"]["priority"] = "P5"
+        with self.assertRaises(ValueError):
+            pr.validate_rules(bad)
+        bad = rules()
+        bad["rules"]["slow_medium_volume"]["count_lt"] = 500
         with self.assertRaises(ValueError):
             pr.validate_rules(bad)
 
