@@ -244,8 +244,19 @@ def render_related(body: str, reports: list[dict], notifications: dict | None, f
         notes.append("- Preview images: see **Notification previews** below "
                      "([notification-previews.json](notification-previews.json))")
     slack = (notifications or {}).get("slack") or {}
-    if slack.get("sent"):
+    slack_skip = slack.get("skipped") or {}
+    if slack.get("sent") and slack.get("counts_only"):
+        counts = slack.get("counts") or {}
+        notes.append("- Slack message sent with the finding count of each priority only (no "
+                     + "/".join(slack.get("priorities") or ["P1"]) + " finding): "
+                     + ", ".join(f"{p} {c}" for p, c in counts.items()) + ".")
+    elif slack.get("sent"):
         notes.append(f"- Slack message sent for {len(slack.get('items') or [])} finding(s).")
+    if slack_skip.get("reason") in ("already_sent", "counts_message_already_sent", "send_failed", "error"):
+        notes.append("- Slack not sent: " + _plain_title(str(slack_skip.get("message") or ""), 400))
+    elif slack.get("sent") and slack.get("suppressed"):
+        notes.append(f"- {len(slack['suppressed'])} Slack finding(s) not repeated (already sent; see "
+                     "notifications.json → slack.suppressed).")
     if failed:
         notes.append("- Notification step failed: " + _plain_title(str(notifications.get("error") or "unknown error"), 200))
     if skipped.get("slack"):

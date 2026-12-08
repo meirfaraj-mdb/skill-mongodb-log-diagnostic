@@ -147,7 +147,9 @@ def _draw(skill, channel, payload, png, s, out) -> tuple[bool, str]:
         where = s["slack"]["channel"] or "the webhook channel"
         how = ("exported to [slack-messages.json](slack-messages.json), not sent" if mode == "json"
                else f"sent to {where}")
-        return ok, f"{n} finding(s), {how}" + (f" ({note})." if note else ".") if ok else "nothing to render"
+        what = (f"finding counts only (no {'/'.join(s['slack_priorities'])} finding)" if out.get("counts_only")
+                else f"{n} finding(s)")
+        return ok, f"{what}, {how}" + (f" ({note})." if note else ".") if ok else "nothing to render"
     mode = s["jira_mode"]
     ok = skill.render_jira_preview(payload, png, base_url=s["jira"]["base_url"] or None,
                                    mode_note="import file — not created" if mode == "json" else "Jira REST API")

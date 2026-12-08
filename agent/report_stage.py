@@ -994,12 +994,24 @@ def _notification_instructions(config: dict, store=None) -> str:
 def _run_notifications(config: dict, log_date: str, store) -> dict | None:
     """P0 -> Jira / P1 -> Slack after the cluster reports exist. Never fails the report stage."""
     from . import notifications
-    if not notifications.enabled(config) or not config.get("notify_after_report", True):
+    if not notifications.enabled(config):
+        notifications.log_slack_skip_for_config(
+            config, log_date, "notifications_disabled",
+            "Notifications are disabled (MONGODB_LOG_DIAG_JIRA_MODE=off and MONGODB_LOG_DIAG_SLACK_MODE=off): "
+            "the notification step is not run")
+        return None
+    if not config.get("notify_after_report", True):
+        notifications.log_slack_skip_for_config(
+            config, log_date, "notify_after_report_off",
+            "MONGODB_LOG_DIAG_NOTIFY_AFTER_REPORT=false: notifications are not run after the report; "
+            "run the notify stage (stage=notify) to send them")
         return None
     try:
         result = notifications.run(config, log_date, store=store)
     except Exception as exc:
         logger.exception("Notifications failed")
+        notifications.log_slack_skip_for_config(config, log_date, "notifications_failed",
+                                                f"Notification step failed: {str(exc)[:300]}")
         return {"status": "failed", "error": str(exc)[:500]}
     return {k: result.get(k) for k in ("status", "environment", "jira_mode", "slack_mode", "uri")}
 
@@ -1442,6 +1454,12 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             manifest = None
         if isinstance(manifest, dict):
             _refresh_related(config, store, layout, log_date)
+            if _notifications.enabled(config):
+                _notifications.log_slack_skip_for_config(
+                    config, log_date, "notifications_already_done",
+                    "Reports and notifications already present for this day: nothing regenerated, notifications "
+                    "not re-run (stage=notify or --force-report to run them again; the ledger still prevents "
+                    "re-sending the same finding)", level="info")
             logger.info("Reports already present for %s: nothing regenerated (use --force-report or "
                         "MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false)", log_date)
             return {**manifest, "status": "skipped_existing",
@@ -1470,6 +1488,10 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
     notified = None
+    if not (cluster_uri or node_reports_uri) and _notifications.enabled(config):
+        _notifications.log_slack_skip_for_config(
+            config, log_date, "no_cluster_summary",
+            "No cluster summary was generated for this day (disabled or failed): notifications are not run")
     if (cluster_uri or node_reports_uri) and (generated or notify_missing):
         if notify_missing:
             logger.info("Notifications missing, failed or out of date for %s: running them on the kept cluster summary", log_date)

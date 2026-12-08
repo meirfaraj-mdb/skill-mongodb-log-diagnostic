@@ -92,6 +92,33 @@ The name is `MONGODB_LOG_DIAG_GROUP_NAME` when set; otherwise it is read once fr
 Independently of the mode, the payload is logged once as `[SLACK_MESSAGE] {…}` (json and send), so a
 log-based alert (CloudWatch / Cloud Logging) can forward it without any Slack credential.
 
+### When no Slack message is produced: `[SLACK_MESSAGE_SKIPPED]`
+Every run logs either `[SLACK_MESSAGE] {payload}` or one `[SLACK_MESSAGE_SKIPPED] {json}` line with a `reason`
+code, a human-readable `message`, the environment, cluster and day (the same object is stored in
+`notifications.json → slack.skipped`):
+
+| `reason` | When | Level |
+|---|---|---|
+| `notifications_disabled` | Jira and Slack modes are both `off` (the notification step does nothing) | WARNING |
+| `notify_after_report_off` | `MONGODB_LOG_DIAG_NOTIFY_AFTER_REPORT=false`: run `stage=notify` to send | WARNING |
+| `notifications_already_done` | reports and notifications of the day already present, nothing regenerated | INFO |
+| `no_cluster_summary` | no cluster summary was generated (disabled or failed) | WARNING |
+| `slack_mode_off` | `MONGODB_LOG_DIAG_SLACK_MODE=off` (or `notify_env_overrides.<env>.slack_mode=off`, named) | WARNING |
+| `slack_not_configured` | a defaulted channel without its configuration (the reason is given) | WARNING |
+| `already_sent` | every Slack-priority finding was already sent for the day or within `SLACK_REPEAT_AFTER_DAYS`; lists each finding (fingerprint, priority, `last_sent`, `next_allowed`) and the ledger to edit to send again | INFO |
+| `counts_message_already_sent` | the daily counts-only message was already sent for the day | INFO |
+| `send_failed` | the message was built (`[SLACK_MESSAGE]` logged) but Slack rejected it | WARNING |
+| `error` / `notifications_failed` | the Slack step / the notification step raised before sending | WARNING |
+
+Whenever findings are de-duplicated (also when the others are sent), `[SLACK_FINDINGS_SUPPRESSED] {json}`
+lists them with `message_sent` true/false.
+
+### No finding at a Slack priority: counts-only message
+When no finding has a Slack priority (P1 by default), a message is still sent (or exported), once per day:
+`[PRODUCTION] No P1 finding — <project> / <cluster> — <day>` with the finding count of each priority
+(`P0: 1 · P1: 0 · P2: 2 · P3: 0`), or a note that no findings table was found. It carries no mention and no
+finding details. The ledger entry `slack._counts_only` prevents sending it twice for the same day.
+
 ## Credentials
 Notification credentials live in a separate secret (`NOTIFICATION_SECRET_ID`, on AWS Secrets Manager or GCP
 Secret Manager), or in `NOTIFICATION_CONFIG_FILE` for local runs. Allowed keys: `jira_email` + `jira_api_token`
