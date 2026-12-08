@@ -41,7 +41,7 @@ def detect_cloud() -> str:
 
 # Non-secret settings only. Never accept these settings from the secret payload.
 _ENV_FIELDS = {
-    "input_mode": "INPUT_MODE", "group_id": "GROUP_ID", "cluster_name": "CLUSTER_NAME",
+    "input_mode": "INPUT_MODE", "group_id": "GROUP_ID", "group_name": "GROUP_NAME", "cluster_name": "CLUSTER_NAME",
     "timezone": "TIMEZONE", "api_version": "API_VERSION", "log_names": "LOG_NAMES",
     "host_selector": "HOST_SELECTOR", "http_timeout_seconds": "HTTP_TIMEOUT_SECONDS",
     "max_retries": "MAX_RETRIES", "bucket": "BUCKET", "input_bucket": "INPUT_BUCKET", "prefix": "PREFIX",
@@ -92,7 +92,8 @@ _ENV_FIELDS.update({
     "cluster_summary_links": "CLUSTER_SUMMARY_LINKS",
 })
 # Per-environment notifications (agent/notifications.py). Tokens/webhooks are NOT here: they live in the
-# separate NOTIFICATION_SECRET_ID secret (or NOTIFICATION_CONFIG_FILE locally).
+# separate NOTIFICATION_SECRET_ID secret (or NOTIFICATION_CONFIG_FILE locally); Slack may use its own
+# SLACK_SECRET_ID (or SLACK_CONFIG_FILE locally).
 _ENV_FIELDS.update({
     "environment": "ENVIRONMENT", "notify_source": "NOTIFY_SOURCE", "notify_after_report": "NOTIFY_AFTER_REPORT",
     "notify_env_overrides": "NOTIFY_ENV_OVERRIDES", "notify_preview_images": "NOTIFY_PREVIEW_IMAGES",

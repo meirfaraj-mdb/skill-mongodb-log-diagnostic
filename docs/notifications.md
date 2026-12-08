@@ -7,7 +7,7 @@ configuration is shared across deployments, use `MONGODB_LOG_DIAG_NOTIFY_ENV_OVE
 | Channel | `json` (default) | `off` | `create` / `send` |
 |---|---|---|---|
 | Jira (`JIRA_MODE`, P0) | `cluster/reports/jira-issues.json`, a Jira REST bulk-create body | nothing | issues created through the Jira REST API |
-| Slack (`SLACK_MODE`, P1) | `cluster/reports/slack-messages.json`, Block Kit payloads | nothing | posted via incoming webhook or bot token |
+| Slack (`SLACK_MODE`, P1) | `cluster/reports/slack-messages.json`, Block Kit payloads | nothing | posted via incoming webhook or bot token (see [Slack delivery](#slack-delivery)) |
 
 With no mode set, both channels default to `json`: the files are written, nothing is sent, and no credential is needed. `JIRA_PROJECT_KEY` is required only for `create`: in `json` mode `jira-issues.json` is written without a `project` field when no key is set (choose the project at import time). Live delivery (`create` / `send`) must be set explicitly.
 
@@ -33,6 +33,13 @@ machine-readable `## Prioritized findings` table with a stable `Key` column. The
   - **closed as Ignored** (`JIRA_IGNORED_RESOLUTIONS`, default `Ignored`): never re-created. Its row is removed from the cluster summary and replaced by one sentence, `Skipped, closed as Ignored in Jira: <finding> (<KEY>).` Before the next summary is generated, the ledger statuses are refreshed from Jira and the model is told to keep those issues out of its analysis.
   - **closed otherwise**: a new ticket with `JIRA_DEDUPE_SCOPE=open` (default, regression), none with `all`.
 - A ledger at `<prefix>/notifications/<env>/<cluster>/ledger.json` keeps `json` mode from exporting the same issue again and remembers ignored tickets and the last comment date.
+- The ledger is **intentionally outside** the `<day>/` folders (unlike `notifications.json`, `jira-issues.json`
+  and `slack-messages.json`, which are per-day outputs under `<day>/cluster/reports/`). It is state carried
+  from one day to the next: a ledger stored under each day would start empty every day, so the same issue
+  would be exported/sent again daily, Ignored tickets would be forgotten and `SLACK_REPEAT_AFTER_DAYS` /
+  `JIRA_COMMENT_EVERY_DAYS` could not work. `notifications.json → ledger` links it. `<cluster>` is the slug of
+  `MONGODB_LOG_DIAG_CLUSTER_NAME`; `mongodb-cluster` means no cluster name was set (the `existing_bucket`
+  default label `MongoDB cluster`).
 - The same ledger stops Slack from re-sending an item for the same day, or within `SLACK_REPEAT_AFTER_DAYS`.
 - Legacy: `JIRA_COMMENT_ON_EXISTING=true` comments every day.
 
@@ -46,15 +53,65 @@ cluster summary (also when nothing is regenerated) and after every notification 
 `--stage notify` and when notifications are off. `CLUSTER_SUMMARY_LINKS=false` only removes the small
 numbered links to the node report sections in the summary text.
 
+## Atlas project (group) name
+Every Slack message and Jira issue names the Atlas project, so alerts from several projects sharing one
+channel or Jira project can be told apart:
+
+- Slack: header `[PRODUCTION] 1 P1 finding(s) — <project> / <cluster> — <day>` plus a context line
+  `Atlas project (group): <name> (<group id>) · Cluster · Environment`.
+- Jira: an `Atlas project (group)` row in the description; `{group}` is available in `JIRA_SUMMARY_TEMPLATE`
+  (the default summary is unchanged, and fingerprints/de-duplication do not depend on the project name).
+
+The name is `MONGODB_LOG_DIAG_GROUP_NAME` when set; otherwise it is read once from the Atlas API
+(`GET /groups/{GROUP_ID}`, `atlas_api` mode, best effort); otherwise the group id is shown. With neither
+(e.g. `existing_bucket` without `GROUP_ID`) the message keeps its previous format.
+
+## Slack delivery
+`SLACK_MODE=send` posts through, in this order:
+
+1. `slack_webhook_url`: incoming webhook (bound to its channel; `SLACK_CHANNEL` is ignored).
+2. `slack_bot_token`: Slack Web API `chat.postMessage` with `Authorization: Bearer xoxb-…`. Needs a channel
+   (`MONGODB_LOG_DIAG_SLACK_CHANNEL`, or `channel` in the Slack secret), the `chat:write` scope, and the app
+   invited to the channel (or `chat:write.public` for public channels). Slack API errors are written to
+   `notifications.json` with a hint (`not_in_channel`, `channel_not_found`, `invalid_auth`, `missing_scope`…).
+
+Independently of the mode, the payload is logged once as `[SLACK_MESSAGE] {…}` (json and send), so a
+log-based alert (CloudWatch / Cloud Logging) can forward it without any Slack credential.
+
 ## Credentials
 Notification credentials live in a separate secret (`NOTIFICATION_SECRET_ID`, on AWS Secrets Manager or GCP
 Secret Manager), or in `NOTIFICATION_CONFIG_FILE` for local runs. Allowed keys: `jira_email` + `jira_api_token`
-(Jira Cloud), `jira_pat` (Data Center), `slack_webhook_url`, `slack_bot_token`. See
+(Jira Cloud), `jira_pat` (Data Center), `slack_webhook_url`, `slack_bot_token`. The aliases `email`,
+`api_token` (and the ignored `site`) let an existing Jira secret be referenced unchanged. See
 `samples/secret.notifications.example.json`. The secret is read only when a `create`/`send` mode needs it. The
 Atlas secret still accepts only Atlas keys.
 
-Grant the runtime identity read access to the new secret (`secretsmanager:GetSecretValue` on AWS,
-`roles/secretmanager.secretAccessor` on GCP) and allow outbound HTTPS to Jira and Slack.
+### Dedicated Slack secret (optional)
+Slack can use its own secret, different from the Jira one, the same way Jira can reference an existing
+secret: set `SLACK_SECRET_ID` (AWS Secrets Manager ARN or GCP `projects/<p>/secrets/<s>/versions/latest`), or
+`SLACK_CONFIG_FILE` for local runs.
+
+| Key | Aliases | Meaning |
+|---|---|---|
+| `slack_bot_token` | `token`, `bot_token` | Bot token (`xoxb-…`) used with `chat.postMessage` |
+| `slack_webhook_url` | `webhook_url` | Incoming webhook (`https://hooks.slack.com/…`) |
+| `slack_channel` | `channel` | Channel ID or `#name`, used only when `MONGODB_LOG_DIAG_SLACK_CHANNEL` is empty |
+
+`workspace`, `team_id`, `app_id`, `signing_secret` and `app_token` are accepted and ignored, so an existing
+Slack app secret works unchanged; any other key is rejected. Example (`samples/secret.slack.example.json`):
+
+```json
+{"token": "xoxb-REPLACE_WITH_SLACK_BOT_TOKEN", "channel": "C0123ABCDEF"}
+```
+
+When `SLACK_SECRET_ID`/`SLACK_CONFIG_FILE` is set, Slack credentials come **only** from it (Slack keys in
+`NOTIFICATION_SECRET_ID` are ignored), and a run where only Slack is live (`SLACK_MODE=send`, Jira `json`/`off`)
+does not read the Jira secret at all, so the Slack runtime identity needs no access to it. Without it, Slack
+keeps reading `NOTIFICATION_SECRET_ID` as before.
+
+Grant the runtime identity read access to the secret(s) it uses (`secretsmanager:GetSecretValue` on AWS,
+`roles/secretmanager.secretAccessor` on GCP) and allow outbound HTTPS to Jira and Slack (`slack.com` for the
+bot token, `hooks.slack.com` for webhooks).
 
 ## Running
 The notification step runs automatically at the end of `--stage report`, `cluster-summary` and

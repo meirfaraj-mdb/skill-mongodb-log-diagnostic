@@ -71,7 +71,9 @@ class ReportPriorityRules(unittest.TestCase):
         summary = store.get_text(layout.cluster_report(DAY, "cluster-summary.md"))
         self.assertIn("| P2 | auth-failures-authenticationfailed", summary)
         self.assertIn("- P2: Authentication failures", summary)
-        self.assertNotIn("P0", summary)
+        # The notification-previews section legitimately says "no P0 finding for this channel today".
+        findings = summary.split("<!-- mldiag:notification-previews -->")[0]
+        self.assertNotIn("P0", findings)
         self.assertEqual(manifest["priority_rules_version"], "2026-11-29.1")
         self.assertNotIn("priority_decisions", manifest["reports"][0])
 

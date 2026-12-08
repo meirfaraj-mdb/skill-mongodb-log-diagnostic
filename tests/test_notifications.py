@@ -371,9 +371,9 @@ class SlackModesTest(unittest.TestCase):
         store = base_store()
         with mock.patch.object(n.logger, "info") as log_info:
             n.run(cfg(slack_mode="json", slack_channel="#mongo-alerts", slack_mentions="<!subteam^S1>"), DAY, store=store)
-        log_info.assert_called_once()
-        self.assertEqual(log_info.call_args.args[0], "[SLACK_MESSAGE] %s")
-        logged_payload = json.loads(log_info.call_args.args[1])
+        slack_logs = [c for c in log_info.call_args_list if c.args and c.args[0] == "[SLACK_MESSAGE] %s"]
+        self.assertEqual(len(slack_logs), 1)  # exactly one log line a log-based alert can trigger on
+        logged_payload = json.loads(slack_logs[0].args[1])
         msg = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])["messages"][0]
         self.assertEqual(msg["channel"], "#mongo-alerts")
         self.assertEqual(logged_payload, msg)
@@ -414,9 +414,9 @@ class SlackModesTest(unittest.TestCase):
         secrets = {"slack_webhook_url": "https://hooks.slack.com/services/T/B/X"}
         with mock.patch.object(n.logger, "info") as log_info:
             self.assertTrue(n.run(conf, DAY, store=store, http=http, secrets=secrets)["slack"]["sent"])
-        log_info.assert_called_once()
-        self.assertEqual(log_info.call_args.args[0], "[SLACK_MESSAGE] %s")
-        logged_payload = json.loads(log_info.call_args.args[1])
+        slack_logs = [c for c in log_info.call_args_list if c.args and c.args[0] == "[SLACK_MESSAGE] %s"]
+        self.assertEqual(len(slack_logs), 1)  # exactly one log line a log-based alert can trigger on
+        logged_payload = json.loads(slack_logs[0].args[1])
         self.assertEqual({k: v for k, v in logged_payload.items() if k != "channel"}, http.slack)
         again = n.run(conf, DAY, store=store, http=http, secrets=secrets)["slack"]
         self.assertFalse(again["sent"])
