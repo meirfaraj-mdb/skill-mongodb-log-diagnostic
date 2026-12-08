@@ -49,7 +49,8 @@ async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = 
     started = time.monotonic()
     logger.info("ADK stage start stage=%s log_date=%s skip_existing=%s", stage, log_date, skip_existing)
     try:
-        result = await asyncio.to_thread(_run, stage, log_date, skip_existing)
+        from .shutdown_diagnostics import run_in_thread
+        result = await run_in_thread(stage, log_date, _run, stage, log_date, skip_existing)
     except Exception as error:  # report it as a tool result instead of aborting the stream
         elapsed = round(time.monotonic() - started, 1)
         logger.exception("ADK stage failed stage=%s log_date=%s elapsed_s=%s", stage, log_date, elapsed)
