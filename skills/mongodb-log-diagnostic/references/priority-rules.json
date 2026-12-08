@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-08.2",
+  "version": "2026-12-08.3",
   "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume and slow_medium_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, enforces suppressions and fixed priorities on the generated Markdown, and appends the query targeting, storage and CPU metrics to every slow-query finding.",
   "excluded_namespace_prefixes": [
     "admin.",
@@ -47,6 +47,7 @@
         "Every resource rule triggered in the resource_investigation document (CPU, memory or disk status 'triggered') is a {priority} finding: one row per triggered resource in the Prioritized findings table and one matching action at the top of the Recommended execution order.",
         "The row gives the episode window (UTC and project timezone) and the peak, and names the most likely cause from the evidence (query shape, connections, write contention, workload increase). For memory, include the connection memory cost (connections x about 1 MB).",
         "The cause can have its own row with its own priority (for example a query shape at P1); the high-usage row stays {priority}. A max-only short_peak on hourly data is still {priority}, with confidence Low.",
+        "A slow-query finding is never a resource finding: its 'CPU: ... total, avg ..., max ...' and 'Storage: ...' evidence metrics (rule slow_query_metrics) describe that query, not host saturation. Keep the slow-query row at the priority of its slow-query rule (volume / duration), never {priority} because CPU is triggered.",
         "A resource rule with status not_triggered or no_data is not a finding."
       ]
     },

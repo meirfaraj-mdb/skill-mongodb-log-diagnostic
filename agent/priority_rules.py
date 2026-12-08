@@ -35,7 +35,22 @@ _PRIORITY_CELL = re.compile(r"^\s*\**\s*P([0-3])\s*\**\s*$")
 _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 _RANK = {p: i for i, p in enumerate(PRIORITIES)}  # P0 = most severe
 # A line naming a query hash is about that query: the high-usage rule never re-prioritizes it.
-_HASH_IN_LINE = re.compile(r"\b(?:query ?hash|queryHash)\b|\b[0-9A-F]{8}\b")
+# queryHash is 8 upper-case hex chars; queryShapeHash is 64 hex chars and models often lower-case them,
+# so any 8-64 hex token with at least one digit and one letter counts as well.
+_HASH_IN_LINE = re.compile(r"\b(?:query ?hash|queryHash|query ?shape ?hash|queryShapeHash)\b|\b[0-9A-F]{8}\b"
+                           r"|\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{8,64}\b")
+# Words that make a finding about a query (slow operation) rather than about a host resource.
+_SLOW_QUERY_MARKER = re.compile(
+    r"\b(?:COLLSCAN|IXSCAN|FETCH|planSummary|quer(?:y|ies)|slow|docs ?examined|keys ?examined|"
+    r"nReturned|getMore|aggregate|scanned|unindexed|index(?:es)? (?:candidate|missing))\b"
+    r"|\[rule:\s*(?:slow_|change_stream)", re.I)
+# Slow-query metrics written by slow_metrics.texts() (rule slow_query_metrics). They name "CPU" and carry
+# percentages/maxima, so the high-usage keywords must never see them.
+_SLOW_METRIC_TEXT = re.compile(
+    r"\bQuery targeting\s*:[^;|]*"
+    r"|\bStorage\s*:\s*(?:avg [^;|]*read/op[^;|]*|no disk reads[^;|]*|not available[^;|]*)"
+    r"|\bCPU\s*:\s*(?:not reported[^;|]*|[^;|]*\b(?:total|avg)\b[^;|]*)", re.I)
+_RULE_TAG_ANY = re.compile(r"\[rule:[^\]]*\]")
 # Count-band rules: typed log events counted per node and log day, prioritized by count bands.
 EVENT_COUNT_RULES = ("auth_failures", "storage_stats_timeouts")
 
@@ -669,6 +684,62 @@ def audit(report_md: str, decisions: dict, rules: dict) -> list[str]:
 
 
 # --------------------------------------------------------------------------- correction
+def _headline(text: str) -> str:
+    """The finding itself: the cell after the Priority cell of a table row, else the text after the P token."""
+    if text.lstrip().startswith("|"):
+        cells = text.strip().strip("|").split("|")
+        for i, cell in enumerate(cells):
+            if _PRIORITY_CELL.match(cell):
+                rest = [c for c in cells[i + 1:] if c.strip()]
+                return rest[0] if rest else ""
+        return cells[0] if cells else ""
+    m = _P_TOKEN.search(text)
+    return text[m.end():] if m else text
+
+
+def _is_slow_query_line(text: str, decisions: dict) -> bool:
+    if _SLOW_QUERY_MARKER.search(text) or _SLOW_METRIC_TEXT.search(text):
+        return True
+    namespaces = {str(d.get("namespace")) for d in decisions.get("slow_operations", [])
+                  if "." in str(d.get("namespace") or "")}
+    return any(ns in text for ns in namespaces)
+
+
+def _resource_priorities(text: str, decisions: dict, rules: dict) -> set[str]:
+    """Priority of the triggered high_resource_usage rules this line is about (empty: not a resource row).
+
+    A slow-query finding is never a resource finding, even though its evidence must show
+    'CPU: ... total, avg ..., max ...' and 'Storage: ... 100% of N sampled ops read from disk'
+    (rule slow_query_metrics): those words used to match the CPU/disk keywords and the usage keywords
+    (max, %, high), which rewrote every slow-query row without a queryHash to P0 whenever CPU was
+    triggered. A slow-query line counts as a resource row only when its finding (headline) names the
+    resource before any query wording, e.g. 'High CPU usage driven by a COLLSCAN on app.orders'."""
+    high = rules["rules"].get("high_resource_usage", {})
+    resources = high.get("resources") or {}
+    if not high.get("usage_keywords") or _HASH_IN_LINE.search(text):
+        return set()
+    usage = re.compile(high["usage_keywords"], re.I)
+    clean = _RULE_TAG_ANY.sub(" ", _SLOW_METRIC_TEXT.sub(" ", text))
+    scope = clean
+    if _is_slow_query_line(text, decisions):
+        scope = _RULE_TAG_ANY.sub(" ", _SLOW_METRIC_TEXT.sub(" ", _headline(text)))
+        marker = _SLOW_QUERY_MARKER.search(scope)
+        first_slow = marker.start() if marker else len(scope)
+    else:
+        first_slow = len(scope) + 1
+    if not usage.search(scope):
+        return set()
+    found = set()
+    for d in decisions.get("high_resource_usage", []):
+        spec = resources.get(d.get("resource")) or {}
+        if d.get("priority") not in _RANK or not spec.get("report_keywords"):
+            continue
+        m = re.search(spec["report_keywords"], scope, re.I)
+        if m and m.start() < first_slow:
+            found.add(d["priority"])
+    return found
+
+
 def _expected_priority(text: str, decisions: dict, rules: dict) -> str | None:
     """Fixed priority for one report line, or None when no single decision applies to it."""
     expected = set()
@@ -677,21 +748,16 @@ def _expected_priority(text: str, decisions: dict, rules: dict) -> str | None:
             continue
         if re.search(spec["report_keywords"], text, re.I):
             expected.add(d["priority"])
+    lowered = text.lower()
     for d in decisions.get("slow_operations", []):
         if (d["placement"] == ISSUES and d.get("priority") in _RANK and d.get("query_hash")
-                and str(d["query_hash"]) in text):
+                and str(d["query_hash"]).lower() in lowered):
             expected.add(d["priority"])
     for d in decisions.get("hot_document_contention", []):
         if d.get("priority") in _RANK and d.get("target_id") and str(d["target_id"]) in text:
             expected.add(d["priority"])
-    high = rules["rules"].get("high_resource_usage", {})
-    resources = high.get("resources") or {}
-    if high.get("usage_keywords") and not (expected or _HASH_IN_LINE.search(text)) and re.search(
-            high["usage_keywords"], text, re.I):
-        for d in decisions.get("high_resource_usage", []):
-            spec = resources.get(d.get("resource")) or {}
-            if d.get("priority") in _RANK and spec.get("report_keywords") and re.search(spec["report_keywords"], text, re.I):
-                expected.add(d["priority"])
+    if not expected:
+        expected |= _resource_priorities(text, decisions, rules)
     # A line matched by decisions with different priorities is left as is; audit() reports it.
     return expected.pop() if len(expected) == 1 else None
 

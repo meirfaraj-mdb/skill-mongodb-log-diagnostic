@@ -144,7 +144,8 @@ def _draw(skill, channel, payload, png, s, out) -> tuple[bool, str]:
                                         timestamp=datetime.now(timezone.utc), mode_note=badge)
         n = sum(1 for b in payload.get("blocks") or [] if b.get("type") == "section"
                 and str((b.get("text") or {}).get("text", "")).startswith("*P"))
-        where = s["slack"]["channel"] or "the webhook channel"
+        where = s["slack"]["channel"] or ("the channel of the Slack secret" if out.get("channel_source")
+                                          else "the webhook channel")
         how = ("exported to [slack-messages.json](slack-messages.json), not sent" if mode == "json"
                else f"sent to {where}")
         what = (f"finding counts only (no {'/'.join(s['slack_priorities'])} finding)" if out.get("counts_only")

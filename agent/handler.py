@@ -6,6 +6,7 @@ import json
 import os
 
 from . import download_stage, extract_stage, observability_stage, report_stage, skills
+from . import redaction
 from .common import logger
 from .providers import load_config
 
@@ -230,7 +231,7 @@ def main(argv=None) -> None:
                            "force_reextract": args.force_reextract,
                            "refresh_observability": args.refresh_observability,
                            "force_report": args.force_report, "llm_batch": args.llm_batch})
-    print(json.dumps(result, indent=2, default=str))
+    print(redaction.dumps(result, indent=2, default=str))
 
 
 if __name__ == "__main__":

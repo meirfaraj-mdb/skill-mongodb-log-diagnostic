@@ -85,6 +85,12 @@ omitted them:
 Slack shows them as `• Query targeting / • Storage / • CPU` lines under the finding; Jira keeps them in the
 Evidence row, and a long evidence text is cut before the metrics, never through them.
 
+These metrics never make a slow query a high-resource-usage finding: the P0 correction of rule
+`high_resource_usage` ignores the `Query targeting / Storage / CPU` text and any line about a query
+(query hash or queryShapeHash in any case, slow-query namespace, COLLSCAN/IXSCAN/planSummary, `slow`,
+`docs examined`, ...) unless its finding cell names the resource first (`High CPU usage driven by a
+COLLSCAN ...`). Slow-query rows keep the priority of their volume/duration rule.
+
 ## PDF copies of the reports
 With `MONGODB_LOG_DIAG_PDF_EXPORT=true` (default), each run that writes reports or notifications exports all
 reports of the day to `<prefix>/<day>/cluster/reports/pdf/`: `cluster-summary.pdf`,
@@ -183,6 +189,13 @@ When `SLACK_SECRET_ID`/`SLACK_CONFIG_FILE` is set, Slack credentials come **only
 `NOTIFICATION_SECRET_ID` are ignored), and a run where only Slack is live (`SLACK_MODE=send`, Jira `json`/`off`)
 does not read the Jira secret at all, so the Slack runtime identity needs no access to it. Without it, Slack
 keeps reading `NOTIFICATION_SECRET_ID` as before.
+
+Secret values are never logged or stored: the `channel` of the Slack secret is added only to the body
+posted to `chat.postMessage` (the `[SLACK_MESSAGE]` log line, `slack-messages.json`, `notifications.json`
+and the previews show the channel only when it comes from `MONGODB_LOG_DIAG_SLACK_CHANNEL`;
+`notifications.json → slack.channel_source` says `Slack secret` otherwise). Results printed by
+`agent.handler` and `agent.resilient_run --print-result` go through `agent/redaction.py`, which masks
+secret-named keys and Slack tokens, webhook URLs and `Bearer`/`Basic` values.
 
 Grant the runtime identity read access to the secret(s) it uses (`secretsmanager:GetSecretValue` on AWS,
 `roles/secretmanager.secretAccessor` on GCP) and allow outbound HTTPS to Jira and Slack (`slack.com` for the

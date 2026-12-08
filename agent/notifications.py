@@ -56,6 +56,7 @@ import urllib.request
 from base64 import b64encode
 from datetime import date, datetime, timedelta, timezone
 
+from .redaction import redact_text
 from .common import Layout, logger
 
 JIRA_MODES = ("off", "json", "create")
@@ -304,10 +305,11 @@ def _apply_defaults(s: dict) -> None:
 
 def _skip_without_credentials(s: dict, secrets: dict) -> None:
     """After loading the secret: a defaulted channel whose credential is absent is skipped, not failed."""
-    if s["jira_mode"] == "create" and not (secrets.get("jira_pat") or
-                                           (secrets.get("jira_email") and secrets.get("jira_api_token"))):
+    has_jira = bool(secrets.get("jira_pat")) or (bool(secrets.get("jira_email")) and bool(secrets.get("jira_api_token")))
+    has_slack = bool(secrets.get("slack_webhook_url")) or bool(secrets.get("slack_bot_token"))
+    if s["jira_mode"] == "create" and not has_jira:
         _skip_default(s, "jira", "notification secret has no jira_pat or jira_email + jira_api_token")
-    if s["slack_mode"] == "send" and not (secrets.get("slack_webhook_url") or secrets.get("slack_bot_token")):
+    if s["slack_mode"] == "send" and not has_slack:
         where = "Slack secret" if _slack_source() else "notification secret"
         _skip_default(s, "slack", f"{where} has no slack_webhook_url or slack_bot_token (token)")
 
@@ -1397,11 +1399,15 @@ def _deliver(payload, out, s, log_date, store, layout, secrets, http) -> bool:
             token = secrets["slack_bot_token"]
             if token.startswith(("http://", "https://")):
                 raise RuntimeError("slack_bot_token looks like a URL: store a webhook as slack_webhook_url")
-            if not payload.get("channel"):
+            body = dict(payload)  # sent only: never logged or stored (the channel may come from the secret)
+            if not body.get("channel") and secrets.get("slack_channel"):
+                body["channel"] = secrets["slack_channel"]  # MONGODB_LOG_DIAG_SLACK_CHANNEL wins when set
+                out["channel_source"] = "Slack secret"
+            if not body.get("channel"):
                 raise RuntimeError("MONGODB_LOG_DIAG_SLACK_CHANNEL (or channel in the Slack secret) is required "
                                    "with slack_bot_token")
             status, resp = http("POST", "https://slack.com/api/chat.postMessage",
-                                {"Authorization": "Bearer " + token}, payload, s["timeout"])
+                                {"Authorization": "Bearer " + token}, body, s["timeout"])
             ok = status == 200 and isinstance(resp, dict) and resp.get("ok")
             out["auth"] = "bot_token"
         else:
@@ -1410,6 +1416,7 @@ def _deliver(payload, out, s, log_date, store, layout, secrets, http) -> bool:
         out.setdefault("auth", "webhook")
         if not ok:
             detail = resp.get("error") if isinstance(resp, dict) else str(resp)[:200]
+            detail = redact_text(detail) if isinstance(detail, str) else detail
             hint = SLACK_ERROR_HINTS.get(detail) if isinstance(detail, str) else None
             error = f"Slack post failed status={status} detail={detail}" + (f" ({hint})" if hint else "")
             out["errors"].append({"error": error})
@@ -1447,8 +1454,8 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
         secrets = load_secrets(config, jira=s["jira_mode"] == "create", slack=s["slack_mode"] == "send")
     secrets = secrets or {}
     _skip_without_credentials(s, secrets)
-    if not s["slack"]["channel"] and secrets.get("slack_channel"):
-        s["slack"]["channel"] = secrets["slack_channel"]  # MONGODB_LOG_DIAG_SLACK_CHANNEL wins when set
+    # The channel of the Slack secret is read only in _deliver(), at POST time: copying it into the
+    # settings would put a secret value in the logs, notifications.json and the printed results.
     if s["jira_mode"] != "off" or s["slack_mode"] != "off":
         resolve_group(s, config)
     result = {"environment": s["environment"], "cluster": s["cluster"], "log_date": log_date,

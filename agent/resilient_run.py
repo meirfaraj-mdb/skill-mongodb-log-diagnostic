@@ -26,6 +26,7 @@ import os
 import time
 from typing import Callable
 
+from . import redaction
 from .common import logger
 
 STAGE_KEYS = ("download", "extract", "observability", "report", "notify")
@@ -273,7 +274,7 @@ def main(argv=None) -> int:
         logger.warning("Issue stage=%s cluster=%s item=%s: %s", item["stage"], item.get("cluster"),
                        item.get("item"), item["issue"])
     if args.print_result and result is not None:
-        print(json.dumps(result, indent=2, default=str))
+        print(redaction.dumps(result, indent=2, default=str))
     return 0
 
 
