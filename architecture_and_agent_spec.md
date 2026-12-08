@@ -247,6 +247,7 @@ Configuration is split into two parts:
 | Storage backend | `MONGODB_LOG_DIAG_STORAGE_PROVIDER` | `s3` \| `gcs` \| `local` | Derived from `CLOUD_PROVIDER` when omitted |
 | Report model | `MONGODB_LOG_DIAG_LLM_PROVIDER` | `bedrock` \| `vertex` \| `anthropic` \| `claude_cli` | `vertex` |
 | Orchestration model (ADK) | `MONGODB_LOG_DIAG_ADK_MODEL` | Model name (any supported model) | `gemini-2.5-flash` |
+| ADK cluster summary as its own stage | `MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY` | `true` (report = node reports; then stage `cluster-summary` = summary + notifications, re-runnable alone) or `false` (one report request) | `true` |
 | Cluster-wide report | `MONGODB_LOG_DIAG_CLUSTER_SUMMARY` | `true` \| `false` | `true` |
 
 ### 14.2 Secrets

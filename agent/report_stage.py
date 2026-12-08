@@ -1664,7 +1664,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
     notified = None
-    if not (cluster_uri or node_reports_uri) and _notifications.enabled(config):
+    if not (cluster_uri or node_reports_uri) and _notifications.enabled(config) \
+            and not config.get("cluster_summary_deferred"):
         _notifications.log_slack_skip_for_config(
             config, log_date, "no_cluster_summary",
             "No cluster summary was generated for this day (disabled or failed): notifications are not run")

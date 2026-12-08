@@ -186,6 +186,13 @@ def run_pipeline(event: dict, config: dict | None = None) -> dict:
         if event.get("llm_batch") is not None:
             # --batch / --no-batch override MONGODB_LOG_DIAG_LLM_BATCH for this run.
             config = {**config, "llm_batch": bool(event["llm_batch"])}
+        if stage == "report" and event.get("defer_cluster_summary"):
+            # ADK stagewise: the cluster summary and the notifications run in the next request
+            # (stage cluster-summary), so this request covers only the node reports.
+            logger.info("Report stage: node reports only; cluster summary and notifications deferred to "
+                        "stage cluster-summary (MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY)")
+            config = {**config, "cluster_summary": False, "notify_after_report": False,
+                      "cluster_summary_deferred": True}
         if stage == "cluster-summary-md":
             # Only the alternative summary built from the stored node report.md files.
             config = {**config, "cluster_summary_source": "node_reports"}

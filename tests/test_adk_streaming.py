@@ -16,7 +16,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 ENV_KEYS = ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
             "MONGODB_LOG_DIAG_ADK_MODEL", "MONGODB_LOG_DIAG_VERTEX_PROJECT",
-            "MONGODB_LOG_DIAG_ADK_STAGEWISE", "MONGODB_LOG_DIAG_INPUT_MODE")
+            "MONGODB_LOG_DIAG_ADK_STAGEWISE", "MONGODB_LOG_DIAG_INPUT_MODE",
+            "MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY", "MONGODB_LOG_DIAG_CLUSTER_SUMMARY")
 
 
 class StreamingAgentTests(unittest.TestCase):
@@ -24,7 +25,8 @@ class StreamingAgentTests(unittest.TestCase):
         self.saved = {k: os.environ.get(k) for k in ENV_KEYS}
         os.environ["MONGODB_LOG_DIAG_ADK_MODEL"] = "gemini-2.5-flash"
         os.environ["MONGODB_LOG_DIAG_VERTEX_PROJECT"] = "p"
-        for key in ("MONGODB_LOG_DIAG_ADK_STAGEWISE", "MONGODB_LOG_DIAG_INPUT_MODE"):
+        for key in ("MONGODB_LOG_DIAG_ADK_STAGEWISE", "MONGODB_LOG_DIAG_INPUT_MODE",
+                    "MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY", "MONGODB_LOG_DIAG_CLUSTER_SUMMARY"):
             os.environ.pop(key, None)
         self.calls = []
         self.delay = 0.0
@@ -121,6 +123,40 @@ class StreamingAgentTests(unittest.TestCase):
         self.assertTrue(call["refresh_observability"])
         asyncio.run(module.run_daily_diagnostics())
         self.assertEqual(self.calls[1]["stage"], "all")
+
+    def test_cluster_summary_is_its_own_stage_by_default(self):
+        module = self.load()
+        instruction = module.root_agent["instruction"]
+        self.assertIn("download, extract, observability, report, cluster-summary", instruction)
+        self.assertIn("call run_diagnostic_stage 5 times", instruction)
+        self.assertIn("re-run alone", instruction)
+        asyncio.run(module.run_diagnostic_stage("report", "2026-11-30"))
+        self.assertTrue(self.calls[-1]["defer_cluster_summary"])
+        asyncio.run(module.run_diagnostic_stage("cluster-summary", "2026-11-30"))
+        self.assertEqual(self.calls[-1]["stage"], "cluster-summary")
+        self.assertFalse(self.calls[-1]["force_report"])
+        self.assertNotIn("force_reextract", self.calls[-1])
+        asyncio.run(module.run_diagnostic_stage("cluster-summary", "2026-11-30", skip_existing=False))
+        self.assertTrue(self.calls[-1]["force_report"])
+        asyncio.run(module.run_diagnostic_stage("extract", "2026-11-30"))
+        self.assertNotIn("defer_cluster_summary", self.calls[-1])
+
+    def test_existing_bucket_sequence_ends_with_cluster_summary(self):
+        os.environ["MONGODB_LOG_DIAG_INPUT_MODE"] = "existing_bucket"
+        self.assertIn("extract, then report, then cluster-summary", self.load().root_agent["instruction"])
+
+    def test_split_off_or_summary_disabled_keeps_one_report_request(self):
+        for key in ("MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY", "MONGODB_LOG_DIAG_CLUSTER_SUMMARY"):
+            with self.subTest(key=key):
+                os.environ[key] = "false"
+                sys.modules.pop("google_adk_agent.agent", None)
+                module = self.load()
+                instruction = module.root_agent["instruction"]
+                self.assertNotIn("cluster-summary", instruction)
+                self.assertIn("call run_diagnostic_stage 4 times", instruction)
+                asyncio.run(module.run_diagnostic_stage("report", "2026-11-30"))
+                self.assertNotIn("defer_cluster_summary", self.calls[-1])
+                os.environ.pop(key)
 
     def test_failure_is_returned_as_result(self):
         module = self.load()
