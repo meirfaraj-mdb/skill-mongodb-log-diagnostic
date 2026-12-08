@@ -1117,34 +1117,109 @@ def _link_context(config: dict, results) -> tuple["summary_links.SectionIndex | 
             "\n\n" + _doc("node_report_sections", {"ids": f"R1-R{len(index.sections)}"}, index.prompt_doc()))
 
 
+# Executive-summary heading forms the model really writes. The node reports it reads use the numbered
+# "## 1. Executive summary"; the former strict check (only "#"/"## Executive summary" in the first 1200
+# chars) rejected that twice and raised, which aborted the whole report stage right after "Trend alerts".
+_EXEC_SUMMARY_ANY = re.compile(
+    r"(?im)^[ \t]{0,3}(?:#{1,6}[ \t]*(?:\*\*|__)?|\*\*|__)[ \t]*(?:\d+[.)][ \t]*)?Executive[ \t]+summary\b[^\n]*$")
+_EXEC_SUMMARY_PREFIX = re.compile(
+    r"(?i)^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?[ \t]*(?:\d+[.)][ \t]*)?Executive[ \t]+summary[ \t]*:?[ \t]*(?:\*\*|__)?[ \t]*:?[ \t]*")
+_EXEC_SUMMARY_WINDOW = 4000
+MISSING_EXEC_SUMMARY = ("## Executive summary\n\n_The model did not write an executive summary for this run; "
+                        "see the prioritized findings below and the node reports._\n\n")
+
+
+def _strip_outer_fence(text: str) -> str:
+    """A whole answer wrapped in ```markdown ... ``` (Gemini does it now and then) loses the fence."""
+    m = re.match(r"\s*```(?:markdown|md)?[ \t]*\n(.*?)\n?```\s*$", text, re.S | re.I)
+    return m.group(1) if m and "```" not in m.group(1) else text
+
+
+def _headings(text: str, limit: int = 8) -> list[str]:
+    """First Markdown headings (truncated) for logs: shows what the model wrote instead of the expected one."""
+    return [h[:60] for h in re.findall(r"(?m)^[ \t]{0,3}#{1,6}[^\n]*", text or "")[:limit]]
+
+
+def normalize_executive_summary(text: str) -> tuple[str, str | None]:
+    """(text, how) with a canonical ``## Executive summary`` heading near the top, or (text, None).
+
+    ``how`` is ``exact`` (already canonical), ``normalized`` (numbered, H3+, bold... rewritten) or None.
+    """
+    text = _strip_outer_fence(text or "")
+    if _SUMMARY_HEADING.search(text[:_EXEC_SUMMARY_WINDOW]):
+        return text, "exact"
+    m = _EXEC_SUMMARY_ANY.search(text[:_EXEC_SUMMARY_WINDOW])
+    if not m:
+        return text, None
+    line = m.group(0)
+    rest = _EXEC_SUMMARY_PREFIX.sub("", line, count=1).strip()
+    if line.lstrip().startswith("#") or not rest:
+        heading = "## Executive summary"  # a heading suffix ("— cluster x") is dropped
+    else:
+        heading = "## Executive summary\n\n" + rest  # "**Executive summary:** text" keeps its text
+    return text[:m.start()] + heading + text[m.end():], "normalized"
+
+
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
-                            rules: dict | None = None, links=None) -> str:
-    """Shared generation, executive-summary retry and customer-safety validation."""
+                            rules: dict | None = None, links=None, variant: str = "extract",
+                            require_exec_summary: bool = False, steps=None) -> str:
+    """Shared generation, executive-summary retry and customer-safety validation.
+
+    Without an executive summary after one retry, a placeholder section is added (logged as a warning)
+    instead of failing the report stage; ``require_exec_summary`` (MONGODB_LOG_DIAG_CLUSTER_SUMMARY_REQUIRE_
+    EXEC_SUMMARY=true) restores the former ValueError.
+    """
     from . import trend_alerts
-    summary = llm.generate(system, user)
-    if not re.search(r"(?im)^#{1,2}\s*Executive summary\b", summary[:1200]):
-        summary = llm.generate(
+    steps = steps or diag.Steps("cluster_summary", node=variant)
+    steps.mark("model_call", system_chars=len(system), user_chars=len(user))
+    started = time.monotonic()
+    summary, how = normalize_executive_summary(llm.generate(system, user))
+    logger.info("Cluster summary model answer variant=%s attempt=1 chars=%d elapsed_s=%.1f executive_summary=%s "
+                "headings=%s", variant, len(summary), time.monotonic() - started, how or "missing", _headings(summary))
+    if how is None:
+        logger.warning("Cluster summary variant=%s has no executive summary heading in its first %d chars: "
+                       "retrying once", variant, _EXEC_SUMMARY_WINDOW)
+        steps.mark("model_call_retry", reason="no_executive_summary")
+        started = time.monotonic()
+        summary, how = normalize_executive_summary(llm.generate(
             system + " REQUIRE the heading ## Executive summary at the top. "
-            "Keep all conclusions grounded in the same supplied evidence.", user)
-    if not re.search(r"(?im)^#{1,2}\s*Executive summary\b", summary[:1200]):
-        raise ValueError("Cluster summary omitted its required executive summary")
+            "Keep all conclusions grounded in the same supplied evidence.", user))
+        logger.info("Cluster summary model answer variant=%s attempt=2 chars=%d elapsed_s=%.1f executive_summary=%s "
+                    "headings=%s", variant, len(summary), time.monotonic() - started, how or "missing",
+                    _headings(summary))
+    if how is None:
+        if require_exec_summary:
+            raise ValueError("Cluster summary omitted its required executive summary")
+        logger.warning("Cluster summary variant=%s still has no executive summary after the retry: adding a "
+                       "placeholder section (MONGODB_LOG_DIAG_CLUSTER_SUMMARY_REQUIRE_EXEC_SUMMARY=true fails "
+                       "instead)", variant)
+        summary = MISSING_EXEC_SUMMARY + summary.lstrip()
+    elif how == "normalized":
+        logger.info("Cluster summary variant=%s executive summary heading normalized to '## Executive summary'",
+                    variant)
     if trend_md:
+        steps.mark("trend_section")
         summary = trend_alerts.place_section(summary, trend_md)
     if decisions and rules:
+        steps.mark("priority_rules")
         # The cluster summary feeds P0 -> Jira / P1 -> Slack: never trust the model's priority here.
         summary, res = priority_rules.apply(summary, decisions, rules)
         for fix in res["corrected"]:
             logger.warning("Priority rule corrected cluster summary: %s", fix)
         for warning in res["warnings"]:
             logger.warning("Priority rule mismatch in cluster summary: %s", warning)
+    steps.mark("internal_filter", chars=len(summary))
     summary, removed_internal = _strip_internal_content(summary)
     if removed_internal:
         logger.info("Removed %d internal-only content block(s) from cluster summary", removed_internal)
+    steps.mark("cve_validate")
     summary = _validate_customer_summary(summary, allowed_cves)
     if links is not None:
+        steps.mark("links")
         summary, linked = summary_links.add_links(summary, links)
         logger.info("Cluster summary node-report links=%d", linked)
+    steps.mark("upload", chars=len(summary))
     return summary
 
 
@@ -1167,7 +1242,8 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
     summary = _finish_cluster_summary(llm, CLUSTER_PROMPT + " " + NODE_REPORTS_ONLY_INSTRUCTIONS
                                       + notify_text + rules_text + links_text, user + decisions_doc + links_doc,
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
-                                      links=links)
+                                      links=links, variant="node_reports",
+                                      require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")))
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
@@ -1362,6 +1438,56 @@ def _node_failure(store, layout, log_date, host, name, error, config, failed) ->
         return None
 
 
+def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, nodes, results, rules,
+                             notify_text: str, link_context, inputs: dict, summary_only: bool, steps) -> tuple:
+    """cluster-summary.md: node reports + extract trend alerts + query-shape evidence. (cluster_uri, trend_uri)."""
+    trend_uri = None
+    steps.mark("query_stats")
+    evidence = summarize_query_stats(store, layout, log_date, nodes)
+    logger.info("Cluster summary inputs nodes=%d query_stats=%s summary_only=%s",
+                len(nodes), [(x["node"], x["status"], x.get("shapes_found")) for x in evidence],
+                summary_only)
+    body = "\n\n".join(_doc("node_report", {"node": r["node"], "log": r["log_name"]},
+                            _without_embedded_images(r["report_md"])) for r in results)
+    from . import trend_alerts
+    steps.mark("trend_alerts")
+    alerts, trend_md = None, None
+    try:
+        alerts = _trend_alerts(store, layout, log_date, [(r["node"], r["log_name"]) for r in results], config)
+        trend_md = trend_alerts.render_markdown(alerts) if alerts else None
+    except Exception as exc:  # trends must never block the cluster summary
+        logger.warning("Trend comparison failed error_type=%s error=%s", type(exc).__name__, str(exc)[:300])
+    if alerts:
+        trend_uri = store.put_text(layout.cluster_report(log_date, "trend-alerts.json"),
+                                   json.dumps(alerts, indent=2, default=str), "application/json")
+        logger.info("Trend alerts status=%s nodes_compared=%s items=%d uri=%s", alerts["status"],
+                    alerts["nodes_compared"], sum(len(n.get("items", [])) for n in alerts["nodes"]), trend_uri)
+    steps.mark("prompt")
+    merged, rules_text, decisions_doc = _priority_context(results, rules)
+    system = CLUSTER_PROMPT + notify_text + rules_text
+    user = (f"Cluster `{config['cluster_name']}`, day {log_date}.\n\n"
+            + _doc("query_shape_insights", {"date": log_date}, json.dumps(evidence)) + decisions_doc)
+    if trend_md:
+        system += " " + TREND_INSTRUCTIONS.format(pct=alerts["thresholds"]["increase_pct"])
+        user += "\n\n" + _doc("trend_alerts", {"date": log_date, "baselines": "n-1,n-8"},
+                              json.dumps(trend_alerts.model_view(alerts), default=str))
+    user += "\n\n" + body + link_context[2]
+    logger.info("Cluster summary prompt variant=extract system_chars=%d user_chars=%d node_reports=%d "
+                "node_report_chars=%d query_stats_chars=%d trend_section=%s priority_decisions=%s links=%s",
+                len(system + link_context[1]), len(user), len(results), len(body), len(json.dumps(evidence)),
+                bool(trend_md), merged is not None, link_context[0] is not None)
+    summary = _finish_cluster_summary(llm, system + link_context[1], user, trend_md,
+                                      allowed_cves=_report_cves(results), decisions=merged, rules=rules,
+                                      links=link_context[0], variant="extract",
+                                      require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
+                                      steps=steps)
+    cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
+                                 summary, "text/markdown; charset=utf-8")
+    _record_summary_inputs(store, layout, log_date, "cluster-summary.md", inputs)
+    logger.info("Cluster summary stored variant=extract chars=%d uri=%s", len(summary), cluster_uri)
+    return cluster_uri, trend_uri
+
+
 def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = False) -> dict:
     from .providers import get_llm, get_store
     layout = Layout.from_config(config)
@@ -1429,6 +1555,13 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     cluster_uri, trend_uri, node_reports_uri = None, None, None
     source = _cluster_summary_source(config)
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1
+    if not want_summary:
+        logger.info("Cluster summary not generated: reason=%s node_reports=%d",
+                    "no_node_report" if not results else
+                    "cluster_summary_disabled (MONGODB_LOG_DIAG_CLUSTER_SUMMARY=false)"
+                    if not config.get("cluster_summary", True) else
+                    "single_node_report (a cluster summary needs at least 2 node reports)",
+                    len(results))
     # A stored summary is kept only when it is complete and built from these exact node reports;
     # each variant is checked on its own, so only what is missing or stale is generated.
     kept_summaries: dict[str, str] = {}
@@ -1448,43 +1581,26 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
         if kept_summaries and all(v in kept_summaries for v in (("extract", "node_reports") if source == "both"
                                                                  else (source,))):
             want_summary = False
+            logger.info("Cluster summary not generated: reason=already_present source=%s kept=%s",
+                        source, sorted(kept_summaries))
     # Computed once: may refresh the Jira status of known tickets (ignored issues stay one sentence).
     notify_text = _notification_instructions(config, store) if want_summary else ""
     link_context = _link_context(config, results) if want_summary else (None, "", "")
+    summary_errors: dict[str, str] = {}
     if want_summary and source in ("extract", "both") and "extract" not in kept_summaries:
-        evidence = summarize_query_stats(store, layout, log_date, nodes)
-        logger.info("Cluster summary inputs nodes=%d query_stats=%s summary_only=%s",
-                    len(nodes), [(x["node"], x["status"], x.get("shapes_found")) for x in evidence],
-                    summary_only)
-        body = "\n\n".join(_doc("node_report", {"node": r["node"], "log": r["log_name"]},
-                                _without_embedded_images(r["report_md"])) for r in results)
-        from . import trend_alerts
-        alerts, trend_md = None, None
+        steps = diag.Steps("cluster_summary", node="extract")
         try:
-            alerts = _trend_alerts(store, layout, log_date, [(r["node"], r["log_name"]) for r in results], config)
-            trend_md = trend_alerts.render_markdown(alerts) if alerts else None
-        except Exception as exc:  # trends must never block the cluster summary
-            logger.warning("Trend comparison failed error_type=%s", type(exc).__name__)
-        if alerts:
-            trend_uri = store.put_text(layout.cluster_report(log_date, "trend-alerts.json"),
-                                       json.dumps(alerts, indent=2, default=str), "application/json")
-            logger.info("Trend alerts status=%s nodes_compared=%s items=%d uri=%s", alerts["status"],
-                        alerts["nodes_compared"], sum(len(n.get("items", [])) for n in alerts["nodes"]), trend_uri)
-        merged, rules_text, decisions_doc = _priority_context(results, rules)
-        system = CLUSTER_PROMPT + notify_text + rules_text
-        user = (f"Cluster `{config['cluster_name']}`, day {log_date}.\n\n"
-                + _doc("query_shape_insights", {"date": log_date}, json.dumps(evidence)) + decisions_doc)
-        if trend_md:
-            system += " " + TREND_INSTRUCTIONS.format(pct=alerts["thresholds"]["increase_pct"])
-            user += "\n\n" + _doc("trend_alerts", {"date": log_date, "baselines": "n-1,n-8"},
-                                  json.dumps(trend_alerts.model_view(alerts), default=str))
-        user += "\n\n" + body + link_context[2]
-        summary = _finish_cluster_summary(llm, system + link_context[1], user, trend_md,
-                                          allowed_cves=_report_cves(results), decisions=merged, rules=rules,
-                                          links=link_context[0])
-        cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
-                                     summary, "text/markdown; charset=utf-8")
-        _record_summary_inputs(store, layout, log_date, "cluster-summary.md", inputs)
+            cluster_uri, trend_uri = _extract_cluster_summary(store, layout, llm, config, log_date, nodes, results,
+                                                              rules, notify_text, link_context, inputs,
+                                                              summary_only, steps)
+        except Exception as exc:
+            summary_errors["extract"] = f"{type(exc).__name__}: {str(exc)[:500]}"
+            logger.exception("Cluster summary (extract) failed step=%s error_type=%s error=%s source=%s",
+                             steps.name, type(exc).__name__, str(exc)[:300], source)
+            if source == "extract":
+                raise
+        finally:
+            steps.done()
     if want_summary and source in ("node_reports", "both") and "node_reports" not in kept_summaries:
         try:
             node_reports_uri = cluster_summary_from_node_reports(store, layout, llm, config, log_date, results,
@@ -1493,9 +1609,11 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             if node_reports_uri:
                 _record_summary_inputs(store, layout, log_date, NODE_REPORTS_SUMMARY_FILE, inputs)
         except Exception as exc:
+            summary_errors["node_reports"] = f"{type(exc).__name__}: {str(exc)[:500]}"
             if source == "node_reports":
                 raise
-            logger.warning("Node-report cluster summary failed error_type=%s", type(exc).__name__)
+            logger.exception("Node-report cluster summary failed error_type=%s error=%s", type(exc).__name__,
+                             str(exc)[:300])
     generated = bool(regenerated or cluster_uri or node_reports_uri)
     manifest_key = layout.cluster_report(log_date, "manifest.json")
     # Kept summaries whose notification result is missing, failed or out of date are notified now.
@@ -1538,6 +1656,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
         "cluster_summary": cluster_uri, "cluster_summary_source": source,
         "cluster_summary_from_node_reports": node_reports_uri, "failed": failed,
         "trend_alerts": trend_uri,
+        **({"cluster_summary_errors": summary_errors} if summary_errors else {}),
         "skipped_existing": [f"{r['node']}/{r['log_name']}" for r in results if r.get("status") == "skipped_existing"]
                             + [f"cluster/{v}" for v in kept_summaries],
         "regenerated": {"node_reports": regenerate_reasons, "cluster_summaries": summary_reasons},
