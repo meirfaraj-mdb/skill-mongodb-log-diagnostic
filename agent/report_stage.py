@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timezone
 
 from . import diffing, offline_cve, priority_rules, summary_links
+from . import runtime_diagnostics as diag
 from .common import Layout, logger, shift
 from .skills import diagnostic_skill_dir
 
@@ -128,7 +130,15 @@ def _load_extract(store, layout: Layout, date: str, host_dir: str, log_name: str
     key = layout.extract(date, host_dir, log_name, name)
     if not store.exists(key):
         return None, key
-    return json.loads(store.get_text(key)), key
+    started = time.monotonic()
+    text = store.get_text(key)
+    fetched = time.monotonic()
+    doc = json.loads(text)  # one C call holding the GIL: ~0.6 s for 40 MB
+    if len(text) > 5_000_000:
+        logger.info("Diag large extract loaded node=%s file=%s chars=%d fetch_s=%.1f parse_s=%.1f rss_mb=%s",
+                    host_dir, name, len(text), fetched - started, time.monotonic() - fetched,
+                    diag.snapshot().get("rss_mb"))
+    return doc, key
 
 
 def discover_nodes(store, layout: Layout, log_date: str) -> list[tuple[str, str]]:
@@ -202,11 +212,19 @@ def _metrics_appendix(payload: dict, host_dir: str) -> str | None:
         f"{str(window.get('since', ''))[:16].replace('T', ' ')} → {str(window.get('until', ''))[:16].replace('T', ' ')} UTC"
         if window else "", f"granularity {window['granularity']}" if window.get("granularity") else "",
         "solid = left axis, dashed = right axis") if x)
+    points = sum(len(line["points"]) for panel in panels for line in panel["lines"])
+    logger.info("Diag metrics graph render start node=%s panels=%d series=%d points=%d granularity=%s rss_mb=%s",
+                host_dir, len(panels), sum(len(p["lines"]) for p in panels), points, window.get("granularity"),
+                diag.snapshot().get("rss_mb"))
+    render_started, render_cpu = time.monotonic(), time.process_time()
     try:
         with tempfile.TemporaryDirectory(prefix="metrics-graph-") as tmp:
             png = str(Path(tmp) / "metrics-appendix.png")
             metrics_graphs.render_one_page(panels, f"Node {host_dir} — metrics", png, None, subtitle=subtitle)
             data_uri = "data:image/png;base64," + base64.b64encode(Path(png).read_bytes()).decode("ascii")
+        logger.info("Diag metrics graph render done node=%s wall_s=%.1f cpu_s=%.1f png_kb=%d rss_mb=%s", host_dir,
+                    time.monotonic() - render_started, time.process_time() - render_cpu, len(data_uri) * 3 // 4096,
+                    diag.snapshot().get("rss_mb"))
     except ImportError:
         return metrics_graphs.appendix_markdown(None, panels, empty, payload,
                                                 unavailable_reason="matplotlib is not installed in this runtime")
@@ -373,8 +391,12 @@ def _keep_windows(analysis, findings):
 
 def report_node(store, layout, llm, system_prompt, log_date, host_dir, log_name, max_chars,
                 config: dict | None = None, rules: dict | None = None) -> dict:
+    steps = diag.Steps("node_report", node=host_dir)
+    steps.mark("prepare")
     ctx = prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars, config=config, rules=rules)
-    return finish_node_report(store, layout, ctx, llm.generate(system_prompt, ctx["user"]))
+    steps.mark("model_call", prompt_chars=len(ctx["user"]))
+    answer = llm.generate(system_prompt, ctx["user"])
+    return finish_node_report(store, layout, ctx, answer, steps=steps)
 
 
 def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
@@ -568,10 +590,16 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
             "offline_cves": offline_cves, "offline_server_cves": offline_server_cves}
 
 
-def finish_node_report(store, layout, ctx: dict, report_md: str) -> dict:
-    """Deterministic post-processing and uploads of one generated node report."""
+def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> dict:
+    """Deterministic post-processing and uploads of one generated node report.
+
+    Each step is marked (agent/runtime_diagnostics.py) so the last ``Diag step start`` line before a
+    worker death names the step that was running; nothing is uploaded until the end.
+    """
     from . import resource_investigation as ri
     host_dir, log_name, log_date = ctx["host_dir"], ctx["log_name"], ctx["log_date"]
+    steps = steps or diag.Steps("node_report", node=host_dir)
+    steps.mark("priority_rules", answer_chars=len(report_md or ""))
     config, rules, decisions = ctx["config"], ctx["rules"], ctx["decisions"]
     analysis, findings, current = ctx["analysis"], ctx["findings"], ctx["current"]
     offline_cves, offline_server_cves = ctx["offline_cves"], ctx["offline_server_cves"]
@@ -584,6 +612,7 @@ def finish_node_report(store, layout, ctx: dict, report_md: str) -> dict:
         logger.warning("Priority rule corrected node=%s: %s", host_dir, fix)
     for warning in rule_result["warnings"]:
         logger.warning("Priority rule mismatch node=%s: %s", host_dir, warning)
+    steps.mark("fallback_sections")
     if analysis is not None and not ri.SECTION_RE.search(report_md):
         logger.warning("Model omitted the resource investigation section node=%s; adding deterministic fallback",
                        host_dir)
@@ -592,13 +621,16 @@ def finish_node_report(store, layout, ctx: dict, report_md: str) -> dict:
         from . import concurrency_findings
         logger.warning("Model omitted the write contention section node=%s; adding deterministic fallback", host_dir)
         report_md = report_md.rstrip() + "\n\n" + concurrency_findings.render_markdown(findings)
+    steps.mark("reported_shapes")
     from .report_shape_mapping import append_reported_shapes
     stats_key = layout.query_stats(log_date, host_dir)
     report_md = append_reported_shapes(
         report_md, current, store.get_text(stats_key) if store.exists(stats_key) else None)
+    steps.mark("internal_filter", chars=len(report_md))
     report_md, removed_internal = _strip_internal_content(report_md)
     if removed_internal:
         logger.info("Removed %d internal-only content block(s) from node report", removed_internal)
+    steps.mark("cve_status")
     from .report_cve_section import enforce_cve_status, relocate_standalone_cve_status
     report_md, cve_fixes = enforce_cve_status(report_md, offline_server_cves, offline_cves)
     if cve_fixes:
@@ -610,14 +642,20 @@ def finish_node_report(store, layout, ctx: dict, report_md: str) -> dict:
     # APPENDIX 1 (metrics graphs) and APPENDIX 2 (Performance Advisor) only when their data exist;
     # placed ahead of APPENDIX 3 (query forms), after the internal-content filter so the embedded
     # base64 image is never altered (the advisor renderer already omits system namespaces).
+    steps.mark("appendices_metrics_graph_and_advisor", metrics=metrics_payload is not None,
+               graphs_enabled=config.get("metrics_graphs_enabled", True))
     report_md = _add_appendices(report_md, store, layout, log_date, host_dir, metrics_payload, config)
     # Optional write-contention graph (base64 PNG) inside its section, also after the internal filter.
+    steps.mark("contention_graph", incident_windows=len((findings or {}).get("incident_windows") or []),
+               graphs_enabled=config.get("concurrency_graphs_enabled", True))
     report_md = _add_contention_graph(report_md, current, findings, host_dir, config)
+    steps.mark("cve_redact", chars=len(report_md))
     report_md, removed_cves = _redact_unvetted_cves(report_md, {m["cve"] for m in offline_cves["matches"]}
                                                     | {m["cve"] for m in offline_server_cves.get("matches") or []})
     if removed_cves:
         logger.warning("Removed %d CVE ID(s) not in the offline matches node=%s: %s",
                        len(removed_cves), host_dir, ", ".join(removed_cves))
+    steps.mark("upload", chars=len(report_md))
     uploads = {"report": store.put_text(layout.report(log_date, host_dir, log_name, "report.md"),
                                         report_md, "text/markdown; charset=utf-8")}
     if analysis is not None:
@@ -634,6 +672,8 @@ def finish_node_report(store, layout, ctx: dict, report_md: str) -> dict:
     uploads["priority_decisions"] = store.put_text(
         layout.report(log_date, host_dir, log_name, "priority-decisions.json"),
         json.dumps({**decisions, "enforcement": rule_result}, indent=2, default=str), "application/json")
+    steps.done()
+    logger.info("Node report stored node=%s/%s uri=%s", host_dir, log_name, uploads["report"])
     return {"node": host_dir, "log_name": log_name, "current_file": current_file, "max_input_chars": max_chars,
             "baselines": [b[0] for b in baselines], "offline_driver_cves": offline_cves,
             "offline_mongodb_server_cves": offline_server_cves,
@@ -1362,7 +1402,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                         host, name)
             slots[index] = stored
             continue
-        logger.info("Node report to generate node=%s/%s reason=%s", host, name, reason)
+        logger.info("Node report to generate node=%s/%s reason=%s (%d/%d) %s", host, name, reason, index + 1,
+                    len(nodes), diag.fmt(diag.snapshot()))
         regenerate_reasons[f"{host}/{name}"] = reason
         regenerated += 1
         try:
