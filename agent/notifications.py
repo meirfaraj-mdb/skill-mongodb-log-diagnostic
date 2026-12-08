@@ -569,6 +569,27 @@ def _read_json(store, key):
         return None
 
 
+def needs_run(config: dict, store, layout: Layout, log_date: str) -> str | None:
+    """Why the stored ``notifications.json`` of the day is out of date (``None``: up to date).
+
+    Re-run when it is missing, unreadable or failed, or when it was produced with other settings
+    (e.g. Jira skipped by an older version for a missing ``JIRA_PROJECT_KEY``, now exported in json mode).
+    """
+    stored = _read_json(store, layout.cluster_report(log_date, RESULT_FILE))
+    if not isinstance(stored, dict):
+        return "missing"
+    if stored.get("status") == "failed":
+        return "failed"
+    try:
+        s = settings(config)
+    except ValueError:
+        return "configuration error"
+    for key in ("environment", "jira_mode", "slack_mode"):
+        if stored.get(key) != s[key]:
+            return f"{key} changed ({stored.get(key)} -> {s[key]})"
+    return None
+
+
 def ledger_key(layout: Layout, s: dict) -> str:
     cluster = re.sub(r"[^a-z0-9_-]+", "-", s["cluster"].lower()).strip("-") or "cluster"
     return f"{layout.prefix}/notifications/{s['environment']}/{cluster}/ledger.json"
@@ -1058,6 +1079,18 @@ def _days(a: str, b: str) -> int:
 
 
 # --------------------------------------------------------------------------- entry point
+def _related(store, layout: Layout, log_date: str, result: dict, config: dict) -> None:
+    """Related documents section of the cluster summaries (cluster level only, always written)."""
+    if store is None:
+        from .providers import get_store
+        store = get_store(config)
+    from . import summary_links
+    try:  # list today's tickets and notification files (or why there are none) at the end of the summary
+        summary_links.update_related_documents(store, layout, log_date, result)
+    except Exception as exc:
+        logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+
+
 def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None = None) -> dict:
     """Generate the configured notifications for one day; returns (and stores) ``notifications.json``."""
     s = settings(config)
@@ -1074,6 +1107,7 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
             logger.warning("Notification channel %s skipped (default mode, not configured): %s", channel, reason)
     if s["jira_mode"] == "off" and s["slack_mode"] == "off":
         result["status"] = "disabled"
+        _related(store, Layout.from_config(config), log_date, result, config)
         return result
     from .providers import get_store
     layout = Layout.from_config(config)
@@ -1126,12 +1160,7 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
     result["status"] = "partial" if errors else "ok"
     result["uri"] = store.put_text(layout.cluster_report(log_date, RESULT_FILE), json.dumps(result, indent=2),
                                    "application/json")
-    from . import summary_links
-    if summary_links.enabled(config):
-        try:  # list today's tickets and notification files at the end of the cluster summary
-            summary_links.update_related_documents(store, layout, log_date, result)
-        except Exception as exc:
-            logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+    _related(store, layout, log_date, result, config)
     if s["preview_images"]:
         try:  # last section of the summary (after Related documents, which keeps it in place)
             previews.apply(store, layout, log_date)

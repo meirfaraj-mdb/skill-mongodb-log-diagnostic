@@ -37,11 +37,14 @@ machine-readable `## Prioritized findings` table with a stable `Key` column. The
 - Legacy: `JIRA_COMMENT_ON_EXISTING=true` comments every day.
 
 ## Links in the cluster summary
-With `CLUSTER_SUMMARY_LINKS=true` (default), the cluster summary ends with `## Related documents`. It lists
-the node reports, the numbered detail references, the tickets of the day (created, open, ignored; Jira URLs
-are absolute) and the notification files (`notifications.json`, `jira-issues.json`, `slack-messages.json`).
-Paths are relative to `cluster/reports/`. The section is rewritten after every notification run, including
-`--stage notify`.
+Both are cluster level only. The cluster summaries (`cluster-summary.md`, `cluster-summary.from-node-reports.md`)
+always end with `## Related documents`; node reports never get it. It lists the node reports, the numbered
+detail references, the tickets of the day (created, open, ignored; Jira URLs are absolute) and the notification
+files (`notifications.json`, `jira-issues.json`, `slack-messages.json`), or says why there is none (turned off,
+skipped, failed). Paths are relative to `cluster/reports/`. It is written on every report run that has a
+cluster summary (also when nothing is regenerated) and after every notification run, including
+`--stage notify` and when notifications are off. `CLUSTER_SUMMARY_LINKS=false` only removes the small
+numbered links to the node report sections in the summary text.
 
 ## Credentials
 Notification credentials live in a separate secret (`NOTIFICATION_SECRET_ID`, on AWS Secrets Manager or GCP
@@ -58,7 +61,9 @@ The notification step runs automatically at the end of `--stage report`, `cluste
 `cluster-summary-md`. Errors are recorded in `notifications.json` and in `manifest.json → notifications`;
 they never fail the report. When the report stage regenerates nothing (every report and summary
 already stored, see `MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING` / `--force-report`), notifications are not
-run again, unless the day has no `notifications.json` yet or its last run failed. To re-run it alone,
+run again, unless the day's `notifications.json` is missing, failed, or was produced with another environment
+or Jira/Slack mode (for example Jira skipped by an older version for a missing `JIRA_PROJECT_KEY`, which the
+default json mode no longer needs). To re-run it alone,
 which is idempotent:
 
 ```bash
@@ -66,8 +71,3 @@ python -m agent.handler --stage notify --log-date 2026-11-02
 ```
 
 All settings are listed in `env.example` under "Per-environment notifications".
-
-The cluster summary always ends with a **Related documents** section (node reports, detail references,
-tickets and notification files). It is refreshed on every report run, even when notifications are off,
-failed or were skipped, and then states why there is no ticket. Turn it off with
-`MONGODB_LOG_DIAG_CLUSTER_SUMMARY_LINKS=false`.

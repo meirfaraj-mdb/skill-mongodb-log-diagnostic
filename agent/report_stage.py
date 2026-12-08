@@ -1005,13 +1005,12 @@ def _run_notifications(config: dict, log_date: str, store) -> dict | None:
 
 
 def _refresh_related(config: dict, store, layout, log_date: str, notified: dict | None = None) -> None:
-    """(Re)write the Related documents section of the stored cluster summaries.
+    """(Re)write the Related documents section of the stored cluster summaries (never the node reports).
 
-    Runs on every report run that has a cluster summary, whether or not notifications ran, are
-    turned off or failed: the section always lists the node reports and says why there is no ticket.
+    Always runs when the day has a cluster summary, whatever the notification settings or result and
+    whatever ``CLUSTER_SUMMARY_LINKS`` (which only controls the small numbered links in the text): the
+    section lists the node reports and the notification files, or says why there is none.
     Idempotent (a summary is rewritten only when the section changes)."""
-    if not summary_links.enabled(config):
-        return
     try:
         failed = notified if (notified or {}).get("status") == "failed" else None
         summary_links.update_related_documents(store, layout, log_date, failed)
@@ -1276,16 +1275,13 @@ def _record_summary_inputs(store, layout, log_date: str, name: str, inputs: dict
     store.put_text(key, json.dumps(data, indent=2, sort_keys=True), "application/json")
 
 
-def _notifications_missing(store, layout, log_date: str) -> bool:
-    """No notifications.json for the day, or the last notification run failed."""
-    from .notifications import RESULT_FILE
-    key = layout.cluster_report(log_date, RESULT_FILE)
-    if not store.exists(key):
-        return True
-    try:
-        return (json.loads(store.get_text(key)) or {}).get("status") == "failed"
-    except (TypeError, ValueError):
-        return True
+def _notifications_missing(config: dict, store, layout, log_date: str) -> bool:
+    """No up-to-date notifications.json for the day (missing, failed, or made with other settings)."""
+    from . import notifications
+    reason = notifications.needs_run(config, store, layout, log_date)
+    if reason:
+        logger.info("Notifications to (re)run for %s: %s", log_date, reason)
+    return bool(reason)
 
 
 def _node_failure(store, layout, log_date, host, name, error, config, failed) -> dict | None:
@@ -1434,10 +1430,10 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             logger.warning("Node-report cluster summary failed error_type=%s", type(exc).__name__)
     generated = bool(regenerated or cluster_uri or node_reports_uri)
     manifest_key = layout.cluster_report(log_date, "manifest.json")
-    # Kept summaries whose notification step is missing (or failed last time) are notified now.
+    # Kept summaries whose notification result is missing, failed or out of date are notified now.
     from . import notifications as _notifications
     notify_missing = (not generated and bool(kept_summaries) and _notifications.enabled(config)
-                      and config.get("notify_after_report", True) and _notifications_missing(store, layout, log_date))
+                      and config.get("notify_after_report", True) and _notifications_missing(config, store, layout, log_date))
     if not generated and results and store.exists(manifest_key) and not notify_missing:
         # Nothing regenerated: keep the stored manifest and notifications; only refresh Related documents.
         try:
@@ -1476,7 +1472,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     notified = None
     if (cluster_uri or node_reports_uri) and (generated or notify_missing):
         if notify_missing:
-            logger.info("Notifications missing or failed for %s: running them on the kept cluster summary", log_date)
+            logger.info("Notifications missing, failed or out of date for %s: running them on the kept cluster summary", log_date)
         notified = _run_notifications(config, log_date, store)
         if notified is not None:
             manifest["notifications"] = notified

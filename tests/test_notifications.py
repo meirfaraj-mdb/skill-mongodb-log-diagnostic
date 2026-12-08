@@ -140,6 +140,27 @@ class JiraModesTest(unittest.TestCase):
             self.assertEqual(n.settings({"cluster_name": "C"})["environment"], "production")
         self.assertEqual(n.environment_name({"environment": "Staging"}), "staging")
 
+    def test_needs_run_detects_outdated_result(self):
+        store = base_store()
+        conf = {"prefix": "atlas-logs", "cluster_name": "C"}  # defaults: production, json/json
+        self.assertEqual(n.needs_run(conf, store, LAYOUT, DAY), "missing")
+        key = LAYOUT.cluster_report(DAY, n.RESULT_FILE)
+        store.items[key] = json.dumps({"status": "ok", "environment": "production", "jira_mode": "off",
+                                       "slack_mode": "json", "not_configured": {"jira": "JIRA_PROJECT_KEY"}})
+        self.assertIn("jira_mode", n.needs_run(conf, store, LAYOUT, DAY))  # older version skipped Jira
+        n.run(conf, DAY, store=store)
+        self.assertIsNone(n.needs_run(conf, store, LAYOUT, DAY))
+        self.assertIn(LAYOUT.cluster_report(DAY, n.JIRA_EXPORT_FILE), store.items)
+
+    def test_related_documents_written_when_notifications_off(self):
+        from agent import summary_links as sl
+        store = base_store()
+        out = n.run(cfg(), DAY, store=store)  # jira_mode=off, slack_mode=off
+        self.assertEqual(out["status"], "disabled")
+        text = store.items[LAYOUT.cluster_report(DAY, "cluster-summary.md")]
+        self.assertIn(sl.RELATED_START, text)
+        self.assertIn("turned off", text.split(sl.RELATED_START)[1])
+
     def test_live_modes_stay_opt_in(self):
         from unittest import mock
         conf = cfg(jira_mode="", slack_mode="", jira_base_url="https://acme.atlassian.net")

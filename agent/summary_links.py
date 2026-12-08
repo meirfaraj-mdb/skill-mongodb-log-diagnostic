@@ -38,6 +38,9 @@ INSTRUCTIONS = (
 
 
 def enabled(config: dict) -> bool:
+    """``CLUSTER_SUMMARY_LINKS``: the small numbered links to the node reports in the summary text.
+
+    The ``Related documents`` end section of the cluster summaries does not depend on it (always written)."""
     value = config.get("cluster_summary_links", True)
     return value if isinstance(value, bool) else str(value).strip().lower() not in {"0", "false", "no", "off"}
 

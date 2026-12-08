@@ -1,4 +1,5 @@
 """Reports already stored are kept by default, like logs, extracts and metrics; forcing regenerates them."""
+import json
 import os
 import sys
 import unittest
@@ -122,6 +123,15 @@ class ReportSkipExisting(unittest.TestCase):
         self.assertIn(summary_links.RELATED_START, text)
         self.assertIn("**Node reports**", text)
         self.assertIn("Notifications are not enabled", text)
+        for host in NODES:  # cluster level only: node reports never get the section
+            node_md = store.get_text(layout.report(DAY, host, "mongodb", "report.md"))
+            self.assertNotIn(summary_links.RELATED_START, node_md)
+
+    def test_related_documents_do_not_depend_on_cluster_summary_links(self):
+        from agent import summary_links
+        layout, store = store_for()
+        report_stage.run({**self.cfg, "cluster_summary_links": False}, DAY, store=store, llm=CountingLlm())
+        self.assertIn(summary_links.RELATED_START, store.get_text(layout.cluster_report(DAY, SUMMARY)))
 
 
 class PerNodeChecks(unittest.TestCase):
@@ -226,10 +236,27 @@ class PerNodeChecks(unittest.TestCase):
 
     def test_kept_summary_with_notifications_done_is_not_notified_again(self):
         layout, store = self.first_run()
-        store.put_text(layout.cluster_report(DAY, "notifications.json"), '{"status": "completed"}', "application/json")
+        from agent import notifications
+        env = notifications.environment_name(self.cfg)
+        done = {"status": "ok", "environment": env, "jira_mode": "off", "slack_mode": "off"}
+        store.put_text(layout.cluster_report(DAY, "notifications.json"), json.dumps(done), "application/json")
         with patch("agent.notifications.enabled", return_value=True), \
                 patch.object(report_stage, "_run_notifications", side_effect=AssertionError("notified")):
             report_stage.run(self.cfg, DAY, store=store, llm=CountingLlm())
+
+
+    def test_kept_summary_with_outdated_notifications_is_notified_again(self):
+        # notifications.json of an older version: Jira skipped for a missing JIRA_PROJECT_KEY
+        layout, store = self.first_run()
+        from agent import notifications
+        old = {"status": "ok", "environment": notifications.environment_name(self.cfg), "jira_mode": "off",
+               "slack_mode": "json",
+               "not_configured": {"jira": "MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set"}}
+        store.put_text(layout.cluster_report(DAY, "notifications.json"), json.dumps(old), "application/json")
+        conf = {k: v for k, v in self.cfg.items() if k not in ("jira_mode", "slack_mode")}  # defaults: json/json
+        with patch.object(report_stage, "_run_notifications", return_value={"status": "ok"}) as notify:
+            report_stage.run(conf, DAY, store=store, llm=CountingLlm())
+        notify.assert_called_once()
 
 
 class Configuration(unittest.TestCase):

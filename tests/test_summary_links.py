@@ -215,7 +215,9 @@ class EndToEndTest(unittest.TestCase):
                                                       "## Executive summary\n\nok [R1]\n")
         report_stage.run({**CFG, "cluster_summary_links": False}, DAY, store=store, llm=llm)
         summary = store.get_text(LAYOUT.cluster_report(DAY, "cluster-summary.md"))
-        self.assertNotIn(sl.RELATED_START, summary)
+        self.assertNotIn("[¹](", summary.split(sl.RELATED_START)[0])  # no numbered links in the text
+        self.assertIn(sl.RELATED_START, summary)  # Related documents is always written (cluster level)
+        self.assertIn("**Node reports**", summary.split(sl.RELATED_START)[1])
 
 
 if __name__ == "__main__":
