@@ -53,6 +53,24 @@ cluster summary (also when nothing is regenerated) and after every notification 
 `--stage notify` and when notifications are off. `CLUSTER_SUMMARY_LINKS=false` only removes the small
 numbered links to the node report sections in the summary text.
 
+## Storage statistics telemetry timeouts (rule `storage_stats_timeouts`)
+mongod logs `Unable to gather storage statistics for a slow operation due to lock aquire timeout` (log id 20526,
+severity W; newer versions: `Failed to gather storage statistics for slow operation`, and 8457400 for query
+stats) when it cannot take the global lock within 500 ms to collect the storage telemetry of a slow operation.
+It is a sign of lock or ticket pressure. Since extractor 1.8 these warning lines are counted in `error_scan`
+(older extracts: from `summary.top_message_fingerprints`). The events of one node and log day are summed and
+prioritized by count:
+
+| Occurrences (node, log day) | Priority |
+|---|---|
+| fewer than 100 | P3 |
+| 100 to 1,000 | P2 |
+| more than 1,000 | P1 |
+
+The cluster summary takes the most severe node priority (summed count shown as information), like
+`auth_failures`. A P1 is sent to Slack. The report post-processing corrects the priority of the row when
+the model chose another one.
+
 ## Slow-query findings: query targeting, storage, CPU
 Every finding caused by a slow query (rule `slow_query_metrics` in `priority-rules.json`) carries three metrics
 in its Evidence cell, computed by `agent/slow_metrics.py` from the slow-operation groups of its query hash
@@ -66,6 +84,22 @@ omitted them:
 
 Slack shows them as `• Query targeting / • Storage / • CPU` lines under the finding; Jira keeps them in the
 Evidence row, and a long evidence text is cut before the metrics, never through them.
+
+## PDF copies of the reports
+With `MONGODB_LOG_DIAG_PDF_EXPORT=true` (default), each run that writes reports or notifications exports all
+reports of the day to `<prefix>/<day>/cluster/reports/pdf/`: `cluster-summary.pdf`,
+`cluster-summary.from-node-reports.pdf`, `report-<node>-<log>.pdf` and `manifest.json`. The export is done
+by the `report-pdf` skill and needs `reportlab`; without it the export is skipped and logged.
+
+All PDFs are in that one directory, so the links are rewritten for it, unlike the Markdown, where the node
+reports are two levels away:
+- a summary link to `../../<node>/reports/<log>/report.md#section` opens `report-<node>-<log>.pdf` at that
+  section;
+- a node report's link to `../../../cluster/reports/cluster-summary.md` opens `cluster-summary.pdf`;
+- links to the notification files become `../notifications.json`.
+
+The PDFs are updated after Related documents and the notification previews, and only when their Markdown
+changed.
 
 ## Atlas project (group) name
 Every Slack message and Jira issue names the Atlas project, so alerts from several projects sharing one

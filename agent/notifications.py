@@ -1525,6 +1525,10 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
             previews.apply(store, layout, log_date)
         except Exception as exc:
             logger.warning("Notification previews section skipped error_type=%s", type(exc).__name__)
+    if config.get("_pdf_export_after_notify", True):  # stage=notify: the summaries changed, refresh the PDFs
+        from . import report_pdf_export
+        if report_pdf_export.enabled(config):
+            result["pdf_export"] = report_pdf_export.run_safely(config, log_date, store=store)
     logger.info("Notifications env=%s jira=%s created=%d existing=%d ignored=%d exported=%d slack=%s sent=%s "
                 "errors=%d", s["environment"], s["jira_mode"], len(result["jira"].get("created", [])),
                 len(result["jira"].get("existing", [])), len(result["jira"].get("ignored", [])),

@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-08.1",
+  "version": "2026-12-08.2",
   "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume and slow_medium_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, enforces suppressions and fixed priorities on the generated Markdown, and appends the query targeting, storage and CPU metrics to every slow-query finding.",
   "excluded_namespace_prefixes": [
     "admin.",
@@ -143,6 +143,46 @@
       "guidance": [
         "Count each type separately for the log day on this node by summing the matching error_scan groups.",
         "Do not recommend raising timeouts or pool sizes. Possible checks: failing users, mechanisms and databases from the redacted samples, recent credential or role changes, misconfigured clients. Validate with the next day's count."
+      ]
+    },
+    "storage_stats_timeouts": {
+      "enabled": true,
+      "count_warnings": true,
+      "types": {
+        "storage_statistics": {
+          "label": "Storage statistics telemetry timeouts",
+          "message_patterns": [
+            "\\bunable to gather storage statistics\\b",
+            "\\bfailed to gather storage statistics\\b"
+          ],
+          "event_ids": [
+            "20526",
+            "8457400",
+            "12236300"
+          ],
+          "report_keywords": "storage statistics|storage stats|lock a(?:c)?quire timeout"
+        }
+      },
+      "bands": [
+        {
+          "lt": 100,
+          "priority": "P3",
+          "placement": "issues_and_actions"
+        },
+        {
+          "lt": 1001,
+          "priority": "P2",
+          "placement": "issues_and_actions"
+        },
+        {
+          "priority": "P1",
+          "placement": "issues_and_actions"
+        }
+      ],
+      "guidance": [
+        "'Unable to gather storage statistics for a slow operation due to lock aquire timeout' / 'Failed to gather storage statistics for slow operation' (log id 20526, also 8457400 for query stats): mongod gave up taking the global lock (500 ms budget) to collect the storage telemetry of a slow operation. Count the events of the log day on this node by summing the matching error_scan groups (and the matching warning fingerprints).",
+        "It is a symptom of lock or ticket pressure, not a telemetry bug: the slow operations of those minutes have no storage section, so their storage read time is unknown. Correlate the occurrence minutes with slow-query bursts, write conflicts, checkpoints, elections and high CPU/disk episodes in the same window, and name the most likely cause.",
+        "Do not recommend raising lock timeouts, disabling slow-query logging or raising slowms as the fix. Possible checks: long-running operations holding the global or collection locks (COLLSCAN, large deletes/updates, index builds), ticket exhaustion, checkpoint stalls. Validate with the next day's count."
       ]
     },
     "hot_document_contention": {

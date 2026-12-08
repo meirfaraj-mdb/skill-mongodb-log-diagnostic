@@ -36,6 +36,8 @@ _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 _RANK = {p: i for i, p in enumerate(PRIORITIES)}  # P0 = most severe
 # A line naming a query hash is about that query: the high-usage rule never re-prioritizes it.
 _HASH_IN_LINE = re.compile(r"\b(?:query ?hash|queryHash)\b|\b[0-9A-F]{8}\b")
+# Count-band rules: typed log events counted per node and log day, prioritized by count bands.
+EVENT_COUNT_RULES = ("auth_failures", "storage_stats_timeouts")
 
 
 # --------------------------------------------------------------------------- loading
@@ -74,20 +76,22 @@ def validate_rules(rules: dict) -> None:
     hot = body.get("hot_document_contention", {})
     if hot.get("enabled") and hot.get("priority") not in PRIORITIES:
         raise ValueError("hot_document_contention.priority must be one of P0-P3")
-    auth = body.get("auth_failures", {})
-    if auth.get("enabled"):
-        bands = auth.get("bands") or []
+    for rule_id in EVENT_COUNT_RULES:
+        rule = body.get(rule_id, {})
+        if not rule.get("enabled"):
+            continue
+        bands = rule.get("bands") or []
         if not bands or "lt" in bands[-1]:
-            raise ValueError("priority rules: auth_failures.bands must end with an open-ended band")
+            raise ValueError(f"priority rules: {rule_id}.bands must end with an open-ended band")
         limits = [b["lt"] for b in bands if "lt" in b]
         if limits != sorted(limits):
-            raise ValueError("priority rules: auth_failures.bands must be in ascending 'lt' order")
+            raise ValueError(f"priority rules: {rule_id}.bands must be in ascending 'lt' order")
         for band in bands:
             if band.get("placement") not in PLACEMENTS:
                 raise ValueError(f"priority rules: invalid placement {band.get('placement')!r}")
             if band["placement"] == ISSUES and band.get("priority") not in PRIORITIES:
                 raise ValueError("priority rules: issues_and_actions bands need a priority P0-P3")
-        for name, spec in (auth.get("types") or {}).items():
+        for name, spec in (rule.get("types") or {}).items():
             for pattern in spec.get("message_patterns", []) + [spec.get("report_keywords", "")]:
                 re.compile(pattern)
 
@@ -265,14 +269,21 @@ def _group_codes(group: dict) -> tuple[set[str], set[str]]:
 
 
 def classify_auth_group(group: dict, types: dict) -> str | None:
+    """Type of an error_scan group: message pattern, error code (name) or log event id (``event_ids``)."""
     text = _group_text(group)
     codes, names = _group_codes(group)
+    ids = {str(i) for i in (group.get("event_ids") or [])}
     for name, spec in types.items():
         if any(re.search(p, text, re.I) for p in spec.get("message_patterns", [])):
             return name
         if names & set(spec.get("error_code_names", [])) or codes & set(spec.get("error_codes", [])):
             return name
+        if ids & {str(i) for i in spec.get("event_ids", [])}:
+            return name
     return None
+
+
+classify_event_group = classify_auth_group
 
 
 def _band(count: int, bands: list[dict]) -> dict:
@@ -282,15 +293,21 @@ def _band(count: int, bands: list[dict]) -> dict:
     return bands[-1]
 
 
-def _auth_decisions(extraction: dict, rules: dict) -> list[dict]:
-    auth = rules["rules"].get("auth_failures", {})
-    if not auth.get("enabled"):
+def _event_decisions(extraction: dict, rules: dict, rule_id: str) -> list[dict]:
+    """Count-band decisions of one rule (auth_failures, storage_stats_timeouts) for one node and log day.
+
+    Events are counted from the error_scan groups. With ``"count_warnings": true`` the rule also counts
+    message fingerprints of ``summary.top_message_fingerprints`` that are not error groups: warning
+    lines without an error word (e.g. "Unable to gather storage statistics for a slow operation due to
+    lock aquire timeout", severity W) never reach error_scan.
+    """
+    rule = rules["rules"].get(rule_id, {})
+    if not rule.get("enabled"):
         return []
-    types = auth.get("types", {})
+    types = rule.get("types", {})
     totals = {name: {"count": 0, "groups": 0, "first_seen": None, "last_seen": None} for name in types}
-    for group in _get(extraction, "error_scan", "groups", default=[]) or []:
-        if not isinstance(group, dict):
-            continue
+    groups = [g for g in _get(extraction, "error_scan", "groups", default=[]) or [] if isinstance(g, dict)]
+    for group in groups:
         kind = classify_auth_group(group, types)
         if not kind:
             continue
@@ -300,16 +317,31 @@ def _auth_decisions(extraction: dict, rules: dict) -> list[dict]:
         for field, pick in (("first_seen", min), ("last_seen", max)):
             if group.get(field):
                 t[field] = group[field] if t[field] is None else pick(t[field], group[field])
+    if rule.get("count_warnings"):
+        seen = {str(g.get("fingerprint")) for g in groups if g.get("fingerprint")}
+        for item in _get(extraction, "summary", "top_message_fingerprints", default=[]) or []:
+            fp = str((item or {}).get("fingerprint") or "")
+            if not fp or fp in seen:
+                continue
+            kind = classify_auth_group({"sample_message": fp}, types)
+            if kind:
+                totals[kind]["count"] += _num(item.get("count")) or 0
+                totals[kind]["groups"] += 1
+                totals[kind]["from_warnings"] = True
     decisions = []
     for name, t in totals.items():
         if not t["count"]:
             continue
-        band = _band(t["count"], auth["bands"])
-        decisions.append({"rule": "auth_failures", "type": name, "label": types[name].get("label", name),
+        band = _band(t["count"], rule["bands"])
+        decisions.append({"rule": rule_id, "type": name, "label": types[name].get("label", name),
                           **t, "priority": band.get("priority"), "placement": band["placement"],
-                          "reason": f"{t['count']} events in the log day -> "
-                                    f"{band.get('priority') or 'not a finding'} ({band['placement']})."})
+                          "reason": f"{t['count']:,} events in the log day -> "
+                                    f"{band.get('priority') or 'not a finding'} ({band['placement']}, {rule_id})."})
     return decisions
+
+
+def _auth_decisions(extraction: dict, rules: dict) -> list[dict]:
+    return _event_decisions(extraction, rules, "auth_failures")
 
 
 def _contention_decisions(findings, rules: dict) -> list[dict]:
@@ -398,6 +430,7 @@ def evaluate(extraction: dict, rules: dict, diffs=None, concurrency=None, resour
     return {"rules_version": rules.get("version"), "basis": "per node, per log day",
             "log_coverage": coverage, "slow_operations": slow[:_MAX_SLOW_DECISIONS],
             "auth_failures": _auth_decisions(extraction, rules),
+            "storage_stats_timeouts": _event_decisions(extraction, rules, "storage_stats_timeouts"),
             "hot_document_contention": _contention_decisions(concurrency, rules),
             "high_resource_usage": _resource_decisions(resources, rules), "notes": notes}
 
@@ -431,6 +464,7 @@ def render_prompt(rules: dict) -> str:
         f"=== Report priority rules (references/priority-rules.json, version {rules.get('version')}) ===",
         "These rules OVERRIDE conflicting prioritization in analysis-prompt.md, including 'Prioritize P0, P1, and P2 findings'.",
         "A <document label=\"priority_decisions\"> lists the decision for each matched slow group, auth-failure type, "
+        "storage-statistics timeout type, "
         "write-contention window and triggered high-resource-usage rule. "
         "Use its priority and placement exactly; do not raise or lower them.",
         "Placement meanings:",
@@ -457,7 +491,7 @@ def render_prompt(rules: dict) -> str:
         if rule_id == "high_resource_usage":
             labels = ", ".join(f"{k} ('{v.get('label', k)}')" for k, v in (rule.get("resources") or {}).items())
             lines.append(f"- Resources: {labels}; the priority_decisions document lists the triggered ones.")
-        if rule_id == "auth_failures":
+        if rule_id in EVENT_COUNT_RULES:
             labels = ", ".join(f"'{t.get('label', n)}'" for n, t in rule.get("types", {}).items())
             lines.append(f"- Bands per type ({labels}): {_band_text(rule['bands'])}.")
     return "\n".join(lines)
@@ -465,20 +499,21 @@ def render_prompt(rules: dict) -> str:
 
 # --------------------------------------------------------------------------- enforcement / audit
 def merge_decisions(decision_docs: list[dict], rules: dict | None = None) -> dict:
-    """Cluster view: an auth type is suppressed only when it is suppressed on every node that saw it.
+    """Cluster view: an auth (or storage-statistics timeout) type is suppressed only when it is suppressed on
+    every node that saw it.
 
-    Rules are evaluated per node and per log day, so the cluster priority of an auth type is the most
+    Rules are evaluated per node and per log day, so the cluster priority of such a type is the most
     severe node-level priority; the summed count is informative only and is never re-banded.
     With ``rules``, slow_high_volume and slow_medium_volume are re-evaluated on the occurrences of each
     query hash summed across nodes (a query seen 6k times on each of two nodes is P1 for the cluster,
     600 times on each of two nodes is P2).
     """
-    merged = {"rules_version": None, "slow_operations": [], "auth_failures": [], "hot_document_contention": [],
-              "high_resource_usage": []}
+    merged = {"rules_version": None, "slow_operations": [], "auth_failures": [], "storage_stats_timeouts": [],
+              "hot_document_contention": [], "high_resource_usage": []}
     body = (rules or {}).get("rules") or {}
     volumes = [(rule_id, body[rule_id]) for rule_id in ("slow_high_volume", "slow_medium_volume")
                if (body.get(rule_id) or {}).get("enabled")]
-    by_type: dict[str, list[dict]] = {}
+    by_type: dict[tuple[str, str], list[dict]] = {}
     for doc in decision_docs:
         if not doc:
             continue
@@ -486,19 +521,19 @@ def merge_decisions(decision_docs: list[dict], rules: dict | None = None) -> dic
         merged["slow_operations"] += doc.get("slow_operations", [])
         merged["hot_document_contention"] += doc.get("hot_document_contention", [])
         merged["high_resource_usage"] += doc.get("high_resource_usage", [])
-        for d in doc.get("auth_failures", []):
-            by_type.setdefault(d["type"], []).append(d)
+        for rule_id in EVENT_COUNT_RULES:
+            for d in doc.get(rule_id, []):
+                by_type.setdefault((rule_id, d["type"]), []).append(d)
     merged["slow_operations"] = _merge_volume(merged["slow_operations"], volumes)
-    for kind, items in by_type.items():
+    for (rule_id, kind), items in by_type.items():
         total = sum(d["count"] for d in items)
         listed = [d for d in items if d["placement"] != APPENDIX_ONLY and d.get("priority") in _RANK]
         if not listed:
-            merged["auth_failures"].append({**items[0], "placement": APPENDIX_ONLY, "priority": None,
-                                            "count": total})
+            merged[rule_id].append({**items[0], "placement": APPENDIX_ONLY, "priority": None, "count": total})
             continue
         top = min(listed, key=lambda d: _RANK[d["priority"]])
-        merged["auth_failures"].append({**top, "placement": ISSUES, "count": total,
-                                        "node_counts": [d["count"] for d in items]})
+        merged[rule_id].append({**top, "placement": ISSUES, "count": total,
+                                "node_counts": [d["count"] for d in items]})
     return merged
 
 
@@ -539,12 +574,19 @@ def _merge_high_volume(slow: list[dict], volume: dict | None) -> list[dict]:
     return _merge_volume(slow, [("slow_high_volume", volume)] if volume else [])
 
 
+def _typed_decisions(decisions: dict, rules: dict):
+    """(rule id, decision, type spec) of every count-band decision whose type is still configured."""
+    for rule_id in EVENT_COUNT_RULES:
+        types = rules["rules"].get(rule_id, {}).get("types", {})
+        for d in decisions.get(rule_id, []) or []:
+            if d.get("type") in types and types[d["type"]].get("report_keywords"):
+                yield rule_id, d, types[d["type"]]
+
+
 def _suppression_matchers(decisions: dict, rules: dict):
-    types = rules["rules"].get("auth_failures", {}).get("types", {})
-    suppressed = {d["type"] for d in decisions.get("auth_failures", []) if d["placement"] == APPENDIX_ONLY}
-    kept = {d["type"] for d in decisions.get("auth_failures", []) if d["placement"] != APPENDIX_ONLY}
-    sup_re = [re.compile(types[t]["report_keywords"], re.I) for t in suppressed if t in types]
-    kept_re = [re.compile(types[t]["report_keywords"], re.I) for t in kept if t in types]
+    typed = list(_typed_decisions(decisions, rules))
+    sup_re = [re.compile(spec["report_keywords"], re.I) for _, d, spec in typed if d["placement"] == APPENDIX_ONLY]
+    kept_re = [re.compile(spec["report_keywords"], re.I) for _, d, spec in typed if d["placement"] != APPENDIX_ONLY]
     cs_decisions = [d for d in decisions.get("slow_operations", []) if d["rule"] == "change_stream_collscan"]
     long_cs = {str(d["namespace"]) for d in cs_decisions if d["placement"] == ISSUES and d.get("namespace")}
     # Without a detected change-stream group we cannot tell short from long scans: rely on the prompt.
@@ -612,18 +654,17 @@ def audit(report_md: str, decisions: dict, rules: dict) -> list[str]:
         if spec.get("report_keywords") and not any(re.search(spec["report_keywords"], r, re.I)
                                                    and d["priority"] in r for r in rows):
             warnings.append(f"high_resource_usage: no {d['priority']} findings row for {d['label']}")
-    types = rules["rules"].get("auth_failures", {}).get("types", {})
-    for d in decisions.get("auth_failures", []):
-        if d["placement"] != ISSUES or d["type"] not in types:
+    for rule_id, d, spec in _typed_decisions(decisions, rules):
+        if d["placement"] != ISSUES:
             continue
-        pattern = re.compile(types[d["type"]]["report_keywords"], re.I)
+        pattern = re.compile(spec["report_keywords"], re.I)
         hits = [r for r in rows if pattern.search(r)]
         if not hits:
-            warnings.append(f"auth_failures: no findings row for {d['label']} (expected {d['priority']})")
+            warnings.append(f"{rule_id}: no findings row for {d['label']} (expected {d['priority']})")
         for r in hits:
             found = {f"P{x}" for x in _P_TOKEN.findall(r)}
             if d["priority"] not in found:
-                warnings.append(f"auth_failures: {d['label']} row has {sorted(found)}, expected {d['priority']}")
+                warnings.append(f"{rule_id}: {d['label']} row has {sorted(found)}, expected {d['priority']}")
     return warnings
 
 
@@ -631,11 +672,10 @@ def audit(report_md: str, decisions: dict, rules: dict) -> list[str]:
 def _expected_priority(text: str, decisions: dict, rules: dict) -> str | None:
     """Fixed priority for one report line, or None when no single decision applies to it."""
     expected = set()
-    types = rules["rules"].get("auth_failures", {}).get("types", {})
-    for d in decisions.get("auth_failures", []):
-        if d["placement"] != ISSUES or d.get("priority") not in _RANK or d["type"] not in types:
+    for _, d, spec in _typed_decisions(decisions, rules):
+        if d["placement"] != ISSUES or d.get("priority") not in _RANK:
             continue
-        if re.search(types[d["type"]]["report_keywords"], text, re.I):
+        if re.search(spec["report_keywords"], text, re.I):
             expected.add(d["priority"])
     for d in decisions.get("slow_operations", []):
         if (d["placement"] == ISSUES and d.get("priority") in _RANK and d.get("query_hash")

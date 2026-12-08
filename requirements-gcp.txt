@@ -12,3 +12,6 @@ matplotlib>=3.8
 # Optional faster log decoding for the extractor (msgspec preferred, orjson fallback);
 # results are identical without them.
 msgspec>=0.18
+# PDF copies of the reports (skills/report-pdf, MONGODB_LOG_DIAG_PDF_EXPORT, default on); optional -
+# without it the export is skipped with a log line.
+reportlab>=4.0

@@ -433,9 +433,12 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
                 "comparisons": diffs}
     # Deterministic priorities, evaluated on the FULL extract before any size reduction.
     decisions = priority_rules.evaluate(current, rules, diffs, findings, analysis)
-    logger.info("Priority rules node=%s version=%s slow=%d auth=%s contention=%d high_usage=%s", host_dir,
+    logger.info("Priority rules node=%s version=%s slow=%d auth=%s storage_stats_timeouts=%s contention=%d "
+                "high_usage=%s", host_dir,
                 decisions.get("rules_version"), len(decisions["slow_operations"]),
                 [(a["type"], a["count"], a["priority"] or a["placement"]) for a in decisions["auth_failures"]],
+                [(a["type"], a["count"], a["priority"] or a["placement"])
+                 for a in decisions.get("storage_stats_timeouts", [])],
                 len(decisions["hot_document_contention"]),
                 [(d["resource"], d["priority"]) for d in decisions.get("high_resource_usage", [])])
 
@@ -1007,7 +1010,8 @@ def _run_notifications(config: dict, log_date: str, store) -> dict | None:
             "run the notify stage (stage=notify) to send them")
         return None
     try:
-        result = notifications.run(config, log_date, store=store)
+        # The report stage exports the PDFs itself, once, after Related documents (last write of the day).
+        result = notifications.run({**config, "_pdf_export_after_notify": False}, log_date, store=store)
     except Exception as exc:
         logger.exception("Notifications failed")
         notifications.log_slack_skip_for_config(config, log_date, "notifications_failed",
@@ -1030,6 +1034,16 @@ def _refresh_related(config: dict, store, layout, log_date: str, notified: dict 
         logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
 
 
+def _export_pdf(config: dict, store, log_date: str, manifest: dict | None = None) -> None:
+    """PDF copies of the day's reports under cluster/reports/pdf/ (MONGODB_LOG_DIAG_PDF_EXPORT, default on)."""
+    from . import report_pdf_export
+    if not report_pdf_export.enabled(config):
+        return
+    result = report_pdf_export.run_safely(config, log_date, store=store)
+    if isinstance(manifest, dict) and result:
+        manifest["pdf_export"] = {k: v for k, v in result.items() if k != "skipped"}
+
+
 def _cluster_summary_source(config: dict) -> str:
     value = str(config.get("cluster_summary_source") or "extract").strip().lower().replace("-", "_")
     if value not in CLUSTER_SUMMARY_SOURCES:
@@ -1043,7 +1057,8 @@ def _priority_context(results, rules: dict | None) -> tuple[dict | None, str, st
     if not rules:
         return None, "", ""
     merged = priority_rules.merge_decisions([r.get("priority_decisions") for r in results], rules)
-    if not (merged["slow_operations"] or merged["auth_failures"] or merged["hot_document_contention"]
+    if not (merged["slow_operations"] or merged["auth_failures"] or merged.get("storage_stats_timeouts")
+            or merged["hot_document_contention"]
             or merged["high_resource_usage"]):
         return None, "", ""
     return (merged, "\n\n" + priority_rules.render_prompt(rules),
@@ -1454,6 +1469,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             manifest = None
         if isinstance(manifest, dict):
             _refresh_related(config, store, layout, log_date)
+            _export_pdf(config, store, log_date, manifest)
             if _notifications.enabled(config):
                 _notifications.log_slack_skip_for_config(
                     config, log_date, "notifications_already_done",
@@ -1502,6 +1518,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                            json.dumps(manifest, indent=2), "application/json")
     if cluster_uri or node_reports_uri:  # after notifications, so the tickets of the day are listed (or why not)
         _refresh_related(config, store, layout, log_date, notified)
+    _export_pdf(config, store, log_date, manifest)
     if summary_only and not (cluster_uri or node_reports_uri):
         raise RuntimeError("Cluster summary generation disabled or failed")
     if not results:

@@ -88,7 +88,7 @@ For exact names, defaults, and profile-specific requirements, use the configurat
 
 ## Skills
 
-The project is organized around five skills. Each new skill README gives a short purpose, entry points, links, and relevant validation guidance; the corresponding `SKILL.md` remains the detailed agent instruction.
+The project is organized around seven skills. Each new skill README gives a short purpose, entry points, links, and relevant validation guidance; the corresponding `SKILL.md` remains the detailed agent instruction.
 
 | Skill | Purpose | Guide |
 |---|---|---|
@@ -97,6 +97,8 @@ The project is organized around five skills. Each new skill README gives a short
 | Atlas logs | Atlas log collection and API configuration | [`skills/mongodb-atlas-logs/README.md`](skills/mongodb-atlas-logs/README.md) · [`SKILL.md`](skills/mongodb-atlas-logs/SKILL.md) |
 | MongoDB observability | Optional Atlas observability evidence and configuration | [`skills/mongodb-observability/README.md`](skills/mongodb-observability/README.md) · [`SKILL.md`](skills/mongodb-observability/SKILL.md) |
 | MongoDB log diagnostic | Log/FTDC extraction, evidence, and diagnostic analysis | [`skills/mongodb-log-diagnostic/README.md`](skills/mongodb-log-diagnostic/README.md) · [`SKILL.md`](skills/mongodb-log-diagnostic/SKILL.md) |
+| Notification preview | PNG previews of the Slack message and Jira issues | [`skills/notification-preview/README.md`](skills/notification-preview/README.md) · [`SKILL.md`](skills/notification-preview/SKILL.md) |
+| Report PDF | PDF copies of all reports in `<day>/cluster/reports/pdf/`, with links between the PDFs (`MONGODB_LOG_DIAG_PDF_EXPORT`, default on) | [`skills/report-pdf/README.md`](skills/report-pdf/README.md) · [`SKILL.md`](skills/report-pdf/SKILL.md) |
 
 ## Documentation map
 
