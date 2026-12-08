@@ -14,6 +14,8 @@ class VendoredSkillPresenceTest(unittest.TestCase):
             'skills/mongodb-observability/SKILL.md',
             'skills/mongodb-observability/references/config-schema.md',
             'skills/mongodb-observability/scripts/observability.py',
+            'skills/report-pdf/SKILL.md',
+            'skills/report-pdf/scripts/report_pdf.py',
         ):
             with self.subTest(file=relative):
                 self.assertTrue((ROOT / relative).is_file(), relative)

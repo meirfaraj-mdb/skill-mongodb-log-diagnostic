@@ -437,6 +437,10 @@ def scalar(value: Any) -> Any:
 
 SEVERITY_ALIASES = {"DEBUG": "D", "INFO": "I", "WARNING": "W", "WARN": "W", "ERROR": "E", "FATAL": "F"}
 ERROR_PATTERN = re.compile(r"\b(error|failed|failure|exception|fatal|panic|assert|corrupt)\b", re.I)
+# Warning lines without an error word that must still be counted in error_scan (priority rule
+# storage_stats_timeouts): mongod could not take the lock to collect the storage statistics of a slow
+# operation ("Unable to gather storage statistics for a slow operation due to lock aquire timeout").
+COUNTED_WARNING_PATTERN = re.compile(r"\bunable to gather storage statistics\b", re.I)
 
 
 def normalize_severity(value: Any) -> str | None:
@@ -619,7 +623,8 @@ def _message_info(msg: str) -> tuple[str, dict[str, Any], bool, str | None]:
                 category = name
                 break
         if len(_MSG_CACHE) >= _CACHE_LIMIT: _MSG_CACHE.clear()
-        info = _MSG_CACHE[msg] = (fingerprint(msg), infer_error_metadata(msg), bool(ERROR_PATTERN.search(msg)), category)
+        info = _MSG_CACHE[msg] = (fingerprint(msg), infer_error_metadata(msg),
+                                  bool(ERROR_PATTERN.search(msg) or COUNTED_WARNING_PATTERN.search(msg)), category)
     return info
 
 

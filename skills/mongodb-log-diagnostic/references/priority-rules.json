@@ -1,6 +1,6 @@
 {
-  "version": "2026-11-29.1",
-  "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, and enforces suppressions on the generated Markdown.",
+  "version": "2026-12-08.3",
+  "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume and slow_medium_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, enforces suppressions and fixed priorities on the generated Markdown, and appends the query targeting, storage and CPU metrics to every slow-query finding.",
   "excluded_namespace_prefixes": [
     "admin.",
     "config.",
@@ -47,17 +47,29 @@
         "Every resource rule triggered in the resource_investigation document (CPU, memory or disk status 'triggered') is a {priority} finding: one row per triggered resource in the Prioritized findings table and one matching action at the top of the Recommended execution order.",
         "The row gives the episode window (UTC and project timezone) and the peak, and names the most likely cause from the evidence (query shape, connections, write contention, workload increase). For memory, include the connection memory cost (connections x about 1 MB).",
         "The cause can have its own row with its own priority (for example a query shape at P1); the high-usage row stays {priority}. A max-only short_peak on hourly data is still {priority}, with confidence Low.",
+        "A slow-query finding is never a resource finding: its 'CPU: ... total, avg ..., max ...' and 'Storage: ...' evidence metrics (rule slow_query_metrics) describe that query, not host saturation. Keep the slow-query row at the priority of its slow-query rule (volume / duration), never {priority} because CPU is triggered.",
         "A resource rule with status not_triggered or no_data is not a finding."
       ]
     },
     "slow_high_volume": {
       "enabled": true,
-      "count_gt": 100000,
+      "count_gte": 10000,
       "priority": "P1",
       "guidance": [
-        "A slow query (one query hash, change streams excluded) that appears more than {count_gt:,} times in the log day is {priority}, whatever its average duration: the volume alone makes it a significant cost.",
-        "Count all slow-operation groups with the same query hash on the node; in the cluster summary the counts of the nodes are added up (more than {count_gt:,} in total is {priority}).",
+        "A slow query (one query hash, change streams excluded) that appears {count_gte:,} times or more in the log day is {priority}, whatever its average duration: the volume alone makes it a significant cost.",
+        "Count all slow-operation groups with the same query hash on the node; in the cluster summary the counts of the nodes are added up ({count_gte:,} or more in total is {priority}).",
         "Give the count, average and max duration, plan summary and docs examined per returned document; propose the index or query change to validate with explain(\"executionStats\")."
+      ]
+    },
+    "slow_medium_volume": {
+      "enabled": true,
+      "count_gte": 1000,
+      "count_lt": 10000,
+      "priority": "P2",
+      "guidance": [
+        "A slow query (one query hash, change streams excluded) that appears {count_gte:,} to {count_lt_minus_one:,} times in the log day is {priority}, whatever its average duration.",
+        "Count all slow-operation groups with the same query hash on the node; in the cluster summary the counts of the nodes are added up (the summed count decides between {priority} and slow_high_volume).",
+        "List it in the findings table and the action plan with the index or query change to validate with explain(\"executionStats\")."
       ]
     },
     "slow_low_volume": {
@@ -70,7 +82,7 @@
         "Still list it in the findings table and the action plan: a new feature or a growing workload can make it significant later.",
         "Estimated total slow time = duration_ms.avg x count, because the extraction has no per-group duration total. Say it is an estimate.",
         "When priority_decisions marks the group new or increased versus n-1/n-8, state it in the row as a watch item.",
-        "Groups at or above either threshold are not capped by this rule; prioritize them from the evidence."
+        "Groups at or above the total slow time threshold (and below the slow_medium_volume count) are not capped by this rule; prioritize them from the evidence."
       ]
     },
     "auth_failures": {
@@ -111,15 +123,55 @@
       "bands": [
         {
           "lt": 100,
-          "placement": "appendix_only"
-        },
-        {
-          "lt": 1000,
           "priority": "P3",
           "placement": "issues_and_actions"
         },
         {
-          "lt": 5000,
+          "lt": 20000,
+          "priority": "P2",
+          "placement": "issues_and_actions"
+        },
+        {
+          "lt": 100001,
+          "priority": "P1",
+          "placement": "issues_and_actions"
+        },
+        {
+          "priority": "P0",
+          "placement": "issues_and_actions"
+        }
+      ],
+      "guidance": [
+        "Count each type separately for the log day on this node by summing the matching error_scan groups.",
+        "Do not recommend raising timeouts or pool sizes. Possible checks: failing users, mechanisms and databases from the redacted samples, recent credential or role changes, misconfigured clients. Validate with the next day's count."
+      ]
+    },
+    "storage_stats_timeouts": {
+      "enabled": true,
+      "count_warnings": true,
+      "types": {
+        "storage_statistics": {
+          "label": "Storage statistics telemetry timeouts",
+          "message_patterns": [
+            "\\bunable to gather storage statistics\\b",
+            "\\bfailed to gather storage statistics\\b"
+          ],
+          "event_ids": [
+            "20526",
+            "8457400",
+            "12236300"
+          ],
+          "report_keywords": "storage statistics|storage stats|lock a(?:c)?quire timeout"
+        }
+      },
+      "bands": [
+        {
+          "lt": 100,
+          "priority": "P3",
+          "placement": "issues_and_actions"
+        },
+        {
+          "lt": 1001,
           "priority": "P2",
           "placement": "issues_and_actions"
         },
@@ -129,8 +181,9 @@
         }
       ],
       "guidance": [
-        "Count each type separately for the log day on this node by summing the matching error_scan groups.",
-        "Do not recommend raising timeouts or pool sizes. Possible checks: failing users, mechanisms and databases from the redacted samples, recent credential or role changes, misconfigured clients. Validate with the next day's count."
+        "'Unable to gather storage statistics for a slow operation due to lock aquire timeout' / 'Failed to gather storage statistics for slow operation' (log id 20526, also 8457400 for query stats): mongod gave up taking the global lock (500 ms budget) to collect the storage telemetry of a slow operation. Count the events of the log day on this node by summing the matching error_scan groups (and the matching warning fingerprints).",
+        "It is a symptom of lock or ticket pressure, not a telemetry bug: the slow operations of those minutes have no storage section, so their storage read time is unknown. Correlate the occurrence minutes with slow-query bursts, write conflicts, checkpoints, elections and high CPU/disk episodes in the same window, and name the most likely cause.",
+        "Do not recommend raising lock timeouts, disabling slow-query logging or raising slowms as the fix. Possible checks: long-running operations holding the global or collection locks (COLLSCAN, large deletes/updates, index builds), ticket exhaustion, checkpoint stalls. Validate with the next day's count."
       ]
     },
     "hot_document_contention": {
@@ -143,6 +196,14 @@
         "Rank it above index and individual-query findings in the same window: each write conflict is a retry that burns CPU and holds a write ticket, so unrelated operations on the node slow down too. When a high_resource_usage row (P0) covers the same window, keep it P0 and name this contention as its first-ranked cause. Never recommend a larger tier or a new index as the fix.",
         "Possible checks: which application flow updates the document concurrently (apps and query hashes in the finding), retry/backoff behaviour, transactions touching it. Fixes: serialize or queue writes per document, move counters/appended arrays to separate documents, keep transactions short. Validate with a concurrent-write load test and FTDC metrics.operation.writeConflicts.",
         "Never try to reveal the hashed target value; quote target_id, namespace and filter field names only."
+      ]
+    },
+    "slow_query_metrics": {
+      "enabled": true,
+      "guidance": [
+        "Every finding (table row, heading or list item) about a slow query must show, in its Evidence cell, the three metrics of the evidence_metrics field of its priority_decisions entry, copied as written: 'Query targeting: ...', 'Storage: ...' and 'CPU: ...'.",
+        "CPU time is shown human readable (for example '1h 02m 03s total, avg 850 ms, max 4.2 s'); never quote raw cpuNanos values.",
+        "When a metric is not reported by the log say so ('CPU: not reported'); never invent it. The post-processing appends any metric missing from a slow-query row."
       ]
     }
   }

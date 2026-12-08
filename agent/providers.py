@@ -41,7 +41,7 @@ def detect_cloud() -> str:
 
 # Non-secret settings only. Never accept these settings from the secret payload.
 _ENV_FIELDS = {
-    "input_mode": "INPUT_MODE", "group_id": "GROUP_ID", "cluster_name": "CLUSTER_NAME",
+    "input_mode": "INPUT_MODE", "group_id": "GROUP_ID", "group_name": "GROUP_NAME", "cluster_name": "CLUSTER_NAME",
     "timezone": "TIMEZONE", "api_version": "API_VERSION", "log_names": "LOG_NAMES",
     "host_selector": "HOST_SELECTOR", "http_timeout_seconds": "HTTP_TIMEOUT_SECONDS",
     "max_retries": "MAX_RETRIES", "bucket": "BUCKET", "input_bucket": "INPUT_BUCKET", "prefix": "PREFIX",
@@ -90,9 +90,11 @@ _ENV_FIELDS.update({
     "query_shape_split_to_nodes": "QUERY_SHAPE_SPLIT_TO_NODES",
     "cluster_summary_source": "CLUSTER_SUMMARY_SOURCE",
     "cluster_summary_links": "CLUSTER_SUMMARY_LINKS",
+    "pdf_export": "PDF_EXPORT",
 })
 # Per-environment notifications (agent/notifications.py). Tokens/webhooks are NOT here: they live in the
-# separate NOTIFICATION_SECRET_ID secret (or NOTIFICATION_CONFIG_FILE locally).
+# separate NOTIFICATION_SECRET_ID secret (or NOTIFICATION_CONFIG_FILE locally); Slack may use its own
+# SLACK_SECRET_ID (or SLACK_CONFIG_FILE locally).
 _ENV_FIELDS.update({
     "environment": "ENVIRONMENT", "notify_source": "NOTIFY_SOURCE", "notify_after_report": "NOTIFY_AFTER_REPORT",
     "notify_env_overrides": "NOTIFY_ENV_OVERRIDES", "notify_preview_images": "NOTIFY_PREVIEW_IMAGES",
@@ -113,7 +115,7 @@ _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled
                 "metrics_graphs_enabled", "resource_investigation_enabled", "advisor_appendix_enabled",
                 "concurrency_findings_enabled", "concurrency_graphs_enabled",
                 "query_stats_skip_existing", "metrics_skip_existing", "report_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
-                "cluster_summary_links", "notify_preview_images",
+                "cluster_summary_links", "notify_preview_images", "pdf_export",
                 "jira_comment_on_existing", "anthropic_stream", "vertex_stream",
                 "prompt_cache", "llm_batch", "llm_batch_fallback_sync"}
 _JSON_FIELDS = {"observability_sources": dict, "atlas_process_ids": dict, "ops_manager_host_ids": dict,

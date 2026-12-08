@@ -34,6 +34,7 @@ The extractor is intentionally conservative. It records a candidate when the log
 - `inefficient_query`: collection scan, in-memory sort, high examined/returned ratio, or high examined counts.
 - `storage_resource`: WiredTiger, checkpoint, cache, journal, disk, filesystem, memory, or resource pressure language.
 - `connection_network`: handshake, authentication, TLS, timeout, connection failure, or connection lifecycle language.
+- `error_scan` also counts warning lines without an error word when they must be prioritized (parser 1.8): "Unable to gather storage statistics for a slow operation due to lock aquire timeout" (log id 20526; priority rule `storage_stats_timeouts`: <100 P3, 100-1,000 P2, >1,000 P1 per node and log day). It means mongod could not take the global lock within 500 ms to collect the storage statistics of a slow operation: lock/ticket pressure, and the storage section of those slow operations is missing.
 - `sharding_topology`: balancer, chunk, migration, stale config, mongos, topology, or router language.
 - `warning_pattern`: repeated warning or informational message fingerprint that may merit review.
 - `concurrency_conflict` (1.6): a record with `writeConflicts > 0` or `temporarilyUnavailableErrors > 0`, a conflict error code (`WriteConflict`, `NoSuchTransaction`, `LockTimeout`, `LockBusy`, `TemporarilyUnavailable`, `TransactionTooOld`, `TransientTransactionError`, `PreparedTransactionInProgress`), or write-conflict, transient-transaction, lock-timeout, prepare-conflict, or transaction-abort language.

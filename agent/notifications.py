@@ -15,7 +15,7 @@ Each channel has three modes, selected per deployment/environment:
             ``POST /rest/api/2/issue/bulk``) / ``slack-messages.json`` (Slack ``chat.postMessage``
             / incoming-webhook payloads)
 ``create``  (Jira, opt-in) create the issues through the Jira REST API
-``send``    (Slack, opt-in) post the message through an incoming webhook or a bot token
+``send``    (Slack, opt-in) post the message through an incoming webhook or a bot token (``chat.postMessage``)
 ==========  ===================================================================================
 
 Defaults: when ``JIRA_MODE`` / ``SLACK_MODE`` is not set, both channels use ``json`` (files only;
@@ -31,11 +31,18 @@ only then the model-written ``Key``. A Jira issue carries the label ``mldiag-<fi
 an open ticket gets a "still present" comment every ``JIRA_COMMENT_EVERY_DAYS`` days, a ticket closed as
 Ignored is never re-created and is reduced to one sentence in the cluster summary. A ledger in the bucket
 (``<prefix>/notifications/<env>/<cluster>/ledger.json``) prevents re-exporting the same issue in ``json``
-mode and re-sending the same Slack item for a day.
+mode and re-sending the same Slack item for a day. The ledger is deliberately outside the ``<day>/`` folders:
+it is state carried from one day to the next (tickets already exported, Ignored resolutions, last comment and
+last Slack date), so a per-day copy would start empty every day and de-duplication would stop working.
 
 Credentials (Jira token/PAT, Slack webhook/bot token) never come from ``MONGODB_LOG_DIAG_*`` env vars:
 they are read from a dedicated secret (``NOTIFICATION_SECRET_ID``) or a local JSON file
-(``NOTIFICATION_CONFIG_FILE``), and only when a ``create``/``send`` mode needs them.
+(``NOTIFICATION_CONFIG_FILE``), and only when a ``create``/``send`` mode needs them. Slack can point to its
+own secret (``SLACK_SECRET_ID`` / ``SLACK_CONFIG_FILE``), e.g. ``{"token": "xoxb-...", "channel": "C0123"}``;
+when set, Slack credentials come only from it and the Jira secret is not read for Slack.
+
+Every Jira issue and Slack message names the Atlas project (group): ``MONGODB_LOG_DIAG_GROUP_NAME``, else
+the name resolved from ``GROUP_ID`` through the Atlas API (best effort), else the group id.
 """
 from __future__ import annotations
 
@@ -47,8 +54,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from base64 import b64encode
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
+from .redaction import redact_text
 from .common import Layout, logger
 
 JIRA_MODES = ("off", "json", "create")
@@ -62,6 +70,23 @@ SECRET_FIELDS = frozenset({"jira_email", "jira_api_token", "jira_pat", "slack_we
 SECRET_ALIASES = {"email": "jira_email", "api_token": "jira_api_token"}
 # Accepted but not used: the Jira base URL always comes from MONGODB_LOG_DIAG_JIRA_BASE_URL.
 SECRET_IGNORED = frozenset({"site"})
+# Dedicated Slack secret (SLACK_SECRET_ID / SLACK_CONFIG_FILE), same idea as the Jira aliases above: an
+# existing Slack app secret such as {"token": "xoxb-...", "channel": "C0123"} is used unchanged.
+SLACK_CREDENTIALS = ("slack_webhook_url", "slack_bot_token")
+SLACK_SECRET_FIELDS = frozenset({*SLACK_CREDENTIALS, "slack_channel"})
+SLACK_SECRET_ALIASES = {"token": "slack_bot_token", "bot_token": "slack_bot_token",
+                        "webhook_url": "slack_webhook_url", "channel": "slack_channel"}
+# Accepted but not used (other values a Slack app secret commonly holds).
+SLACK_SECRET_IGNORED = frozenset({"workspace", "team_id", "app_id", "signing_secret", "app_token"})
+# Actionable hints for the most common chat.postMessage errors.
+SLACK_ERROR_HINTS = {
+    "not_in_channel": "invite the Slack app to the channel (/invite @app) or add the chat:write.public scope",
+    "channel_not_found": "check MONGODB_LOG_DIAG_SLACK_CHANNEL (use the channel ID, e.g. C0123ABC, for private channels)",
+    "invalid_auth": "the bot token is invalid or revoked: update slack_bot_token / token in the secret",
+    "not_authed": "no token was sent: check slack_bot_token / token in the secret",
+    "token_revoked": "the bot token was revoked: reinstall the app and update the secret",
+    "missing_scope": "add the chat:write scope to the Slack app and reinstall it",
+}
 # Keys that NOTIFY_ENV_OVERRIDES may override per environment (never credentials).
 OVERRIDABLE = frozenset({
     "jira_mode", "jira_priorities", "jira_project_key", "jira_issue_type", "jira_assignee",
@@ -90,7 +115,9 @@ TABLE_INSTRUCTIONS = (
     "exactly one Markdown table with the columns | Priority | Key | Finding | Nodes | Evidence | Impact | "
     "Recommended action | Confidence |. One row per independent issue, Priority is exactly P0, P1, P2 or "
     "P3. Finding is the issue in at most 12 words and Recommended action the proposed action in at most 15 "
-    "words, imperative; Evidence keeps only the key numbers. Key is a short stable kebab-case identifier built only from the issue type and its identifiers "
+    "words, imperative; Evidence keeps only the key numbers, and for a slow-query finding always the "
+    "'Query targeting: ...', 'Storage: ...' and 'CPU: ...' metrics (CPU time human readable) from "
+    "priority_decisions evidence_metrics. Key is a short stable kebab-case identifier built only from the issue type and its identifiers "
     "(namespace, query hash, error code/name), for example `collscan-shop.orders-abcdef12` or "
     "`auth-failures-authenticationfailed`; reuse the same Key for the same issue on every day and never "
     "put counts, dates or percentages in it. Cells must not contain line breaks or pipes."
@@ -184,6 +211,9 @@ def settings(config: dict) -> dict:
     s = {
         "environment": env,
         "cluster": str(config.get("cluster_name") or "MongoDB cluster"),
+        # Atlas project (group): name for humans; resolved from the Atlas API in run() when not set.
+        "group": str(config.get("group_name") or "").strip(),
+        "group_id": str(config.get("group_id") or "").strip(),
         "source": str(cfg.get("notify_source") or "auto").strip().lower().replace("-", "_"),
         "jira_mode": str(cfg.get("jira_mode") or "").strip().lower() or DEFAULT_JIRA_MODE,
         "slack_mode": str(cfg.get("slack_mode") or "").strip().lower() or DEFAULT_SLACK_MODE,
@@ -223,6 +253,7 @@ def settings(config: dict) -> dict:
         },
         "timeout": _int(config.get("http_timeout_seconds"), 30),
         "preview_images": _bool(cfg.get("notify_preview_images"), True),
+        "overridden": sorted((overrides.get(env) or {}).keys()),
     }
     _apply_defaults(s)
     _validate(s)
@@ -232,8 +263,22 @@ def settings(config: dict) -> dict:
 PROJECT_KEY_RE = r"[A-Z][A-Z0-9_]{0,19}"
 
 
-def _credential_source() -> bool:
+def _notification_source() -> bool:
     return bool(os.environ.get("NOTIFICATION_CONFIG_FILE") or os.environ.get("NOTIFICATION_SECRET_ID"))
+
+
+def _slack_source() -> bool:
+    """A dedicated Slack secret is configured (SLACK_SECRET_ID / SLACK_CONFIG_FILE)."""
+    return bool(os.environ.get("SLACK_CONFIG_FILE") or os.environ.get("SLACK_SECRET_ID"))
+
+
+def _credential_source(channel: str | None = None) -> bool:
+    """Jira reads NOTIFICATION_*; Slack reads SLACK_* when set, else NOTIFICATION_* (None: any)."""
+    if channel == "jira":
+        return _notification_source()
+    if channel == "slack":
+        return _slack_source() or _notification_source()
+    return _notification_source() or _slack_source()
 
 
 def _skip_default(s: dict, channel: str, reason: str) -> None:
@@ -251,21 +296,22 @@ def _apply_defaults(s: dict) -> None:
             _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_PROJECT_KEY is not set")
         elif not j["base_url"].startswith("https://"):
             _skip_default(s, "jira", "MONGODB_LOG_DIAG_JIRA_BASE_URL (https://...) is not set")
-    if not _credential_source():
-        reason = "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)"
-        if s["jira_mode"] == "create":
-            _skip_default(s, "jira", reason)
-        if s["slack_mode"] == "send":
-            _skip_default(s, "slack", reason)
+    if s["jira_mode"] == "create" and not _credential_source("jira"):
+        _skip_default(s, "jira", "no notification secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)")
+    if s["slack_mode"] == "send" and not _credential_source("slack"):
+        _skip_default(s, "slack", "no Slack secret (SLACK_SECRET_ID / SLACK_CONFIG_FILE) and no notification "
+                                  "secret (NOTIFICATION_SECRET_ID / NOTIFICATION_CONFIG_FILE)")
 
 
 def _skip_without_credentials(s: dict, secrets: dict) -> None:
     """After loading the secret: a defaulted channel whose credential is absent is skipped, not failed."""
-    if s["jira_mode"] == "create" and not (secrets.get("jira_pat") or
-                                           (secrets.get("jira_email") and secrets.get("jira_api_token"))):
+    has_jira = bool(secrets.get("jira_pat")) or (bool(secrets.get("jira_email")) and bool(secrets.get("jira_api_token")))
+    has_slack = bool(secrets.get("slack_webhook_url")) or bool(secrets.get("slack_bot_token"))
+    if s["jira_mode"] == "create" and not has_jira:
         _skip_default(s, "jira", "notification secret has no jira_pat or jira_email + jira_api_token")
-    if s["slack_mode"] == "send" and not (secrets.get("slack_webhook_url") or secrets.get("slack_bot_token")):
-        _skip_default(s, "slack", "notification secret has no slack_webhook_url or slack_bot_token")
+    if s["slack_mode"] == "send" and not has_slack:
+        where = "Slack secret" if _slack_source() else "notification secret"
+        _skip_default(s, "slack", f"{where} has no slack_webhook_url or slack_bot_token (token)")
 
 
 def _validate(s: dict) -> None:
@@ -312,24 +358,27 @@ def enabled(config: dict) -> bool:
     return s["jira_mode"] != "off" or s["slack_mode"] != "off"
 
 
-def _apply_secret_aliases(raw: dict) -> dict:
-    """Map alias keys (email/api_token) to canonical names and drop ignored keys (site)."""
+def _apply_secret_aliases(raw: dict, aliases: dict | None = None, ignored: frozenset | None = None,
+                          what: str = "Notification secret") -> dict:
+    """Map alias keys (email/api_token, or token/channel for Slack) to canonical names; drop ignored keys."""
+    aliases = SECRET_ALIASES if aliases is None else aliases
+    ignored = SECRET_IGNORED if ignored is None else ignored
     out: dict = {}
     for key, value in raw.items():
-        if key in SECRET_IGNORED:
+        if key in ignored:
             continue
-        canonical = SECRET_ALIASES.get(key, key)
+        canonical = aliases.get(key, key)
         if canonical in out and out[canonical] != value:
-            raise ValueError(f"Notification secret sets {canonical} twice (canonical name and alias) "
+            raise ValueError(f"{what} sets {canonical} twice (canonical name and alias) "
                              "with different values")
         out[canonical] = value
     return out
 
 
-def load_secrets(config: dict, cloud: str | None = None) -> dict:
-    """Notification credentials only; separate from the Atlas secret (which holds Atlas keys only)."""
-    path = os.environ.get("NOTIFICATION_CONFIG_FILE")
-    secret_id = os.environ.get("NOTIFICATION_SECRET_ID")
+def _read_secret(path_env: str, id_env: str, config: dict, cloud: str | None, what: str) -> dict | None:
+    """JSON object from a local file (``path_env``) or a cloud secret (``id_env``); None when neither is set."""
+    path = os.environ.get(path_env)
+    secret_id = os.environ.get(id_env)
     if path:
         with open(path, encoding="utf-8") as fh:
             raw = json.load(fh)
@@ -341,16 +390,98 @@ def load_secrets(config: dict, cloud: str | None = None) -> dict:
         elif cloud == "gcp":
             raw = skills.gcp_storage().load_secret(secret_id)
         else:
-            raise RuntimeError("local cloud requires NOTIFICATION_CONFIG_FILE")
+            raise RuntimeError(f"local cloud requires {path_env}")
     else:
-        return {}
+        return None
     if not isinstance(raw, dict):
-        raise ValueError("Notification secret must be a JSON object")
-    raw = _apply_secret_aliases(raw)
-    if unexpected := set(raw) - SECRET_FIELDS:
-        raise ValueError("Notification secret may contain only " + ", ".join(sorted(SECRET_FIELDS)) +
-                         f"; unexpected: {sorted(unexpected)}")
-    return {k: v for k, v in raw.items() if isinstance(v, str) and v.strip()}
+        raise ValueError(f"{what} must be a JSON object")
+    return raw
+
+
+def _clean(raw: dict) -> dict:
+    return {k: v.strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
+
+
+def load_slack_secret(config: dict, cloud: str | None = None) -> dict | None:
+    """Slack-only secret (``SLACK_SECRET_ID`` / ``SLACK_CONFIG_FILE``); None when not configured.
+
+    Accepted keys: ``slack_bot_token`` (alias ``token``/``bot_token``), ``slack_webhook_url`` (alias
+    ``webhook_url``) and ``slack_channel`` (alias ``channel``, used only when ``MONGODB_LOG_DIAG_SLACK_CHANNEL``
+    is not set)."""
+    raw = _read_secret("SLACK_CONFIG_FILE", "SLACK_SECRET_ID", config, cloud, "Slack secret")
+    if raw is None:
+        return None
+    raw = _apply_secret_aliases(raw, SLACK_SECRET_ALIASES, SLACK_SECRET_IGNORED, "Slack secret")
+    if unexpected := set(raw) - SLACK_SECRET_FIELDS:
+        raise ValueError("Slack secret may contain only " + ", ".join(sorted(SLACK_SECRET_FIELDS)) +
+                         " (aliases: " + ", ".join(sorted(SLACK_SECRET_ALIASES)) + f"); unexpected: {sorted(unexpected)}")
+    return _clean(raw)
+
+
+def load_secrets(config: dict, cloud: str | None = None, jira: bool = True, slack: bool = True) -> dict:
+    """Notification credentials only; separate from the Atlas secret (which holds Atlas keys only).
+
+    Jira credentials always come from ``NOTIFICATION_SECRET_ID`` / ``NOTIFICATION_CONFIG_FILE``. Slack
+    credentials come from ``SLACK_SECRET_ID`` / ``SLACK_CONFIG_FILE`` when one is set (the Slack keys of the
+    notification secret are then ignored), else from the notification secret. ``jira`` / ``slack`` say
+    which channels need credentials, so a Slack-only run never reads the Jira secret when Slack has its own."""
+    dedicated = _slack_source()
+    out: dict = {}
+    if jira or (slack and not dedicated):
+        raw = _read_secret("NOTIFICATION_CONFIG_FILE", "NOTIFICATION_SECRET_ID", config, cloud,
+                           "Notification secret")
+        if raw is not None:
+            raw = _apply_secret_aliases(raw)
+            if unexpected := set(raw) - SECRET_FIELDS:
+                raise ValueError("Notification secret may contain only " + ", ".join(sorted(SECRET_FIELDS)) +
+                                 f"; unexpected: {sorted(unexpected)}")
+            out = {k: v for k, v in raw.items() if isinstance(v, str) and v.strip()}
+    if slack and dedicated:
+        shadowed = [k for k in SLACK_CREDENTIALS if k in out]
+        if shadowed:
+            logger.info("Slack credentials come from SLACK_SECRET_ID/SLACK_CONFIG_FILE; %s of the notification "
+                        "secret ignored", ",".join(shadowed))
+        for key in SLACK_CREDENTIALS:
+            out.pop(key, None)
+        out.update(load_slack_secret(config, cloud) or {})
+    return out
+
+
+# --------------------------------------------------------------------------- Atlas project (group)
+_GROUP_NAMES: dict[str, str] = {}
+
+
+def resolve_group(s: dict, config: dict) -> None:
+    """Fill ``s["group"]`` (Atlas project name) when not configured: Atlas API ``GET /groups/{id}``.
+
+    Best effort and cached per process; needs ``atlas_api`` mode credentials. On failure the messages
+    show the group id instead, and nothing fails."""
+    gid = s.get("group_id") or ""
+    if s.get("group") or not gid:
+        return
+    if gid in _GROUP_NAMES:
+        s["group"] = _GROUP_NAMES[gid]
+        return
+    if not (config.get("atlas_public_key") and config.get("atlas_private_key")):
+        return
+    try:
+        from urllib.parse import quote
+        from . import skills
+        client = skills.atlas_logs().AtlasClient({"api_version": "2023-01-01", **config,
+                                                  "max_retries": 1})
+        name = (client.get_json(f"/groups/{quote(gid, safe='')}") or {}).get("name")
+        if isinstance(name, str) and name.strip():
+            _GROUP_NAMES[gid] = s["group"] = name.strip()
+    except Exception as exc:  # the id is shown instead
+        logger.warning("Atlas project name unavailable for the notifications error_type=%s", type(exc).__name__)
+
+
+def group_label(s: dict, with_id: bool = False) -> str:
+    """``name``, ``name (id)`` with ``with_id``, or the id alone when the name is unknown ("" when neither)."""
+    name, gid = s.get("group") or "", s.get("group_id") or ""
+    if name and gid and with_id and name != gid:
+        return f"{name} ({gid})"
+    return name or gid
 
 
 # --------------------------------------------------------------------------- parsing
@@ -439,10 +570,38 @@ def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[
     return findings
 
 
+# Slow-query metrics appended by priority_rules.annotate_slow_metrics (rule slow_query_metrics).
+def slow_query_metrics(evidence: str) -> dict[str, str]:
+    """{'Query targeting': ..., 'Storage': ..., 'CPU': ...} found in an Evidence cell (first of each)."""
+    found: dict[str, str] = {}
+    for m in re.finditer(r"\b(Query targeting|Storage|CPU):\s*", evidence or ""):
+        label = m.group(1)
+        if label in found:
+            continue
+        rest = evidence[m.end():]
+        stop = re.search(r";\s*(?=(?:Query targeting|Storage|CPU):)|\s*\[rule:|\s*\|", rest)
+        value = (rest[:stop.start()] if stop else rest).strip(" ;")
+        if value:
+            found[label] = value
+    return found
+
+
+def _evidence(evidence: str, limit: int = 1500) -> str:
+    """Plain evidence; when it is cut, the slow-query metrics are kept at the end."""
+    text = _plain(evidence, 100_000)
+    if len(text) <= limit:
+        return text
+    metrics = slow_query_metrics(text)
+    if not metrics:
+        return text[:limit]
+    tail = "; ".join(f"{k}: {v}" for k, v in metrics.items())[:limit // 2]
+    return text[:max(0, limit - len(tail) - 6)].rstrip() + " … " + tail
+
+
 def _finding(priority, finding, origin, node, key="", nodes="", evidence="", impact="", action="", confidence="",
              lines=None):
     item = {"priority": priority, "finding": _plain(finding, 300), "key": _plain(key, 120),
-            "nodes": _plain(nodes, 300) or (node or ""), "evidence": _plain(evidence), "impact": _plain(impact),
+            "nodes": _plain(nodes, 300) or (node or ""), "evidence": _evidence(evidence), "impact": _plain(impact),
             "action": _plain(action), "confidence": _plain(confidence, 40), "origin": origin}
     if lines is not None:
         item["lines"] = lines  # source line span [start, end), used to rewrite the cluster summary
@@ -569,7 +728,32 @@ def _read_json(store, key):
         return None
 
 
+def needs_run(config: dict, store, layout: Layout, log_date: str) -> str | None:
+    """Why the stored ``notifications.json`` of the day is out of date (``None``: up to date).
+
+    Re-run when it is missing, unreadable or failed, or when it was produced with other settings
+    (e.g. Jira skipped by an older version for a missing ``JIRA_PROJECT_KEY``, now exported in json mode).
+    """
+    stored = _read_json(store, layout.cluster_report(log_date, RESULT_FILE))
+    if not isinstance(stored, dict):
+        return "missing"
+    if stored.get("status") == "failed":
+        return "failed"
+    try:
+        s = settings(config)
+    except ValueError:
+        return "configuration error"
+    for key in ("environment", "jira_mode", "slack_mode"):
+        if stored.get(key) != s[key]:
+            return f"{key} changed ({stored.get(key)} -> {s[key]})"
+    return None
+
+
 def ledger_key(layout: Layout, s: dict) -> str:
+    """Cross-day de-duplication state, intentionally NOT under ``<day>/cluster/reports/``.
+
+    It must survive from one day to the next (exported/ignored tickets, last comment, last Slack date):
+    a per-day ledger would be empty every morning and every issue would be re-exported/re-sent."""
     cluster = re.sub(r"[^a-z0-9_-]+", "-", s["cluster"].lower()).strip("-") or "cluster"
     return f"{layout.prefix}/notifications/{s['environment']}/{cluster}/ledger.json"
 
@@ -594,7 +778,8 @@ def _http(method: str, url: str, headers: dict, body=None, timeout: int = 30) ->
 
 # --------------------------------------------------------------------------- Jira
 def _jira_description(item: dict, s: dict, log_date: str, links: dict) -> str:
-    rows = [("Priority", item["priority"]), ("Environment", s["environment"]), ("Cluster", s["cluster"]),
+    rows = [("Priority", item["priority"]), ("Environment", s["environment"]),
+            ("Atlas project (group)", group_label(s, with_id=True)), ("Cluster", s["cluster"]),
             ("Log day (UTC)", log_date), ("Nodes", item["nodes"] or "see report"),
             ("Evidence", item["evidence"]), ("Impact", item["impact"]),
             ("Recommended action", item["action"]), ("Confidence", item["confidence"])]
@@ -611,7 +796,8 @@ def jira_fields(item: dict, s: dict, log_date: str, links: dict) -> dict:
     finding = item["finding"]
     try:
         summary = j["summary_template"].format(environment=s["environment"].upper(), cluster=s["cluster"],
-                                               finding=finding, priority=item["priority"], date=log_date)
+                                               finding=finding, priority=item["priority"], date=log_date,
+                                               group=group_label(s) or "-")
     except (KeyError, IndexError, ValueError):
         summary = f"[{s['environment'].upper()}] {s['cluster']}: {finding}"
     labels = list(dict.fromkeys([*j["labels"], "mongodb-log-diagnostic", f"{LABEL_PREFIX}env-{s['environment']}",
@@ -831,7 +1017,7 @@ def _still_present(client, item, entry, found, s, log_date, out) -> None:
     try:
         client.comment(found["key"], f"Still present on {log_date} ({s['environment']}, {s['cluster']}), "
                                      f"{age} day(s) after {since}: {item['finding']}. "
-                                     f"Evidence: {item['evidence'][:1500]}")
+                                     f"Evidence: {_evidence(item['evidence'])}")
     except Exception as exc:
         out["errors"].append({"fingerprint": item["fingerprint"], "error": "comment: " + str(exc)[:200]})
         return
@@ -954,6 +1140,63 @@ def ignored_instructions(config: dict, store, http=None, secrets: dict | None = 
         return ""
 
 
+# --------------------------------------------------------------------------- Slack skip logging
+SLACK_SKIP_TAG = "[SLACK_MESSAGE_SKIPPED]"
+SLACK_SUPPRESSED_TAG = "[SLACK_FINDINGS_SUPPRESSED]"
+COUNTS_ONLY_KEY = "_counts_only"  # ledger.slack entry of the daily "no P1 finding" counts message
+
+
+def log_slack_skip(reason: str, message: str, *, environment: str | None = None, cluster: str | None = None,
+                   log_date: str | None = None, level: str = "warning", **extra) -> dict:
+    """One ``[SLACK_MESSAGE_SKIPPED] {json}`` log line saying why no Slack message is produced.
+
+    It is the counterpart of ``[SLACK_MESSAGE] {payload}``: every run of the Slack step logs exactly one of
+    the two, so a log-based alert can tell "nothing to send" from "the step did not run".
+    Returns the ``{"reason", "message", ...}`` dict stored in ``notifications.json`` (``slack.skipped``).
+    """
+    info = {"reason": reason, "message": message,
+            **{k: v for k, v in (("environment", environment), ("cluster", cluster), ("log_date", log_date)) if v},
+            **extra}
+    getattr(logger, level)("%s %s", SLACK_SKIP_TAG, json.dumps(info, ensure_ascii=False, default=str))
+    return {"reason": reason, "message": message, **extra}
+
+
+def log_slack_skip_for_config(config: dict, log_date: str | None, reason: str, message: str, **extra) -> dict:
+    """``log_slack_skip`` when only the run configuration is known (settings may be invalid)."""
+    try:
+        env = environment_name(config)
+    except ValueError:
+        env = str(config.get("environment") or "") or None
+    return log_slack_skip(reason, message, environment=env, cluster=str(config.get("cluster_name") or "") or None,
+                          log_date=log_date, **extra)
+
+
+def _skip(s: dict, log_date: str, reason: str, message: str, **extra) -> dict:
+    return log_slack_skip(reason, message, environment=s["environment"], cluster=s["cluster"], log_date=log_date,
+                          **extra)
+
+
+def slack_off_reason(s: dict) -> tuple[str, str]:
+    """(reason, message) for a Slack channel that is off for this run."""
+    jira_off = s["jira_mode"] == "off"
+    if s["not_configured"].get("slack"):
+        return "slack_not_configured", (f"Slack skipped (mode not set, defaulted channel not configured): "
+                                        f"{s['not_configured']['slack']}")
+    where = (f"notify_env_overrides.{s['environment']}.slack_mode=off" if "slack_mode" in s.get("overridden", [])
+             else "MONGODB_LOG_DIAG_SLACK_MODE=off")
+    if jira_off:
+        return "notifications_disabled", (f"Notifications are disabled ({where} and Jira mode off): the notification "
+                                          f"step does nothing")
+    return "slack_mode_off", f"Slack notifications are turned off ({where})"
+
+
+def _next_allowed(last: str, days: int) -> str | None:
+    try:
+        return (date.fromisoformat(last) + timedelta(days=days)).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
 # --------------------------------------------------------------------------- Slack
 def _esc(text: str) -> str:
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -961,8 +1204,14 @@ def _esc(text: str) -> str:
 
 def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_items: list[dict] | None = None) -> dict:
     env = s["environment"].upper()
-    title = f"[{env}] {len(items)} {'/'.join(s['slack_priorities'])} finding(s) — {s['cluster']} — {log_date}"
+    group = group_label(s)
+    scope = f"{group} / {s['cluster']}" if group else s["cluster"]
+    title = f"[{env}] {len(items)} {'/'.join(s['slack_priorities'])} finding(s) — {scope} — {log_date}"
     blocks = [{"type": "header", "text": {"type": "plain_text", "text": title[:150]}}]
+    if group:  # full project name/id even when the header is truncated
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
+                       f"Atlas project (group): *{_esc(group_label(s, with_id=True))}* · Cluster: "
+                       f"*{_esc(s['cluster'])}* · Environment: *{_esc(s['environment'])}*"[:2900]}]})
     if s["slack"]["mentions"]:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": " ".join(s["slack"]["mentions"])}})
     for item in items[: s["slack"]["max_findings"]]:
@@ -970,6 +1219,10 @@ def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_
         for label, key in (("Nodes", "nodes"), ("Impact", "impact"), ("Action", "action"), ("Confidence", "confidence")):
             if item.get(key):
                 lines.append(f"• {label}: {_esc(item[key][:400])}")
+        # Slow-query findings always show query targeting, storage and CPU (rule slow_query_metrics).
+        metrics = slow_query_metrics(item.get("evidence", ""))
+        for label, value in (metrics.items() if "Query targeting" in metrics else ()):
+            lines.append(f"• {label}: {_esc(value[:300])}")
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)[:2900]}})
     if len(items) > s["slack"]["max_findings"]:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
@@ -994,37 +1247,148 @@ def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_
     return payload
 
 
-def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_findings=None) -> dict:
+def finding_counts(findings: list[dict] | None) -> dict[str, int]:
+    return {p: sum(1 for f in findings or [] if f.get("priority") == p) for p in PRIORITIES}
+
+
+def slack_counts_payload(s: dict, log_date: str, links: dict, findings: list[dict] | None,
+                         sources: list[str] | None = None) -> dict:
+    """Daily message sent when no finding has a Slack priority: the finding count of each priority only.
+
+    No mention (nothing to act on in the channel) and no finding details."""
+    env = s["environment"].upper()
+    group = group_label(s)
+    scope = f"{group} / {s['cluster']}" if group else s["cluster"]
+    wanted = "/".join(s["slack_priorities"])
+    title = f"[{env}] No {wanted} finding — {scope} — {log_date}"
+    blocks = [{"type": "header", "text": {"type": "plain_text", "text": title[:150]}}]
+    if group:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
+                       f"Atlas project (group): *{_esc(group_label(s, with_id=True))}* · Cluster: "
+                       f"*{_esc(s['cluster'])}* · Environment: *{_esc(s['environment'])}*"[:2900]}]})
+    counts = finding_counts(findings)
+    total = sum(counts.values())
+    line = " · ".join(f"{p}: *{c}*" for p, c in counts.items())
+    text = f"*Findings by priority* ({total} in total): {line}"
+    if not sources:
+        text += "\nNo cluster summary or node report with a findings table was found for this day."
+    elif not total:
+        text += "\nNo finding reported for this day."
+    else:
+        text += f"\nNo {wanted} finding; details of the other priorities are in the cluster summary."
+    blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text[:2900]}})
+    refs = " · ".join(f"{k}: `{_esc(v)}`" for k, v in links.items() if v)
+    if refs:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": refs[:2900]}]})
+    payload = {"text": title, "blocks": blocks, "unfurl_links": False}
+    if s["slack"]["channel"]:
+        payload["channel"] = s["slack"]["channel"]
+    return payload
+
+
+def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_findings=None,
+           sources=None) -> dict:
+    """Slack step: one ``[SLACK_MESSAGE] {payload}`` or one ``[SLACK_MESSAGE_SKIPPED] {reason}`` log line.
+
+    - no finding at a Slack priority: a counts-only message (finding count of each priority), once per day;
+    - findings already sent (same day / ``SLACK_REPEAT_AFTER_DAYS``): logged with their fingerprint, last
+      sent date, next allowed date and the ledger to edit to send them again.
+    """
     mode = s["slack_mode"]
     book = ledger.setdefault("slack", {})
     out = {"mode": mode, "priorities": s["slack_priorities"], "candidates": len(items), "sent": False,
            "suppressed": [], "errors": []}
-    if mode == "off" or not items:
+    if mode == "off":
+        reason, message = slack_off_reason(s)
+        out["skipped"] = _skip(s, log_date, reason, message)
+        return out
+    ledger_uri = store.uri(ledger_key(layout, s))
+    if not items:
+        counts = finding_counts(all_findings)
+        out["counts"] = counts
+        last = (book.get(COUNTS_ONLY_KEY) or {}).get("last_sent")
+        payload = slack_counts_payload(s, log_date, links, all_findings, sources)
+        if last == log_date:
+            out["counts_only"] = True
+            out["suppressed"].append({"fingerprint": COUNTS_ONLY_KEY, "reason": "already_sent_for_day",
+                                      "last_sent": last})
+            out["skipped"] = _skip(
+                s, log_date, "counts_message_already_sent",
+                f"No {'/'.join(s['slack_priorities'])} finding: the finding-count message for {log_date} was "
+                f"already {'sent' if mode == 'send' else 'exported'} (ledger {ledger_uri}, slack.{COUNTS_ONLY_KEY}); "
+                f"remove that entry to send it again", level="info", counts=counts, ledger=ledger_uri)
+            out["_preview"], out["_preview_note"] = payload, (
+                "already sent earlier" if mode == "send" else "already exported earlier")
+            return out
+        if not _deliver(payload, out, s, log_date, store, layout, secrets, http):
+            return out
+        out["counts_only"] = True
+        book[COUNTS_ONLY_KEY] = {"last_sent": log_date, "mode": mode, "counts": counts}
         return out
     fresh = []
     repeat = s["slack"]["repeat_after_days"]
     for item in items:
         last = (book.get(item["fingerprint"]) or {}).get("last_sent")
+        entry = {"fingerprint": item["fingerprint"], "priority": item["priority"], "finding": item["finding"][:200],
+                 "last_sent": last}
         if last == log_date:
-            out["suppressed"].append({"fingerprint": item["fingerprint"], "reason": "already_sent_for_day"})
+            out["suppressed"].append({**entry, "reason": "already_sent_for_day"})
         elif last and repeat > 0 and _days(last, log_date) < repeat:
-            out["suppressed"].append({"fingerprint": item["fingerprint"], "reason": f"sent_within_{repeat}_days"})
+            out["suppressed"].append({**entry, "reason": f"sent_within_{repeat}_days",
+                                      "next_allowed": _next_allowed(last, repeat)})
         else:
             fresh.append(item)
     out["items"] = [i["fingerprint"] for i in fresh]
     other_items = [item for item in (all_findings or []) if item["priority"] not in s["slack_priorities"]]
+    if out["suppressed"]:
+        _log_suppressed(out["suppressed"], s, log_date, repeat, ledger_uri, nothing_sent=not fresh)
     if not fresh:  # already sent/exported earlier: still preview what the channel received
+        out["skipped"] = _skip(s, log_date, "already_sent", _suppressed_message(out["suppressed"], s, log_date,
+                                                                                repeat, ledger_uri),
+                               level="info", suppressed=out["suppressed"], ledger=ledger_uri)
         out["_preview"] = slack_payload(items, s, log_date, links, other_items)
         out["_preview_note"] = "already sent earlier" if mode == "send" else "already exported earlier"
         return out
     payload = slack_payload(fresh, s, log_date, links, other_items)
+    if not _deliver(payload, out, s, log_date, store, layout, secrets, http):
+        return out
+    for item in fresh:
+        book[item["fingerprint"]] = {"last_sent": log_date, "mode": mode, "finding": item["finding"][:200]}
+    return out
+
+
+def _suppressed_message(suppressed: list[dict], s: dict, log_date: str, repeat: int, ledger_uri: str) -> str:
+    same_day = sum(1 for e in suppressed if e["reason"] == "already_sent_for_day")
+    window = len(suppressed) - same_day
+    parts = []
+    if same_day:
+        parts.append(f"{same_day} finding(s) already sent for {log_date}")
+    if window:
+        nxt = min((e.get("next_allowed") or "" for e in suppressed if e.get("next_allowed")), default="")
+        parts.append(f"{window} finding(s) sent within the last {repeat} day(s) "
+                     f"(MONGODB_LOG_DIAG_SLACK_REPEAT_AFTER_DAYS={repeat}" + (f", next on {nxt}" if nxt else "") + ")")
+    return (f"Slack {'/'.join(s['slack_priorities'])} finding(s) not repeated: " + "; ".join(parts)
+            + f". Remove their fingerprints from the slack section of {ledger_uri} to send them again")
+
+
+def _log_suppressed(suppressed, s, log_date, repeat, ledger_uri, nothing_sent: bool) -> None:
+    """Per-finding detail of the de-duplication (also when the other findings are sent)."""
+    logger.info("%s %s", SLACK_SUPPRESSED_TAG, json.dumps({
+        "environment": s["environment"], "cluster": s["cluster"], "log_date": log_date,
+        "message_sent": not nothing_sent, "repeat_after_days": repeat, "ledger": ledger_uri,
+        "findings": suppressed}, ensure_ascii=False, default=str))
+
+
+def _deliver(payload, out, s, log_date, store, layout, secrets, http) -> bool:
+    """Log ``[SLACK_MESSAGE]`` then export (json) or post (send) the payload; False when the post failed."""
+    mode = s["slack_mode"]
     logger.info("[SLACK_MESSAGE] %s", json.dumps(payload, ensure_ascii=False))
     if mode == "json":
         out["file"] = store.put_text(layout.cluster_report(log_date, SLACK_EXPORT_FILE),
                                      json.dumps({"messages": [payload]}, indent=2), "application/json")
     else:
         http = http or _http
-        if secrets.get("slack_webhook_url"):
+        if secrets.get("slack_webhook_url"):  # webhook first (unchanged precedence), then bot token
             url = secrets["slack_webhook_url"]
             if not url.startswith("https://hooks.slack.com/"):
                 raise RuntimeError("slack_webhook_url must be an https://hooks.slack.com/ URL")
@@ -1032,22 +1396,35 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_
             status, resp = http("POST", url, {}, body, s["timeout"])
             ok = status == 200
         elif secrets.get("slack_bot_token"):
-            if not payload.get("channel"):
-                raise RuntimeError("MONGODB_LOG_DIAG_SLACK_CHANNEL is required with slack_bot_token")
+            token = secrets["slack_bot_token"]
+            if token.startswith(("http://", "https://")):
+                raise RuntimeError("slack_bot_token looks like a URL: store a webhook as slack_webhook_url")
+            body = dict(payload)  # sent only: never logged or stored (the channel may come from the secret)
+            if not body.get("channel") and secrets.get("slack_channel"):
+                body["channel"] = secrets["slack_channel"]  # MONGODB_LOG_DIAG_SLACK_CHANNEL wins when set
+                out["channel_source"] = "Slack secret"
+            if not body.get("channel"):
+                raise RuntimeError("MONGODB_LOG_DIAG_SLACK_CHANNEL (or channel in the Slack secret) is required "
+                                   "with slack_bot_token")
             status, resp = http("POST", "https://slack.com/api/chat.postMessage",
-                                {"Authorization": "Bearer " + secrets["slack_bot_token"]}, payload, s["timeout"])
+                                {"Authorization": "Bearer " + token}, body, s["timeout"])
             ok = status == 200 and isinstance(resp, dict) and resp.get("ok")
+            out["auth"] = "bot_token"
         else:
-            raise RuntimeError("SLACK_MODE=send needs slack_webhook_url or slack_bot_token in the notification secret")
+            raise RuntimeError("SLACK_MODE=send needs slack_webhook_url or slack_bot_token (token) in the Slack "
+                               "secret (SLACK_SECRET_ID) or the notification secret (NOTIFICATION_SECRET_ID)")
+        out.setdefault("auth", "webhook")
         if not ok:
             detail = resp.get("error") if isinstance(resp, dict) else str(resp)[:200]
-            out["errors"].append({"error": f"Slack post failed status={status} detail={detail}"})
-            return out
+            detail = redact_text(detail) if isinstance(detail, str) else detail
+            hint = SLACK_ERROR_HINTS.get(detail) if isinstance(detail, str) else None
+            error = f"Slack post failed status={status} detail={detail}" + (f" ({hint})" if hint else "")
+            out["errors"].append({"error": error})
+            out["skipped"] = _skip(s, log_date, "send_failed", f"Slack message built but not delivered: {error}")
+            return False
         out["sent"] = True
     out["_preview"] = payload
-    for item in fresh:
-        book[item["fingerprint"]] = {"last_sent": log_date, "mode": mode, "finding": item["finding"][:200]}
-    return out
+    return True
 
 
 def _days(a: str, b: str) -> int:
@@ -1058,14 +1435,31 @@ def _days(a: str, b: str) -> int:
 
 
 # --------------------------------------------------------------------------- entry point
+def _related(store, layout: Layout, log_date: str, result: dict, config: dict) -> None:
+    """Related documents section of the cluster summaries (cluster level only, always written)."""
+    if store is None:
+        from .providers import get_store
+        store = get_store(config)
+    from . import summary_links
+    try:  # list today's tickets and notification files (or why there are none) at the end of the summary
+        summary_links.update_related_documents(store, layout, log_date, result)
+    except Exception as exc:
+        logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+
+
 def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None = None) -> dict:
     """Generate the configured notifications for one day; returns (and stores) ``notifications.json``."""
     s = settings(config)
     if secrets is None and ("create" == s["jira_mode"] or "send" == s["slack_mode"]):
-        secrets = load_secrets(config)
+        secrets = load_secrets(config, jira=s["jira_mode"] == "create", slack=s["slack_mode"] == "send")
     secrets = secrets or {}
     _skip_without_credentials(s, secrets)
+    # The channel of the Slack secret is read only in _deliver(), at POST time: copying it into the
+    # settings would put a secret value in the logs, notifications.json and the printed results.
+    if s["jira_mode"] != "off" or s["slack_mode"] != "off":
+        resolve_group(s, config)
     result = {"environment": s["environment"], "cluster": s["cluster"], "log_date": log_date,
+              **({"group": group_label(s, with_id=True)} if group_label(s) else {}),
               "jira_mode": s["jira_mode"], "slack_mode": s["slack_mode"],
               "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     if s["not_configured"]:
@@ -1074,6 +1468,9 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
             logger.warning("Notification channel %s skipped (default mode, not configured): %s", channel, reason)
     if s["jira_mode"] == "off" and s["slack_mode"] == "off":
         result["status"] = "disabled"
+        reason, message = slack_off_reason(s)
+        result["slack"] = {"mode": "off", "skipped": _skip(s, log_date, reason, message)}
+        _related(store, Layout.from_config(config), log_date, result, config)
         return result
     from .providers import get_store
     layout = Layout.from_config(config)
@@ -1097,12 +1494,15 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
         try:
             args = (by(prios), s, log_date, links, ledger, store, layout, secrets, http)
             if name == "slack":
-                result[name] = func(*args, all_findings=findings)
+                result[name] = func(*args, all_findings=findings, sources=used)
             else:
                 result[name] = func(*args)
         except Exception as exc:
             logger.exception("Notification channel %s failed", name)
             result[name] = {"mode": s[f"{name}_mode"], "errors": [{"error": str(exc)[:500]}]}
+            if name == "slack":
+                result[name]["skipped"] = _skip(s, log_date, "error",
+                                                f"Slack step failed before sending: {str(exc)[:300]}")
         errors += result[name].get("errors") or []
     payloads = {name: result[name].pop("_preview", None) for name in ("jira", "slack")}
     preview_notes = {name: result[name].pop("_preview_note", None) for name in ("jira", "slack")}
@@ -1126,17 +1526,16 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
     result["status"] = "partial" if errors else "ok"
     result["uri"] = store.put_text(layout.cluster_report(log_date, RESULT_FILE), json.dumps(result, indent=2),
                                    "application/json")
-    from . import summary_links
-    if summary_links.enabled(config):
-        try:  # list today's tickets and notification files at the end of the cluster summary
-            summary_links.update_related_documents(store, layout, log_date, result)
-        except Exception as exc:
-            logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+    _related(store, layout, log_date, result, config)
     if s["preview_images"]:
         try:  # last section of the summary (after Related documents, which keeps it in place)
             previews.apply(store, layout, log_date)
         except Exception as exc:
             logger.warning("Notification previews section skipped error_type=%s", type(exc).__name__)
+    if config.get("_pdf_export_after_notify", True):  # stage=notify: the summaries changed, refresh the PDFs
+        from . import report_pdf_export
+        if report_pdf_export.enabled(config):
+            result["pdf_export"] = report_pdf_export.run_safely(config, log_date, store=store)
     logger.info("Notifications env=%s jira=%s created=%d existing=%d ignored=%d exported=%d slack=%s sent=%s "
                 "errors=%d", s["environment"], s["jira_mode"], len(result["jira"].get("created", [])),
                 len(result["jira"].get("existing", [])), len(result["jira"].get("ignored", [])),

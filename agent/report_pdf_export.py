@@ -1,0 +1,130 @@
+"""PDF copies of every Markdown report of one day (``report-pdf`` skill), on by default.
+
+Output: ``<prefix>/<day>/cluster/reports/pdf/`` — ONE flat directory with
+
+* ``cluster-summary.pdf``, ``cluster-summary.from-node-reports.pdf`` (``cluster/reports/*.md``);
+* ``report-<node>-<log>.pdf`` for each ``<node>/reports/<log>/report.md``;
+* ``manifest.json`` — PDF name, sha256, pages, links and images of each report.
+
+Unlike the Markdown files (cluster summaries two levels above the node reports), every PDF sits in the
+same directory, so links are rewritten for that location: ``../../<node>/reports/<log>/report.md#x`` in a
+summary becomes a link to ``report-<node>-<log>.pdf`` at destination ``x``, and the node report's link
+back to ``../../../cluster/reports/cluster-summary.md`` becomes ``cluster-summary.pdf``. Links to other
+files of ``cluster/reports`` (``notifications.json``, ``slack-messages.json``) become ``../<file>``.
+
+Runs last (after Related documents, notification previews), so the PDFs match the final Markdown. A PDF
+is re-rendered only when its Markdown (or the set of exported reports) changed. Disable with
+``MONGODB_LOG_DIAG_PDF_EXPORT=false``. Never fails the run: errors are logged and recorded in the
+returned dict.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+from .common import Layout, logger
+
+PDF_DIR = "pdf"
+MANIFEST = "manifest.json"
+CONTENT_TYPE = "application/pdf"
+
+
+def enabled(config: dict) -> bool:
+    value = config.get("pdf_export", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
+
+
+def _skill():
+    from . import skills
+    return skills.load_skill_module("report-pdf", "report_pdf")
+
+
+def pdf_key(layout: Layout, log_date: str, filename: str) -> str:
+    return layout.cluster_report(log_date, f"{PDF_DIR}/{filename}")
+
+
+def _day_paths(store, layout: Layout, log_date: str, pdf_dir: str, skill) -> list[str]:
+    day = layout.day(log_date) + "/"
+    rel = [k[len(day):] for k in store.list_keys(day) if k.startswith(day)]
+    return skill.report_paths(rel, pdf_dir)
+
+
+def run(config: dict, log_date: str, store=None, force: bool = False) -> dict:
+    """Export the day's reports; returns ``{"status", "written", "skipped", "failed", "dir"}``."""
+    if not enabled(config):
+        return {"status": "disabled"}
+    from .providers import get_store
+    layout = Layout.from_config(config)
+    store = store or get_store(config)
+    if not all(callable(getattr(store, m, None)) for m in ("list_keys", "upload", "exists", "get_text")):
+        return {"status": "unsupported_store", "reason": "the object store has no list_keys/upload"}
+    try:
+        skill = _skill()
+    except Exception as exc:
+        logger.warning("PDF export skipped: report-pdf skill not available (%s)", type(exc).__name__)
+        return {"status": "unavailable", "reason": f"report-pdf skill not loadable: {type(exc).__name__}"}
+    if not skill.available():
+        logger.warning("PDF export skipped: %s", skill.unavailable_reason())
+        return {"status": "unavailable", "reason": skill.unavailable_reason()}
+    pdf_dir = f"cluster/reports/{PDF_DIR}"
+    day = layout.day(log_date)
+    paths = _day_paths(store, layout, log_date, pdf_dir, skill)
+    out = {"status": "ok", "dir": store.uri(pdf_key(layout, log_date, "")), "written": [], "skipped": [],
+           "failed": []}
+    if not paths:
+        return {**out, "status": "no_reports"}
+    names = skill.pdf_names(paths)
+    mkey = pdf_key(layout, log_date, MANIFEST)
+    try:
+        previous = json.loads(store.get_text(mkey)) if store.exists(mkey) else {}
+    except (TypeError, ValueError):
+        previous = {}
+    files = {}
+    with tempfile.TemporaryDirectory(prefix="report-pdf-") as tmp:
+        for path in paths:
+            key = f"{day}/{path}"
+            target = pdf_key(layout, log_date, names[path])
+            try:
+                text = store.get_text(key)
+            except Exception as exc:
+                out["failed"].append({"report": path, "error": f"read: {type(exc).__name__}"})
+                continue
+            digest = skill.digest(text, names)
+            prev = (previous.get("files") or {}).get(path) or {}
+            if not force and prev.get("sha256") == digest and store.exists(target):
+                files[path] = prev
+                out["skipped"].append(names[path])
+                continue
+            local = Path(tmp) / names[path]
+            try:
+                info = skill.markdown_to_pdf(
+                    text, local, subtitle=skill.subtitle_for(path, log_date, config.get("cluster_name")),
+                    source_name=path, link_resolver=lambda href, p=path: skill.resolve_link(href, p, names, pdf_dir))
+                store.upload(str(local), target, CONTENT_TYPE, {"source": path, "sha256": digest})
+                files[path] = {"pdf": names[path], "sha256": digest, **info}
+                out["written"].append(names[path])
+            except Exception as exc:  # one bad report never blocks the others
+                logger.warning("PDF export failed report=%s error_type=%s", path, type(exc).__name__)
+                out["failed"].append({"report": path, "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+    manifest = {"renderer_version": skill.RENDERER_VERSION, "log_date": log_date, "files": files,
+                "failed": out["failed"]}
+    if out["written"] or out["failed"] or manifest.get("files") != previous.get("files"):
+        store.put_text(mkey, json.dumps(manifest, indent=2), "application/json")
+    out["manifest"] = store.uri(mkey)
+    if out["failed"]:
+        out["status"] = "partial"
+    logger.info("PDF export %s: %d written, %d unchanged, %d failed -> %s", log_date, len(out["written"]),
+                len(out["skipped"]), len(out["failed"]), out["dir"])
+    return out
+
+
+def run_safely(config: dict, log_date: str, store=None) -> dict | None:
+    """``run`` for the end of a pipeline stage: never raises."""
+    try:
+        return run(config, log_date, store=store)
+    except Exception as exc:
+        logger.warning("PDF export skipped error_type=%s", type(exc).__name__)
+        return {"status": "failed", "error": f"{type(exc).__name__}: {str(exc)[:300]}"}

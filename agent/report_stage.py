@@ -433,9 +433,12 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
                 "comparisons": diffs}
     # Deterministic priorities, evaluated on the FULL extract before any size reduction.
     decisions = priority_rules.evaluate(current, rules, diffs, findings, analysis)
-    logger.info("Priority rules node=%s version=%s slow=%d auth=%s contention=%d high_usage=%s", host_dir,
+    logger.info("Priority rules node=%s version=%s slow=%d auth=%s storage_stats_timeouts=%s contention=%d "
+                "high_usage=%s", host_dir,
                 decisions.get("rules_version"), len(decisions["slow_operations"]),
                 [(a["type"], a["count"], a["priority"] or a["placement"]) for a in decisions["auth_failures"]],
+                [(a["type"], a["count"], a["priority"] or a["placement"])
+                 for a in decisions.get("storage_stats_timeouts", [])],
                 len(decisions["hot_document_contention"]),
                 [(d["resource"], d["priority"]) for d in decisions.get("high_resource_usage", [])])
 
@@ -994,29 +997,51 @@ def _notification_instructions(config: dict, store=None) -> str:
 def _run_notifications(config: dict, log_date: str, store) -> dict | None:
     """P0 -> Jira / P1 -> Slack after the cluster reports exist. Never fails the report stage."""
     from . import notifications
-    if not notifications.enabled(config) or not config.get("notify_after_report", True):
+    if not notifications.enabled(config):
+        notifications.log_slack_skip_for_config(
+            config, log_date, "notifications_disabled",
+            "Notifications are disabled (MONGODB_LOG_DIAG_JIRA_MODE=off and MONGODB_LOG_DIAG_SLACK_MODE=off): "
+            "the notification step is not run")
+        return None
+    if not config.get("notify_after_report", True):
+        notifications.log_slack_skip_for_config(
+            config, log_date, "notify_after_report_off",
+            "MONGODB_LOG_DIAG_NOTIFY_AFTER_REPORT=false: notifications are not run after the report; "
+            "run the notify stage (stage=notify) to send them")
         return None
     try:
-        result = notifications.run(config, log_date, store=store)
+        # The report stage exports the PDFs itself, once, after Related documents (last write of the day).
+        result = notifications.run({**config, "_pdf_export_after_notify": False}, log_date, store=store)
     except Exception as exc:
         logger.exception("Notifications failed")
+        notifications.log_slack_skip_for_config(config, log_date, "notifications_failed",
+                                                f"Notification step failed: {str(exc)[:300]}")
         return {"status": "failed", "error": str(exc)[:500]}
     return {k: result.get(k) for k in ("status", "environment", "jira_mode", "slack_mode", "uri")}
 
 
 def _refresh_related(config: dict, store, layout, log_date: str, notified: dict | None = None) -> None:
-    """(Re)write the Related documents section of the stored cluster summaries.
+    """(Re)write the Related documents section of the stored cluster summaries (never the node reports).
 
-    Runs on every report run that has a cluster summary, whether or not notifications ran, are
-    turned off or failed: the section always lists the node reports and says why there is no ticket.
+    Always runs when the day has a cluster summary, whatever the notification settings or result and
+    whatever ``CLUSTER_SUMMARY_LINKS`` (which only controls the small numbered links in the text): the
+    section lists the node reports and the notification files, or says why there is none.
     Idempotent (a summary is rewritten only when the section changes)."""
-    if not summary_links.enabled(config):
-        return
     try:
         failed = notified if (notified or {}).get("status") == "failed" else None
         summary_links.update_related_documents(store, layout, log_date, failed)
     except Exception as exc:
         logger.warning("Related documents section skipped error_type=%s", type(exc).__name__)
+
+
+def _export_pdf(config: dict, store, log_date: str, manifest: dict | None = None) -> None:
+    """PDF copies of the day's reports under cluster/reports/pdf/ (MONGODB_LOG_DIAG_PDF_EXPORT, default on)."""
+    from . import report_pdf_export
+    if not report_pdf_export.enabled(config):
+        return
+    result = report_pdf_export.run_safely(config, log_date, store=store)
+    if isinstance(manifest, dict) and result:
+        manifest["pdf_export"] = {k: v for k, v in result.items() if k != "skipped"}
 
 
 def _cluster_summary_source(config: dict) -> str:
@@ -1032,7 +1057,8 @@ def _priority_context(results, rules: dict | None) -> tuple[dict | None, str, st
     if not rules:
         return None, "", ""
     merged = priority_rules.merge_decisions([r.get("priority_decisions") for r in results], rules)
-    if not (merged["slow_operations"] or merged["auth_failures"] or merged["hot_document_contention"]
+    if not (merged["slow_operations"] or merged["auth_failures"] or merged.get("storage_stats_timeouts")
+            or merged["hot_document_contention"]
             or merged["high_resource_usage"]):
         return None, "", ""
     return (merged, "\n\n" + priority_rules.render_prompt(rules),
@@ -1276,16 +1302,13 @@ def _record_summary_inputs(store, layout, log_date: str, name: str, inputs: dict
     store.put_text(key, json.dumps(data, indent=2, sort_keys=True), "application/json")
 
 
-def _notifications_missing(store, layout, log_date: str) -> bool:
-    """No notifications.json for the day, or the last notification run failed."""
-    from .notifications import RESULT_FILE
-    key = layout.cluster_report(log_date, RESULT_FILE)
-    if not store.exists(key):
-        return True
-    try:
-        return (json.loads(store.get_text(key)) or {}).get("status") == "failed"
-    except (TypeError, ValueError):
-        return True
+def _notifications_missing(config: dict, store, layout, log_date: str) -> bool:
+    """No up-to-date notifications.json for the day (missing, failed, or made with other settings)."""
+    from . import notifications
+    reason = notifications.needs_run(config, store, layout, log_date)
+    if reason:
+        logger.info("Notifications to (re)run for %s: %s", log_date, reason)
+    return bool(reason)
 
 
 def _node_failure(store, layout, log_date, host, name, error, config, failed) -> dict | None:
@@ -1434,10 +1457,10 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             logger.warning("Node-report cluster summary failed error_type=%s", type(exc).__name__)
     generated = bool(regenerated or cluster_uri or node_reports_uri)
     manifest_key = layout.cluster_report(log_date, "manifest.json")
-    # Kept summaries whose notification step is missing (or failed last time) are notified now.
+    # Kept summaries whose notification result is missing, failed or out of date are notified now.
     from . import notifications as _notifications
     notify_missing = (not generated and bool(kept_summaries) and _notifications.enabled(config)
-                      and config.get("notify_after_report", True) and _notifications_missing(store, layout, log_date))
+                      and config.get("notify_after_report", True) and _notifications_missing(config, store, layout, log_date))
     if not generated and results and store.exists(manifest_key) and not notify_missing:
         # Nothing regenerated: keep the stored manifest and notifications; only refresh Related documents.
         try:
@@ -1446,6 +1469,13 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             manifest = None
         if isinstance(manifest, dict):
             _refresh_related(config, store, layout, log_date)
+            _export_pdf(config, store, log_date, manifest)
+            if _notifications.enabled(config):
+                _notifications.log_slack_skip_for_config(
+                    config, log_date, "notifications_already_done",
+                    "Reports and notifications already present for this day: nothing regenerated, notifications "
+                    "not re-run (stage=notify or --force-report to run them again; the ledger still prevents "
+                    "re-sending the same finding)", level="info")
             logger.info("Reports already present for %s: nothing regenerated (use --force-report or "
                         "MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false)", log_date)
             return {**manifest, "status": "skipped_existing",
@@ -1474,9 +1504,13 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
     notified = None
+    if not (cluster_uri or node_reports_uri) and _notifications.enabled(config):
+        _notifications.log_slack_skip_for_config(
+            config, log_date, "no_cluster_summary",
+            "No cluster summary was generated for this day (disabled or failed): notifications are not run")
     if (cluster_uri or node_reports_uri) and (generated or notify_missing):
         if notify_missing:
-            logger.info("Notifications missing or failed for %s: running them on the kept cluster summary", log_date)
+            logger.info("Notifications missing, failed or out of date for %s: running them on the kept cluster summary", log_date)
         notified = _run_notifications(config, log_date, store)
         if notified is not None:
             manifest["notifications"] = notified
@@ -1484,6 +1518,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                            json.dumps(manifest, indent=2), "application/json")
     if cluster_uri or node_reports_uri:  # after notifications, so the tickets of the day are listed (or why not)
         _refresh_related(config, store, layout, log_date, notified)
+    _export_pdf(config, store, log_date, manifest)
     if summary_only and not (cluster_uri or node_reports_uri):
         raise RuntimeError("Cluster summary generation disabled or failed")
     if not results:
