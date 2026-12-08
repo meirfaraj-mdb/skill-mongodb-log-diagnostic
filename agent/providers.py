@@ -90,6 +90,7 @@ _ENV_FIELDS.update({
     "query_shape_split_to_nodes": "QUERY_SHAPE_SPLIT_TO_NODES",
     "cluster_summary_source": "CLUSTER_SUMMARY_SOURCE",
     "cluster_summary_links": "CLUSTER_SUMMARY_LINKS",
+    "cluster_summary_require_exec_summary": "CLUSTER_SUMMARY_REQUIRE_EXEC_SUMMARY",
     "pdf_export": "PDF_EXPORT",
 })
 # Per-environment notifications (agent/notifications.py). Tokens/webhooks are NOT here: they live in the
@@ -115,7 +116,7 @@ _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled
                 "metrics_graphs_enabled", "resource_investigation_enabled", "advisor_appendix_enabled",
                 "concurrency_findings_enabled", "concurrency_graphs_enabled",
                 "query_stats_skip_existing", "metrics_skip_existing", "report_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
-                "cluster_summary_links", "notify_preview_images", "pdf_export",
+                "cluster_summary_links", "cluster_summary_require_exec_summary", "notify_preview_images", "pdf_export",
                 "jira_comment_on_existing", "anthropic_stream", "vertex_stream",
                 "prompt_cache", "llm_batch", "llm_batch_fallback_sync"}
 _JSON_FIELDS = {"observability_sources": dict, "atlas_process_ids": dict, "ops_manager_host_ids": dict,
