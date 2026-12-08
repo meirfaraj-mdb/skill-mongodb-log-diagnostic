@@ -174,13 +174,11 @@ class AdkStageTracking(DiagBase):
         handler.run_pipeline = run_pipeline
         runtime = types.ModuleType("google_adk_agent.runtime")
         runtime.configure_gcp_runtime = lambda: None
-        tls = types.ModuleType("google_adk_agent.tls_diagnostics")
-        tls.log_gateway_tls_trust = lambda: None
         agents = types.ModuleType("google.adk.agents")
         agents.LlmAgent = lambda **kwargs: kwargs
         self.modules = patch.dict(sys.modules, {
             "agent.handler": handler, "google_adk_agent.runtime": runtime,
-            "google_adk_agent.tls_diagnostics": tls, "google": types.ModuleType("google"),
+            "google": types.ModuleType("google"),
             "google.adk": types.ModuleType("google.adk"), "google.adk.agents": agents})
         self.modules.start()
         self.env = patch.dict(os.environ, {"MONGODB_LOG_DIAG_ADK_MODEL": "gemini-2.5-flash",

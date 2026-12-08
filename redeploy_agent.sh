@@ -1,8 +1,7 @@
 #!/bin/sh
 # Run from the repository root. Update an EXISTING Agent Engine that is bound to an egress gateway.
 # Packages the same source layout as redeploy_agent_no_gateway.sh (ADK entry point + bundled agent/
-# and skills/ under _shared/) and passes the gateway CA fingerprint to the startup TLS diagnostic.
-# This does not modify the runtime CA trust store.
+# and skills/ under _shared/).
 set -eu
 : "${PROJECT:?Set PROJECT}"
 : "${REGION:?Set REGION}"
@@ -15,14 +14,22 @@ set -eu
 for tool in "$ADK_BIN" python3 gcloud curl; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing command: $tool" >&2; exit 1; }
 done
-[ -f "$ENV_FILE" ] && [ -f "$AGENT_DIR/agent.py" ] && [ -f "$AGENT_DIR/tls_diagnostics.py" ] \
+[ -f "$ENV_FILE" ] && [ -f "$AGENT_DIR/agent.py" ] \
   && [ -f "$AGENT_DIR/requirements.txt" ] && [ -d agent ] && [ -d skills ] || {
-  echo 'Run from repository root with env file, ADK package (agent.py, tls_diagnostics.py, requirements.txt), agent/, and skills/.' >&2
+  echo 'Run from repository root with env file, ADK package (agent.py, requirements.txt), agent/, and skills/.' >&2
   exit 1
 }
-for legacy in "$AGENT_DIR/gateway-root.pem" "$AGENT_DIR/_gateway_root_generated.py" "$AGENT_DIR/tls_bootstrap.py"; do
-  [ ! -e "$legacy" ] || { echo "Remove obsolete bootstrap file: $legacy" >&2; exit 1; }
-done
+# google-cloud-aiplatform 2.x broke the gateway engine (the run stopped after "Trend alerts" and the
+# container shut down without the cluster summary); 1.x works. Refuse to deploy with the 2.x SDK.
+ADK_PY=$(sed -n '1s/^#![[:space:]]*//p' "$(command -v "$ADK_BIN")" 2>/dev/null | cut -d' ' -f1 || true)
+case "$(basename "${ADK_PY:-x}")" in python*) [ -x "$ADK_PY" ] || ADK_PY=python3 ;; *) ADK_PY=python3 ;; esac
+AIPLATFORM_VERSION=$("$ADK_PY" -c 'from importlib.metadata import version; print(version("google-cloud-aiplatform"))' 2>/dev/null || true)
+case "$AIPLATFORM_VERSION" in
+  1.*) echo "google-cloud-aiplatform $AIPLATFORM_VERSION (1.x) for $ADK_BIN" ;;
+  "") echo "Warning: google-cloud-aiplatform not found for $ADK_PY; deploy with the 1.x SDK (see $AGENT_DIR/requirements.txt)" >&2 ;;
+  *) echo "google-cloud-aiplatform $AIPLATFORM_VERSION found for $ADK_BIN; this agent needs 1.x:" >&2
+     echo "  pip install 'google-cloud-aiplatform[agent_engines]>=1.148.1,<2'" >&2; exit 1 ;;
+esac
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/mongodb-gateway.XXXXXXXX")
 chmod 700 "$TMP_ROOT"
 trap 'rm -rf "$TMP_ROOT"' 0
@@ -40,34 +47,6 @@ with open(sys.argv[1]) as f:
 if not engine.get('spec', {}).get('deploymentSpec', {}).get('agentGatewayConfig'):
     raise SystemExit('Target engine has no gateway binding. Use redeploy_agent_no_gateway.sh for this engine ID.')
 CHECK_ENGINE
-
-# Read only the public gateway certificate from the control plane. Require a
-# single root so a rotation/overlap cannot silently select the wrong one.
-if ! gcloud network-services agent-gateways describe "$GATEWAY" \
-  "--project=$PROJECT" "--location=$REGION" --format=json > "$TMP_ROOT/gateway.json"; then
-  echo 'Unable to read gateway certificate; deployment cancelled' >&2; exit 1
-fi
-FINGERPRINT=$(python3 - "$TMP_ROOT/gateway.json" <<'PY'
-import hashlib, json, ssl, sys
-with open(sys.argv[1], encoding='utf-8') as f:
-    gateway = json.load(f)
-roots = gateway.get('agentGatewayCard', {}).get('rootCertificates', [])
-if len(roots) != 1:
-    raise SystemExit('Expected exactly one gateway root certificate; deployment cancelled')
-try:
-    der = ssl.PEM_cert_to_DER_cert(roots[0])
-except (ValueError, ssl.SSLError) as exc:
-    raise SystemExit(f'Invalid gateway certificate: {type(exc).__name__}') from exc
-print(hashlib.sha256(der).hexdigest().upper())
-PY
-)
-# Optional independent pin prevents silently accepting a rotated/different CA.
-if [ -n "${APPROVED_GATEWAY_CA_SHA256:-}" ]; then
-  APPROVED=$(printf '%s' "$APPROVED_GATEWAY_CA_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')
-  if [ "$APPROVED" != "$FINGERPRINT" ]; then
-    echo 'Gateway CA fingerprint does not match the independently approved value' >&2; exit 1
-  fi
-fi
 
 # One source package for ADK 1.x; staging avoids the agent.py/agent-directory collision and bundles
 # the shared pipeline (agent/) and skills/ that the tools import at run time.
@@ -104,34 +83,17 @@ bootstrap = '\n# Generated staging-only import path for bundled shared packages.
 lines.insert(line, bootstrap)
 entry.write_text(''.join(lines), encoding='utf-8')
 ast.parse(entry.read_text(encoding='utf-8'))
-for required in ('__init__.py', 'agent.py', 'tls_diagnostics.py', 'requirements.txt', '_shared/agent/handler.py',
+for required in ('__init__.py', 'agent.py', 'requirements.txt', '_shared/agent/handler.py',
                  '_shared/skills/mongodb-log-diagnostic/SKILL.md'):
     if not (target / required).is_file():
         raise SystemExit(f'Missing staged file: {required}')
 print('Staged ADK entry point, shared agent package, and skills.')
 STAGE_SOURCE
 
-# ADK reads --env_file at deploy time. Do not alter the user's original env file.
-# These paths select the image's system CA bundle; they do not install a missing CA.
-python3 - "$ENV_FILE" "$TMP_ROOT/deploy.env" "$FINGERPRINT" <<'ENV_GENERATOR'
-import pathlib, re, sys
-source, target = map(pathlib.Path, sys.argv[1:3])
-lines = source.read_text(encoding='utf-8').splitlines()
-settings = {
-    'MONGODB_LOG_DIAG_GATEWAY_CA_SHA256': sys.argv[3],
-    'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt',
-    'REQUESTS_CA_BUNDLE': '/etc/ssl/certs/ca-certificates.crt',
-}
-pattern = re.compile(r'^\s*(?:export\s+)?(' + '|'.join(settings) + r')\s*=')
-clean = [line for line in lines if not pattern.match(line)]
-target.write_text('\n'.join(clean + [f'{key}={value}' for key, value in settings.items()]) + '\n', encoding='utf-8')
-target.chmod(0o600)
-ENV_GENERATOR
-printf 'Deploying with gateway CA fingerprint %s (diagnostic only; no CA installed)\n' "$FINGERPRINT"
 "$ADK_BIN" deploy agent_engine \
   "--project=$PROJECT" "--region=$REGION" "--agent_engine_id=$ENGINE_ID" \
   "--display_name=$DISPLAY_NAME" \
-  "--env_file=$TMP_ROOT/deploy.env" \
+  "--env_file=$ENV_FILE" \
   "--requirements_file=$STAGED_AGENT/requirements.txt" \
   "$STAGED_AGENT"
-echo 'Redeployed the gateway engine. Invoke a session and inspect the startup TLS diagnostic.'
+echo 'Redeployed the gateway engine. Invoke a minimal session and inspect runtime logs.'

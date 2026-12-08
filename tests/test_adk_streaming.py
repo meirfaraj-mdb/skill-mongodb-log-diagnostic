@@ -43,13 +43,11 @@ class StreamingAgentTests(unittest.TestCase):
         agent_pkg.__path__ = []
         runtime = types.ModuleType("google_adk_agent.runtime")
         runtime.configure_gcp_runtime = lambda: None
-        tls = types.ModuleType("google_adk_agent.tls_diagnostics")
-        tls.log_gateway_tls_trust = lambda: None
         agents = types.ModuleType("google.adk.agents")
         agents.LlmAgent = lambda **kwargs: kwargs
         self.modules = patch.dict(sys.modules, {
             "agent": agent_pkg, "agent.handler": handler,
-            "google_adk_agent.runtime": runtime, "google_adk_agent.tls_diagnostics": tls,
+            "google_adk_agent.runtime": runtime,
             "google": types.ModuleType("google"), "google.adk": types.ModuleType("google.adk"),
             "google.adk.agents": agents})
         self.modules.start()
