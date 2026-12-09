@@ -149,6 +149,7 @@ def _has_day_data(config: dict, log_date: str) -> bool:
 
 
 def run_pipeline(event: dict, config: dict | None = None) -> dict:
+    skills.log_inventory()  # once per process (CLI, workflow, Lambda); ADK logs it at worker start
     config = config or _config()
     if _all_clusters_mode(config):
         # Each cluster then re-enters here with its own non-empty cluster_name and prefix.

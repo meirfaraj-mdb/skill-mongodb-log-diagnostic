@@ -100,8 +100,9 @@ def _optional_skill_texts(*rels: str) -> list[str]:
     for rel in rels:
         try:
             out.append(f"=== {rel} ===\n" + _read_skill_text(rel))
-        except OSError:
-            logger.info("Skill reference %s not found; not added to the system prompt", rel)
+        except OSError as exc:
+            logger.warning("Skill reference %s not readable (%s); not added to the system prompt",
+                           rel, type(exc).__name__)
     return out
 
 

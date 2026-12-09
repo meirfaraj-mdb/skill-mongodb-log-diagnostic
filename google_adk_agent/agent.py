@@ -35,6 +35,11 @@ def _diag():
 # Once per uvicorn worker process: pid, limits, and what a previous (dead) worker was doing.
 if _diag() is not None:
     _diag().log_worker_start("adk")
+try:  # once per worker: which bundled skills are present (a warning per missing file)
+    from agent import skills as _skills
+    _skills.log_inventory()
+except Exception:  # noqa: BLE001 - the inventory must never break the agent
+    logger.warning("Skills inventory unavailable", exc_info=True)
 
 
 def _split_cluster_summary() -> bool:

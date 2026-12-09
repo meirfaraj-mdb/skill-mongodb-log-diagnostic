@@ -74,9 +74,21 @@ bootstrap = '\n# Generated staging-only import path for bundled shared packages.
 lines.insert(line, bootstrap)
 entry.write_text(''.join(lines), encoding='utf-8')
 ast.parse(entry.read_text())
-for required in ('__init__.py', 'agent.py', 'requirements.txt', '_shared/agent/handler.py'):
+for required in ('__init__.py', 'agent.py', 'requirements.txt', '_shared/agent/handler.py',
+                 '_shared/agent/skills.py'):
     if not (target / required).is_file():
         raise SystemExit(f'Missing staged file: {required}')
+# Every file the pipeline reads from the bundled skills (agent/skills.py EXPECTED_SKILL_FILES).
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location('_staged_skills', target / '_shared' / 'agent' / 'skills.py')
+_skills = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_skills)
+_missing = _skills.inventory(target / '_shared' / 'skills')['missing']
+if _missing:
+    for _item in _missing:
+        print(f"Missing staged skill file: {_item['file']} ({_item['effect']})", file=sys.stderr)
+    raise SystemExit(f'{len(_missing)} skill file(s) missing from skills/: deployment cancelled')
+print(f"Staged skills: {', '.join(_skills.EXPECTED_SKILL_FILES)}")
 print('Staged ADK entry point, shared agent package, and skills.')
 STAGE_SOURCE
 # Do not read the default gateway config from the source package.

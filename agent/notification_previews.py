@@ -69,7 +69,9 @@ def section(store, layout: Layout, log_date: str) -> str:
         return ""
     try:
         return _skill().section_markdown(previews)
-    except Exception:  # noqa: BLE001 - keep the reasons visible even without the skill
+    except Exception as exc:  # noqa: BLE001 - keep the reasons visible even without the skill
+        logger.warning("Notification previews section without the skill (reasons only) error_type=%s error=%s",
+                       type(exc).__name__, str(exc)[:200])
         return _fallback_section(previews)
 
 
@@ -101,6 +103,10 @@ def render(store, layout: Layout, log_date: str, s: dict, result: dict, payloads
         missing = None if skill._matplotlib_ok() else "matplotlib is not installed in this runtime (pip install matplotlib)"
     except Exception as exc:  # noqa: BLE001
         skill, missing = None, f"notification-preview skill not found ({type(exc).__name__}); deploy skills/notification-preview"
+        logger.warning("Notification previews: notification-preview skill not loadable error_type=%s error=%s",
+                       type(exc).__name__, str(exc)[:200])
+    if missing and skill is not None:
+        logger.warning("Notification previews not rendered: %s", missing)
     with tempfile.TemporaryDirectory(prefix="mldiag-preview-") as tmp:
         for channel in ("slack", "jira"):
             if not active[channel]:
