@@ -237,7 +237,7 @@ If skill files are missing, the script offers to restore all five skills. Restor
 | `macos-local-aws-atlas-test.sh`          | `--mode atlas`, storage `s3`, provider `bedrock`                                                       |
 | `macos-local-atlas-vertex-test.sh`       | `--mode atlas`, provider `vertex` (any storage)                                                        |
 | `macos-local-gcp-test.sh`                | `--mode bucket`, storage `local` or `gcs`, provider `vertex` or `none`                                 |
-| `macos-deploy-vertex-existing-bucket.sh` | Deployment, not a local test. See `README-deploy.md`                                                   |
+| `macos-deploy-vertex-existing-bucket.sh` | Deployment, not a local test. See `redeploy_agent.sh` / `redeploy_agent_no_gateway.sh`                 |
 | `restore-vendored-skills.sh`             | `--restore-skills`                                                                                     |
 | `local-atlas-storage.sh`                 | inlined                                                                                                |
 | `secret.*.example.json` (mixed settings) | The pipeline accepts keys-only secrets. Use `../secret.example.json` and `MONGODB_LOG_DIAG_*` env vars |

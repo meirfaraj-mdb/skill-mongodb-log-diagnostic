@@ -14,6 +14,17 @@ done
 [ -f "$ENV_FILE" ] && [ -d "$AGENT_DIR" ] && [ -d agent ] && [ -d skills ] || {
   echo 'Run from repository root with env file, ADK package, agent/, and skills/.' >&2; exit 1;
 }
+# google-cloud-aiplatform 2.x broke the gateway engine (the run stopped after "Trend alerts" and the
+# container shut down without the cluster summary); 1.x works. Refuse to deploy with the 2.x SDK.
+ADK_PY=$(sed -n '1s/^#![[:space:]]*//p' "$(command -v "$ADK_BIN")" 2>/dev/null | cut -d' ' -f1 || true)
+case "$(basename "${ADK_PY:-x}")" in python*) [ -x "$ADK_PY" ] || ADK_PY=python3 ;; *) ADK_PY=python3 ;; esac
+AIPLATFORM_VERSION=$("$ADK_PY" -c 'from importlib.metadata import version; print(version("google-cloud-aiplatform"))' 2>/dev/null || true)
+case "$AIPLATFORM_VERSION" in
+  1.*) echo "google-cloud-aiplatform $AIPLATFORM_VERSION (1.x) for $ADK_BIN" ;;
+  "") echo "Warning: google-cloud-aiplatform not found for $ADK_PY; deploy with the 1.x SDK (see $AGENT_DIR/requirements.txt)" >&2 ;;
+  *) echo "google-cloud-aiplatform $AIPLATFORM_VERSION found for $ADK_BIN; this agent needs 1.x:" >&2
+     echo "  pip install 'google-cloud-aiplatform[agent_engines]>=1.148.1,<2'" >&2; exit 1 ;;
+esac
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/mongodb-no-gateway.XXXXXXXX")
 trap 'rm -rf "$TMP_ROOT"' 0
 trap 'exit 130' INT
@@ -63,31 +74,29 @@ bootstrap = '\n# Generated staging-only import path for bundled shared packages.
 lines.insert(line, bootstrap)
 entry.write_text(''.join(lines), encoding='utf-8')
 ast.parse(entry.read_text())
-for required in ('__init__.py', 'agent.py', 'requirements.txt', '_shared/agent/handler.py'):
+for required in ('__init__.py', 'agent.py', 'requirements.txt', '_shared/agent/handler.py',
+                 '_shared/agent/skills.py'):
     if not (target / required).is_file():
         raise SystemExit(f'Missing staged file: {required}')
-print('Staged ADK entry point, shared agent package, and skills (no PEM bootstrap).')
+# Every file the pipeline reads from the bundled skills (agent/skills.py EXPECTED_SKILL_FILES).
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location('_staged_skills', target / '_shared' / 'agent' / 'skills.py')
+_skills = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_skills)
+_missing = _skills.inventory(target / '_shared' / 'skills')['missing']
+if _missing:
+    for _item in _missing:
+        print(f"Missing staged skill file: {_item['file']} ({_item['effect']})", file=sys.stderr)
+    raise SystemExit(f'{len(_missing)} skill file(s) missing from skills/: deployment cancelled')
+print(f"Staged skills: {', '.join(_skills.EXPECTED_SKILL_FILES)}")
+print('Staged ADK entry point, shared agent package, and skills.')
 STAGE_SOURCE
-# Fail clearly if an obsolete CA bootstrap still requires packaged certificates.
-if [ -f "$STAGED_AGENT/tls_bootstrap.py" ]; then
-  echo 'Remove the obsolete custom TLS bootstrap from the source before no-gateway deployment.' >&2
-  exit 1
-fi
 # Do not read the default gateway config from the source package.
 printf '{}\n' > "$TMP_ROOT/no-gateway.json"
-# Keep the original env file unchanged; strip only our gateway diagnostic setting.
-python3 - "$ENV_FILE" "$TMP_ROOT/deploy.env" <<'ENV_COPY'
-import pathlib, re, sys
-src, dst = map(pathlib.Path, sys.argv[1:])
-lines = src.read_text().splitlines()
-pattern = re.compile(r'^\s*(?:export\s+)?MONGODB_LOG_DIAG_GATEWAY_CA_SHA256\s*=')
-dst.write_text('\n'.join(line for line in lines if not pattern.match(line))+'\n')
-dst.chmod(0o600)
-ENV_COPY
 "$ADK_BIN" deploy agent_engine \
   "--project=$PROJECT" "--region=$REGION" "--agent_engine_id=$ENGINE_ID" \
   "--display_name=$DISPLAY_NAME" \
-  "--env_file=$TMP_ROOT/deploy.env" \
+  "--env_file=$ENV_FILE" \
   "--requirements_file=$STAGED_AGENT/requirements.txt" \
   "--agent_engine_config_file=$TMP_ROOT/no-gateway.json" \
   "$STAGED_AGENT"

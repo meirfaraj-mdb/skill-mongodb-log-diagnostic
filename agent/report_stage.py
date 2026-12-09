@@ -100,8 +100,9 @@ def _optional_skill_texts(*rels: str) -> list[str]:
     for rel in rels:
         try:
             out.append(f"=== {rel} ===\n" + _read_skill_text(rel))
-        except OSError:
-            logger.info("Skill reference %s not found; not added to the system prompt", rel)
+        except OSError as exc:
+            logger.warning("Skill reference %s not readable (%s); not added to the system prompt",
+                           rel, type(exc).__name__)
     return out
 
 
@@ -1664,7 +1665,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
     notified = None
-    if not (cluster_uri or node_reports_uri) and _notifications.enabled(config):
+    if not (cluster_uri or node_reports_uri) and _notifications.enabled(config) \
+            and not config.get("cluster_summary_deferred"):
         _notifications.log_slack_skip_for_config(
             config, log_date, "no_cluster_summary",
             "No cluster summary was generated for this day (disabled or failed): notifications are not run")

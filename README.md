@@ -105,7 +105,6 @@ The project is organized around seven skills. Each new skill README gives a shor
 - [Architecture and Agent Specification](architecture_and_agent_spec.md) — architecture, deployment profiles, and configuration reference.
 - [Agent Specification](docs/mongodb_log_diagnostic_agent_spec.md) — agent contract and deployment assumptions for its stated scope.
 - [Notifications](docs/notifications.md) — notification configuration and behavior.
-- [GCP Agent Engine TLS/redeploy notes](README-deploy.md) — focused troubleshooting/redeploy material; it is not the general deployment guide.
 - [Local sample instructions](samples/README.md) — local, bucket, and Atlas sample modes.
 - [Manual collection](scripts/manual_collection/README.md) — customer-run collection workflow and security boundaries.
 - [Compressed-log splitting](scripts/split_gz_usage.md) — usage notes for the gzip splitting utility.

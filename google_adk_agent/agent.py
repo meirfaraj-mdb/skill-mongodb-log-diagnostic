@@ -16,13 +16,6 @@ import os
 import time
 from typing import Literal
 
-from .tls_diagnostics import log_gateway_tls_trust
-
-# Earliest application-controlled step: inspect the running container before
-# importing runtime configuration or initializing any Google/ADK clients.
-# Managed Agent Engine startup can still happen before this module is imported.
-log_gateway_tls_trust()
-
 from .runtime import configure_gcp_runtime
 
 logger = logging.getLogger(__name__)
@@ -42,6 +35,24 @@ def _diag():
 # Once per uvicorn worker process: pid, limits, and what a previous (dead) worker was doing.
 if _diag() is not None:
     _diag().log_worker_start("adk")
+try:  # once per worker: which bundled skills are present (a warning per missing file)
+    from agent import skills as _skills
+    _skills.log_inventory()
+except Exception:  # noqa: BLE001 - the inventory must never break the agent
+    logger.warning("Skills inventory unavailable", exc_info=True)
+
+
+def _split_cluster_summary() -> bool:
+    """Stagewise ADK: run the cluster summary as its own request (stage cluster-summary) after report.
+
+    The report request then covers only the node reports. The summary model call (every node report
+    in one prompt, the longest single call) gets its own short request: if it fails or the instance is
+    replaced, only that call is lost, and re-running stage cluster-summary keeps the stored node reports.
+    MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY=false restores one report request with the summary.
+    """
+    return (_stagewise()
+            and os.environ.get("MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY", "true").strip().lower() not in _FALSE
+            and os.environ.get("MONGODB_LOG_DIAG_CLUSTER_SUMMARY", "true").strip().lower() not in _FALSE)
 
 
 def _run(stage: str, log_date: str | None = None, skip_existing: bool = True) -> dict:
@@ -49,9 +60,14 @@ def _run(stage: str, log_date: str | None = None, skip_existing: bool = True) ->
     configure_gcp_runtime()
     from agent.handler import run_pipeline
 
-    return run_pipeline({"stage": stage, "log_date": log_date, "skip_existing": skip_existing,
-                         "force_reextract": not skip_existing,
-                         "refresh_observability": not skip_existing})
+    event = {"stage": stage, "log_date": log_date, "skip_existing": skip_existing,
+             "force_reextract": not skip_existing, "refresh_observability": not skip_existing}
+    if stage == "report" and _split_cluster_summary():
+        event["defer_cluster_summary"] = True
+    if stage == "cluster-summary":
+        # Node reports are never redone here; skip_existing=false only rebuilds the summary.
+        event = {"stage": stage, "log_date": log_date, "force_report": not skip_existing}
+    return run_pipeline(event)
 
 
 def _run_tracked(stage: str, log_date: str | None = None, skip_existing: bool = True) -> dict:
@@ -108,7 +124,7 @@ async def run_existing_bucket_diagnostics(log_date: str) -> dict:
 
 
 async def run_diagnostic_stage(
-    stage: Literal["download", "extract", "observability", "report"],
+    stage: Literal["download", "extract", "observability", "report", "cluster-summary"],
     log_date: str | None = None,
     skip_existing: bool = True,
 ) -> dict:
@@ -145,14 +161,25 @@ def _stagewise_instruction(existing_bucket: bool) -> str:
         sequence = (
             "This deployment analyzes logs already stored in GCS without Atlas API access. "
             "A full run requires a YYYY-MM-DD date from the user; ask for it if missing. "
-            "Call run_diagnostic_stage with stage extract, then report, with that date. "
+            "Call run_diagnostic_stage with stage extract, then report"
+            + (", then cluster-summary" if _split_cluster_summary() else "") + ", with that date. "
             "Never run download or observability in this mode.\n"
         )
     else:
+        stages = ["download", "extract", "observability", "report"] + (
+            ["cluster-summary"] if _split_cluster_summary() else [])
         sequence = (
-            "For a full or daily run, call run_diagnostic_stage four times, one call per turn, in this "
-            "order: download, extract, observability, report. Pass the user's date to download, or omit it "
+            f"For a full or daily run, call run_diagnostic_stage {len(stages)} times, one call per turn, in "
+            f"this order: {', '.join(stages)}. Pass the user's date to download, or omit it "
             "for yesterday (D-1); then pass the log_date returned by download to every later stage.\n"
+        )
+    if _split_cluster_summary():
+        sequence += (
+            "The report stage writes the node reports only; the cluster-summary stage then writes the "
+            "cluster summary and sends the notifications. Always call cluster-summary after a completed "
+            "report, even when report says nothing was regenerated. If report failed, do not call "
+            "cluster-summary. If cluster-summary fails, report its error and say it can be re-run alone "
+            "(stage cluster-summary, same date): the node reports are kept.\n"
         )
     return (
         "You operate the MongoDB Atlas log diagnostic workflow. The user sees your messages live, "

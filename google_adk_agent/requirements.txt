@@ -1,7 +1,7 @@
 # Packaged with the Agent Engine ADK wrapper. Match the local deploy environment.
 google-adk==1.39.1
 
-google-cloud-aiplatform[agent_engines]>=1.148.1,<2
+google-cloud-aiplatform[agent_engines]>=1.90.0,<2
 google-cloud-storage>=2.14
 google-cloud-secret-manager>=2.18
 google-auth>=2.27

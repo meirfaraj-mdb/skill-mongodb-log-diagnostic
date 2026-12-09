@@ -5,7 +5,11 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+import logging
 from .skills import diagnostic_skill_dir
+
+# agent.common's logger by name: this module is also loaded by path (tests, tools) without the package.
+logger = logging.getLogger("mongodb_log_agent")
 
 CATALOG_RELATIVE_PATH = "references/offline-driver-cves.json"
 _VERSION = re.compile(r"^v?(\d+(?:\.\d+)*)(?:[-+.]?[A-Za-z~][0-9A-Za-z.\-+~]*)?$")
@@ -233,6 +237,8 @@ def check_server(extract: dict, catalog: dict | None = None, fallback_version: s
     try:
         catalog = catalog if catalog is not None else load_server_catalog()
     except (OSError, ValueError) as exc:
+        logger.warning("Offline MongoDB server CVE catalog unavailable: server CVE review skipped "
+                       "error_type=%s error=%s", type(exc).__name__, str(exc)[:200])
         return {"mode": "offline_catalog", "status": "catalog_unavailable", "error": str(exc)[:200],
                 "observed_server": None, "matches": [], "match_count": 0}
     version, source = server_version(extract, fallback_version)

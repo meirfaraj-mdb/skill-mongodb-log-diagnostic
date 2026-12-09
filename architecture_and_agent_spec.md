@@ -247,6 +247,7 @@ Configuration is split into two parts:
 | Storage backend | `MONGODB_LOG_DIAG_STORAGE_PROVIDER` | `s3` \| `gcs` \| `local` | Derived from `CLOUD_PROVIDER` when omitted |
 | Report model | `MONGODB_LOG_DIAG_LLM_PROVIDER` | `bedrock` \| `vertex` \| `anthropic` \| `claude_cli` | `vertex` |
 | Orchestration model (ADK) | `MONGODB_LOG_DIAG_ADK_MODEL` | Model name (any supported model) | `gemini-2.5-flash` |
+| ADK cluster summary as its own stage | `MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY` | `true` (report = node reports; then stage `cluster-summary` = summary + notifications, re-runnable alone) or `false` (one report request) | `true` |
 | Cluster-wide report | `MONGODB_LOG_DIAG_CLUSTER_SUMMARY` | `true` \| `false` | `true` |
 
 ### 14.2 Secrets
@@ -337,11 +338,7 @@ The ADK orchestration layer uses its own model, set by `MONGODB_LOG_DIAG_ADK_MOD
 | `MONGODB_LOG_DIAG_QUERY_SHAPE_SPLIT_TO_NODES` | When every per-node QSI request fails or is empty, copy the one cluster-wide result into each node file, marked `scope: cluster` (the API returns no per-node attribution) | `true` |
 | `MONGODB_LOG_DIAG_OFFLINE_CVE_INCLUDE_UNREVIEWED` | Also report OSV catalog entries with `reviewed: false`, labelled `unreviewed_candidate` | `false` |
 
-### 14.7 Gateway TLS (managed Agent Engine)
-
-`MONGODB_LOG_DIAG_GATEWAY_CA_SHA256` is a **non-secret** setting: the SHA-256 fingerprint ofthe gateway root certificate (64 hex characters; colons optional). Obtain it from the environment's `agentGatewayCard.rootCertificates` and verify it independently. If omitted, the startup TLS diagnostic reports `not_checked`. Keep TLS verification enabled, and never put a private key in the env file.
-
-### 14.8 Configuration steps
+### 14.7 Configuration steps
 
 1. Copy `env.example` to a deployment env file and choose `CLOUD_PROVIDER`, `MONGODB_LOG_DIAG_INPUT_MODE`, `MONGODB_LOG_DIAG_STORAGE_PROVIDER`, and `MONGODB_LOG_DIAG_LLM_PROVIDER`.
 2. Create the input and results buckets (or local directories), then set the bucket, prefix, and region/project values.
@@ -357,9 +354,9 @@ The ADK orchestration layer uses its own model, set by `MONGODB_LOG_DIAG_ADK_MOD
    ENV_FILE="$(pwd)/mongodb_log_diagnostic_deploy.env" sh ./redeploy_agent.sh
    ```
 
-8. Validate: run `python3 -m unittest discover -s tests -v`, start one minimal session, and check the `Gateway TLS trust diagnostic` startup record.
+8. Validate: run `python3 -m unittest discover -s tests -v`, start one minimal session, and check the runtime logs. Deploy with `google-cloud-aiplatform` 1.x (`google_adk_agent/requirements.txt` pins `<2`); with 2.x the gateway engine stopped after the trend alerts without a cluster summary. Both redeploy scripts refuse a 2.x SDK.
 
-### 14.9 Example profiles
+### 14.8 Example profiles
 
 | Profile | `CLOUD_PROVIDER` | `INPUT_MODE` | `STORAGE_PROVIDER` | `LLM_PROVIDER` | Secrets |
 |---|---|---|---|---|---|
