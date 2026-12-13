@@ -78,6 +78,15 @@ for name in ("duration_ms", "cpuNanos", "keys_examined", "docs_examined", "n_ret
     assert group[name]["total"] is not None and group[name]["count"] >= 1, (name, group)
 assert group["docs_examined"]["total"] == 3200.0, group
 assert group["storageBytesRead"]["total"] == 12288.0 and group["storageBytesRead"]["count"] == 2, group
+# 1.10: trend buckets carry the slow-operation CPU/disk totals and the top query hashes of each.
+assert tuple(int(x) for x in payload["metadata"]["parser_version"].split(".")) >= (1, 10), payload["metadata"]
+bucket = next(b for b in payload["trends"] if b["bucket_start"] == "2026-09-01T10:00:00Z")
+assert bucket["slow_cpu_nanos_total"] == 131350711, bucket
+assert bucket["slow_storage_bytes_read_total"] == 12288 and bucket["slow_storage_time_reading_micros_total"] == 400, bucket
+assert "slow_storage_bytes_written_total" not in bucket and "top_disk_write_query_hashes" not in bucket, bucket
+assert [(h["query_hash"], h["cpu_nanos"], h["count"]) for h in bucket["top_cpu_query_hashes"]] == [("B8D1FBAC", 120350711, 1), ("abc123", 11000000, 2)], bucket
+assert bucket["top_disk_read_query_hashes"] == [{"bytes_read": 12288, "count": 2, "namespace": "test.collection", "query_hash": "abc123"}], bucket
+assert short["trends"] == payload["trends"], "short extract keeps the trend buckets"
 assert "storageBytesRead" not in change, change  # storage: {} carries no evidence
 assert short["slow"]["global_stats"] == gs, "short output keeps global stats"
 

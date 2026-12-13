@@ -53,7 +53,8 @@ def run_diagnostic_stage(
 def _root_model():
     """claude-sonnet-5 (unchanged default) or, with MONGODB_LOG_DIAG_ADK_PROVIDER=local, a local LiteLLM model."""
     from agent.adk_model import adk_provider, build_local_adk_model
-    return build_local_adk_model() if adk_provider() == "local" else "claude-sonnet-5"
+    from agent.adk_streaming import streaming_model
+    return build_local_adk_model() if adk_provider() == "local" else streaming_model("claude-sonnet-5")
 
 
 def build_root_agent():

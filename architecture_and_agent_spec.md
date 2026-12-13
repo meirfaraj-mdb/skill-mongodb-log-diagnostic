@@ -247,6 +247,8 @@ Configuration is split into two parts:
 | Storage backend | `MONGODB_LOG_DIAG_STORAGE_PROVIDER` | `s3` \| `gcs` \| `local` | Derived from `CLOUD_PROVIDER` when omitted |
 | Report model | `MONGODB_LOG_DIAG_LLM_PROVIDER` | `bedrock` \| `vertex` \| `anthropic` \| `claude_cli` | `vertex` |
 | Orchestration model (ADK) | `MONGODB_LOG_DIAG_ADK_MODEL` | Model name (any supported model) | `gemini-2.5-flash` |
+| Stream every orchestration call (ADK) | `MONGODB_LOG_DIAG_ADK_STREAM` | `true` streams every model call (`agent/adk_streaming.py`), whatever the request's `run_config`; `false` lets ADK decide per request (non-streamed by default) | `true` |
+| Keep-alive on the response stream (ADK) | `MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS` | Seconds without data before a keep-alive event is streamed while a stage runs (`google_adk_agent/keepalive.py`); `0` disables, minimum 5 | `30` |
 | ADK cluster summary as its own stage | `MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY` | `true` (report = node reports; then stage `cluster-summary` = summary + notifications, re-runnable alone) or `false` (one report request) | `true` |
 | Cluster-wide report | `MONGODB_LOG_DIAG_CLUSTER_SUMMARY` | `true` \| `false` | `true` |
 
@@ -319,6 +321,10 @@ Keep both buckets on the same storage backend. For `local`, set the bucket value
 
 The ADK orchestration layer uses its own model, set by `MONGODB_LOG_DIAG_ADK_MODEL`. Any supported model can be used, independently of the report provider.
 
+Every model call is streamed. ADK chooses `stream=True` only when the request sets `run_config` `streaming_mode=sse`; otherwise it sends one non-streamed `generateContent` call per turn (log: `Sending out request, model: ..., stream: False`). `agent/adk_streaming.py` subclasses the model class ADK resolves (Gemini, Claude, LiteLlm) and always calls it with `stream=True`; for a request without SSE it consumes the partial chunks and returns only the complete response, as ADK expects. Report calls stream too: Vertex (`streamGenerateContent` / `streamRawPredict`), Bedrock (`converse_stream`), Anthropic (`messages.stream`, or SSE on the endpoint override) and local servers. A client whose streaming is turned off logs a WARNING. The in-process local model (llama.cpp) has no connection to keep open and answers in one piece.
+
+While a stage tool runs, ADK yields no event, so the `stream_query` response carries no data between the tool call and its result. `google_adk_agent/keepalive.py` subclasses `LlmAgent`: when nothing was sent for `MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS` (default 30) it yields a partial event whose `custom_metadata.mongodb_log_diag_keepalive` holds the running stage, step and request time (partial events are streamed but never stored in the session or sent to the model), and logs `ADK keepalive sent`. The agent's own events stay in lockstep with the runner, and the agent runs in one task so tracing context is unchanged. If the request is ended first, `ADK response stream closed before the agent finished` logs `request_elapsed_s`, `keepalives_sent` and `last_data_ago_s`: a small `last_data_ago_s` means a total request deadline, which keep-alives cannot extend; then run one request per stage (`scripts/stream_agent_engine.py --one-request-per-stage`) or a long-running query job. After the cluster summary, the report stage marks `report_finish.manifest`, `.notifications`, `.related` and `.pdf`, so a SIGTERM or keep-alive names the step still running.
+
 ### 14.6 Extraction and report limits
 
 | Setting | Purpose | Example |
@@ -328,6 +334,7 @@ The ADK orchestration layer uses its own model, set by `MONGODB_LOG_DIAG_ADK_MOD
 | `MONGODB_LOG_DIAG_REPORT_MAX_TOKENS` | Max report output tokens | `16000` |
 | `MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS` | Max characters sent to the model per node report. Unset: `60000`, or `90000` when the node has metrics and the resource investigation runs | unset |
 | `MONGODB_LOG_DIAG_ADVISOR_APPENDIX_ENABLED` | Add the Performance Advisor appendix (APPENDIX 2) when the node has advisor data | `true` |
+| `MONGODB_LOG_DIAG_TREND_GRAPHS_ENABLED` | Add the hourly trends appendix (APPENDIX 4, `skills/log-trend-graphs`): CPU and disk read/write of slow operations per trend bucket with the top 3 query hashes (extract parser >= 1.10), and connections created/closed per bucket with the peak open count (parser >= 1.11) | `true` |
 | `MONGODB_LOG_DIAG_TREND_INCREASE_PCT` | Cluster-summary trend section: flag a problem at or above this increase vs n-1 or n-8 | `200` |
 | `MONGODB_LOG_DIAG_TREND_MIN_ABS_INCREASE` | Trend section: minimum extra occurrences for an increase (new items are always listed) | `5` |
 | `MONGODB_LOG_DIAG_TREND_RATIO_THRESHOLD` | Trend section: docs examined/returned at or above which a query is poorly indexed | `100` |

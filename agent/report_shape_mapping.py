@@ -4,7 +4,9 @@ A node report ends with one ``## APPENDIX`` section, always in this order:
 
 * APPENDIX 1 — node metrics graphs (``append_metrics_appendix``), only when metrics exist;
 * APPENDIX 2 — Performance Advisor (``append_advisor_appendix``), only when advisor data exists;
-* APPENDIX 3 — reported query hashes and redacted query forms (``append_reported_shapes``).
+* APPENDIX 3 — reported query hashes and redacted query forms (``append_reported_shapes``);
+* APPENDIX 4 — hourly trends from the log (``append_trend_appendix``): slow-operation CPU/disk (parser >= 1.10)
+  and connections created/closed (parser >= 1.11).
 
 The functions may be called in any order: each inserts its block at its fixed position and is
 idempotent. Lists of placeholder values (``$in: ["?", "?", ...]``) are rendered as a single
@@ -24,8 +26,10 @@ METRICS_HEADING = "### APPENDIX 1 — Node metrics graphs"
 ADVISOR_HEADING = "### APPENDIX 2 — Performance Advisor"
 _HEADING = "### APPENDIX 3 — Reported query hashes and redacted query forms"
 SHAPES_HEADING = _HEADING
+TRENDS_HEADING = "### APPENDIX 4 — Hourly trends (log): slow operations and connections"
+LEGACY_TRENDS_HEADINGS = ("### APPENDIX 4 — Hourly slow-operation trends (log)",)  # before parser 1.11
 # Fixed order of the sub-appendices inside ``## APPENDIX``.
-_ORDER = (METRICS_HEADING, ADVISOR_HEADING, SHAPES_HEADING)
+_ORDER = (METRICS_HEADING, ADVISOR_HEADING, SHAPES_HEADING, TRENDS_HEADING)
 _APPENDIX_RE = re.compile(r"(?m)^## APPENDIX[ \t]*$")
 _DATA_URI = re.compile(r"data:[a-z]+/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
 _MAX_ITEMS = 60
@@ -255,6 +259,13 @@ def append_advisor_appendix(report_md: str, body_md: str) -> str:
     if ADVISOR_HEADING in report_md:
         return report_md
     return _insert_ordered(report_md, ADVISOR_HEADING, ADVISOR_HEADING + "\n\n" + body_md.strip())
+
+
+def append_trend_appendix(report_md: str, body_md: str) -> str:
+    """Insert APPENDIX 4 (hourly trends, log) last in the APPENDIX section; idempotent (also on the old heading)."""
+    if TRENDS_HEADING in report_md or any(h in report_md for h in LEGACY_TRENDS_HEADINGS):
+        return report_md
+    return _insert_ordered(report_md, TRENDS_HEADING, TRENDS_HEADING + "\n\n" + body_md.strip())
 
 
 def _insert_ordered(report_md: str, heading: str, block: str) -> str:

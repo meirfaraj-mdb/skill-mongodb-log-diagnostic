@@ -25,7 +25,7 @@ except ModuleNotFoundError:
     from ftdc_decoder import decode_ftdc_bytes, emit_source_debug
     from driver_compatibility import DriverCompatibilityAccumulator, extract_driver_compatibility
 
-VERSION = "1.9"
+VERSION = "1.11"
 
 
 def _select_fast_loads():
@@ -885,6 +885,7 @@ def _full_event(obj: dict[str, Any], text: str, msg: str | None = None, info: tu
             "has_sort_stage": bool(attr.get("hasSortStage", False)),
             "queue_time_us": scalar(attr.get("queues", {}).get("execution", {}).get("totalTimeQueuedMicros")) if isinstance(attr.get("queues"), dict) else None,
             "app_name": scalar(attr.get("appName")),
+            "connection_count": scalar(attr.get("connectionCount")) if "connectionCount" in attr else None,  # 1.11
             # 1.6 concurrency evidence (write conflicts, transaction outcome, lock/flow-control waits, write target).
             "write_conflicts": scalar(attr["writeConflicts"]) if "writeConflicts" in attr else None,
             "temporarily_unavailable_errors": scalar(attr["temporarilyUnavailableErrors"]) if "temporarilyUnavailableErrors" in attr else None,
@@ -1023,8 +1024,9 @@ def parse_record(line: str, slow_ms: float) -> tuple[dict[str, Any] | None, str 
         "message": msg, "fingerprint": info[0], "namespace": scalar(attr.get("ns")) or inferred.get("namespace"),
         "duration_ms": duration, "plan_summary": scalar(attr.get("planSummary")), "keys_examined": scalar(attr.get("keysExamined")),
         "docs_examined": scalar(attr.get("docsExamined")), "n_returned": scalar(attr.get("nreturned")),
-        "operation_name": operation, "raw_line": text, "_driver_obj": obj,
+        "operation_name": operation, "raw_line": text, "_driver_obj": obj, "event_id": obj.get("id"),
     }
+    if "connectionCount" in attr: event["connection_count"] = scalar(attr.get("connectionCount"))  # 1.11
     return event, None, False, False
 
 
@@ -1200,6 +1202,59 @@ def _storage_stats(storage: Any) -> list[tuple[str, float]]:
     return out
 
 
+# 1.10: per trend bucket, the CPU time and storage bytes of slow operations and the query hashes that used the
+# most of each. Totals are exact; the per-hash table is bounded per bucket (operations of hashes beyond the cap
+# still count in the totals and are reported as ``top_query_hashes_capped_ops``).
+# 1.11: connections created and closed per trend bucket, from "Connection accepted" (id 22943) and
+# "Connection ended" (id 22944) records, or the legacy text lines "connection accepted from ..." and
+# "end connection ...". ``connections_open_max`` is the highest open-connection count those records report in
+# the bucket (attr.connectionCount, legacy "(N connections now open)").
+_CONN_CREATED_IDS = frozenset({22943, "22943"})
+_CONN_CLOSED_IDS = frozenset({22944, "22944"})
+_LEGACY_CONN_OPEN_RE = re.compile(r"\((\d+) connections? now open\)")
+
+
+def connection_change(event_id: Any, message: str) -> str | None:
+    """"created", "closed" or None for one log record (by log id, else by the legacy message text)."""
+    if event_id is not None and event_id != "":
+        if event_id in _CONN_CREATED_IDS: return "created"
+        if event_id in _CONN_CLOSED_IDS: return "closed"
+        if not isinstance(event_id, str): return None
+    head = message[:20].lower()
+    if head.startswith("connection accepted"): return "created"
+    if head.startswith("end connection") or head.startswith("connection ended"): return "closed"
+    return None
+
+
+def _open_connections(event: dict[str, Any]) -> int | None:
+    count = event.get("connection_count")
+    if count is None:
+        match = _LEGACY_CONN_OPEN_RE.search(str(event.get("message") or ""))
+        return int(match.group(1)) if match else None
+    try:
+        return int(count)
+    except (TypeError, ValueError):
+        return None
+
+
+TREND_TOP_QUERY_HASHES = 3
+TREND_MAX_HASHES_PER_BUCKET = 5000
+TREND_HASH_METRICS = (("top_cpu_query_hashes", 0, "cpu_nanos"), ("top_disk_read_query_hashes", 1, "bytes_read"),
+                      ("top_disk_write_query_hashes", 2, "bytes_written"))
+
+
+def _number(value: Any) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, dict):  # extended JSON {"$numberLong": "123"}
+        value = value.get("$numberLong", value.get("$numberInt", value.get("$numberDouble")))
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 else 0.0
+
+
 def _slow_occurrence(event: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
     compact = _compact_event(event)
     if not compact:
@@ -1276,6 +1331,9 @@ class StreamingSummary:
         self.categories = collections.Counter()
         self.category_details: dict[str, dict[str, Any]] = {}
         self.buckets: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+        # 1.10: slow-operation cost per trend bucket (CPU, storage) and per (query hash, namespace).
+        self.bucket_slow: dict[str, dict[str, Any]] = {}
+        self.bucket_open_connections: dict[str, int] = {}  # 1.11: highest open-connection count per bucket
         self.error_groups: dict[str, dict[str, Any]] = {}
         self.slow_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
         self.slow_global = {"count": 0, "collscan_count": 0, "change_stream_count": 0, "stats": {}}
@@ -1605,6 +1663,9 @@ class StreamingSummary:
                 if category: counts[category] += 1
                 conflicts = get("write_conflicts")
                 if conflicts: counts["write_conflicts"] += int(conflicts)
+        change = connection_change(get("event_id"), get("message") or "")  # 1.11
+        if change:
+            self._bucket_connection(event, change)
         operation = get("operation_name")
         if operation and len(self.find_events) < 200 and "find" in str(operation).lower():
             self.find_events.append({"timestamp": timestamp, "message": get("message"), "severity": severity, "component": component})
@@ -1619,6 +1680,7 @@ class StreamingSummary:
             _add_stat(self.slow_global["stats"], name, value)
         storage = _storage_stats(event.get("storage"))  # 1.9: non-zero storage read/write bytes and time
         for name, value in storage: _add_stat(self.slow_global["stats"], name, value)
+        self._bucket_slow_cost(event, storage)  # 1.10
         if event.get("write_conflicts"): _add_stat(self.slow_global["stats"], "writeConflicts", event["write_conflicts"])  # non-zero only
         key = (event.get("namespace"), event.get("plan_summary"), event.get("query_hash"))
         state = self.slow_groups.get(key)
@@ -1809,6 +1871,69 @@ class StreamingSummary:
         occurrences = {date: [{minute: {"occur": count}} for minute, count in sorted(values.items())] for date, values in sorted(state["occurrences"].items())}
         return {"fingerprint": state["fingerprint"], "count": state["count"], "severities": sorted(state["severities"]), "first_seen": state["first_seen"], "last_seen": state["last_seen"], "components": sorted(state["components"]), "event_ids": sorted(state["event_ids"])[:20], "message_samples": state["message_samples"], "sample_message": state["sample_message"], "sample_log": state["sample_log"], "operation_details": self._operation_details(state["operation"]), "occurrence_timestamps": occurrences}
 
+    def _bucket_slow_cost(self, event: dict[str, Any], storage: list[tuple[str, float]]) -> None:
+        """1.10: add one slow operation's CPU and storage cost to its trend bucket and to its query hash there."""
+        b = _bucket_event(event, self.bucket_minutes)
+        if not b:
+            return
+        state = self.bucket_slow.get(b)
+        if state is None:
+            state = self.bucket_slow[b] = {"cpu": 0.0, "read": 0.0, "write": 0.0, "read_us": 0.0, "write_us": 0.0,
+                                           "hashes": {}, "capped": 0}
+        cost = dict(storage)
+        cpu = _number(event.get("cpu_nanos"))
+        read, write = cost.get("storageBytesRead", 0.0), cost.get("storageBytesWritten", 0.0)
+        state["cpu"] += cpu
+        state["read"] += read
+        state["write"] += write
+        state["read_us"] += cost.get("storageTimeReadingMicros", 0.0)
+        state["write_us"] += cost.get("storageTimeWritingMicros", 0.0)
+        if not (cpu or read or write):
+            return
+        key = (event.get("query_hash"), event.get("namespace"))
+        item = state["hashes"].get(key)
+        if item is None:
+            if len(state["hashes"]) >= TREND_MAX_HASHES_PER_BUCKET:
+                state["capped"] += 1
+                return
+            item = state["hashes"][key] = [0.0, 0.0, 0.0, 0]
+        item[0] += cpu
+        item[1] += read
+        item[2] += write
+        item[3] += 1
+
+    def _bucket_connection(self, event: dict[str, Any], change: str) -> None:
+        """1.11: count one created/closed connection in its trend bucket and keep the bucket's peak open count."""
+        b = _bucket_event(event, self.bucket_minutes)
+        if not b:
+            return
+        self.buckets[b]["connections_created" if change == "created" else "connections_closed"] += 1
+        open_now = _open_connections(event)
+        if open_now is not None and open_now > self.bucket_open_connections.get(b, -1):
+            self.bucket_open_connections[b] = open_now
+
+    def _bucket_slow_output(self, bucket_key: str) -> dict[str, Any]:
+        """1.10 trend-bucket fields: slow-operation totals and the top query hashes per metric (non-zero only)."""
+        state = self.bucket_slow.get(bucket_key)
+        if not state:
+            return {}
+        out: dict[str, Any] = {}
+        for field, name in (("cpu", "slow_cpu_nanos_total"), ("read", "slow_storage_bytes_read_total"),
+                            ("write", "slow_storage_bytes_written_total"),
+                            ("read_us", "slow_storage_time_reading_micros_total"),
+                            ("write_us", "slow_storage_time_writing_micros_total")):
+            if state[field]:
+                out[name] = round(state[field])
+        for name, index, value_name in TREND_HASH_METRICS:
+            ranked = sorted(((key, item) for key, item in state["hashes"].items() if item[index] > 0),
+                            key=lambda kv: (-kv[1][index], str(kv[0][0]), str(kv[0][1])))[:TREND_TOP_QUERY_HASHES]
+            if ranked:
+                out[name] = [{"query_hash": key[0], "namespace": key[1], value_name: round(item[index]),
+                              "count": item[3]} for key, item in ranked]
+        if state["capped"]:
+            out["top_query_hashes_capped_ops"] = state["capped"]
+        return out
+
     def finish(self) -> dict[str, Any]:
         errors = [self._error_output(state) for state in self.error_groups.values()]
         errors.sort(key=lambda item: (-item["count"], item["fingerprint"]))
@@ -1856,7 +1981,7 @@ class StreamingSummary:
         global_stats = {"count": self.slow_global["count"], "collscan_count": self.slow_global["collscan_count"], "change_stream_count": self.slow_global["change_stream_count"]}
         for name, value in self.slow_global["stats"].items():
             global_stats[name] = _render_stat(value)  # 1.9: total and count are part of every statistic
-        return {"summary": {"severity_counts": dict(self.severity), "component_counts": dict(self.components), "category_counts": dict(self.categories), "top_message_fingerprints": [{"fingerprint": key, "count": count} for key, count in self.messages.most_common(20)], "repeated_error_groups": len(repeated), "repeated_error_events": sum(item["count"] for item in repeated)}, "error_scan": {"total_error_events": self.error_events, "unique_error_groups": len(errors), "repeated_error_groups": len(repeated), "groups": errors}, "repeated_errors": repeated, "slow": {"operations": slow_output, "global_stats": global_stats}, "slow_operations": slow_output, "concurrency": concurrency, "timeline": self._timeline_output(), "issue_candidates": candidates, "trends": [{"bucket_start": key, **dict(sorted(value.items()))} for key, value in sorted(self.buckets.items())]}
+        return {"summary": {"severity_counts": dict(self.severity), "component_counts": dict(self.components), "category_counts": dict(self.categories), "top_message_fingerprints": [{"fingerprint": key, "count": count} for key, count in self.messages.most_common(20)], "repeated_error_groups": len(repeated), "repeated_error_events": sum(item["count"] for item in repeated)}, "error_scan": {"total_error_events": self.error_events, "unique_error_groups": len(errors), "repeated_error_groups": len(repeated), "groups": errors}, "repeated_errors": repeated, "slow": {"operations": slow_output, "global_stats": global_stats}, "slow_operations": slow_output, "concurrency": concurrency, "timeline": self._timeline_output(), "issue_candidates": candidates, "trends": [{"bucket_start": key, **dict(sorted(value.items())), **self._bucket_slow_output(key), **({"connections_open_max": self.bucket_open_connections[key]} if key in self.bucket_open_connections else {})} for key, value in sorted(self.buckets.items())]}
 
 
 def summarize(stream: Iterable[dict[str, Any]], slow_ms: float, bucket_minutes: int) -> dict[str, Any]:

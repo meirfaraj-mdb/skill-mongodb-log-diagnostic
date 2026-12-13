@@ -253,6 +253,43 @@ class ExportTest(unittest.TestCase):
         self.assertTrue(info["simple_tables"])
         self.assertGreater(info["pages"], 1)
 
+    def render(self, md, fonts=None):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rp, "_FONTS", fonts):
+            if fonts is None:
+                with mock.patch.object(rp, "_find_font_files", return_value={}):  # Helvetica/Courier
+                    return rp.markdown_to_pdf(md, Path(tmp) / "t.pdf")
+            return rp.markdown_to_pdf(md, Path(tmp) / "t.pdf")
+
+    def test_long_code_block_splits_across_pages(self):
+        # 1.0 boxed every code block under 6000 characters in one table cell: ~100 short lines raised LayoutError.
+        code = "```\n" + "\n".join(f"db.c.find({{a: {i}}})" for i in range(220)) + "\n```\n"
+        info = self.render("# T\n\n" + code)
+        self.assertEqual(info["layout_mode"], "normal")
+        self.assertGreater(info["pages"], 2)
+
+    def test_long_quote_splits_across_pages(self):
+        quote = "\n>\n".join("> " + "words in a long quoted paragraph " * 12 for _ in range(60)) + "\n"
+        info = self.render("# T\n\n" + quote)
+        self.assertEqual((info["layout_mode"], info["layout_retries"]), ("normal", []))
+        self.assertGreater(info["pages"], 1)
+
+    def test_quote_with_a_paragraph_taller_than_a_page(self):
+        info = self.render("# T\n\n> " + "more detail. " * 2500 + "\n")
+        self.assertEqual(info["layout_mode"], "normal")
+        self.assertGreater(info["pages"], 2)
+
+    def test_layout_error_in_every_mode_names_the_block(self):
+        class Tall(rp.Flowable):
+            def wrap(self, w, h):
+                return w, 5000
+        with mock.patch.object(rp.Renderer, "_paragraph", lambda self, b: [Tall()]), \
+                tempfile.TemporaryDirectory() as tmp, self.assertLogs(level="WARNING") as logs:
+            with self.assertRaises(rp.LayoutError) as ctx:
+                rp.markdown_to_pdf("# T\n\ntext\n", Path(tmp) / "t.pdf", source_name="nodes/n1/report.md")
+        self.assertIn("nodes/n1/report.md", str(ctx.exception))
+        self.assertIn("plain", str(ctx.exception))
+        self.assertEqual(sum("PDF layout retry" in line for line in logs.output), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

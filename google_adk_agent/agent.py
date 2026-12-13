@@ -6,6 +6,15 @@ the whole pipeline returns. By default the agent runs the stages one by one
 (download -> extract -> observability -> report, the same split as
 deploy/gcp/workflow.yaml) so the client sees a call/result pair and a status line
 per stage. Set MONGODB_LOG_DIAG_ADK_STAGEWISE=false to restore the single-call tools.
+
+Model calls: the orchestration model is wrapped by agent/adk_streaming.py so every call is streamed
+(streamGenerateContent), even when the request's run_config does not ask for SSE (ADK's default is a
+non-streamed generateContent: "Sending out request ... stream: False"). MONGODB_LOG_DIAG_ADK_STREAM=false
+restores ADK's per-request choice.
+
+Keep-alive: while a stage tool runs, the agent sends a keep-alive event on the response stream every
+MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS (default 30, 0 = off; google_adk_agent/keepalive.py), so bytes reach
+the client during long stages. Each one is logged as ``ADK keepalive sent``.
 """
 
 from __future__ import annotations
@@ -89,17 +98,30 @@ def _run_tracked(stage: str, log_date: str | None = None, skip_existing: bool = 
             diag.stage_finished(stage, outcome)
 
 
-async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = True) -> dict:
+def _invocation_id(tool_context) -> str | None:
+    """ADK invocation id of the current user request (one per stream_query), when ADK passed a ToolContext."""
+    for attr in ("invocation_id",):
+        value = getattr(tool_context, attr, None)
+        if value:
+            return str(value)
+    ctx = getattr(tool_context, "_invocation_context", None)
+    value = getattr(ctx, "invocation_id", None)
+    return str(value) if value else None
+
+
+async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = True, tool_context=None) -> dict:
     """Run the blocking pipeline in a worker thread so ADK keeps streaming events.
 
     A synchronous tool would hold the event loop for the whole stage and delay every
     event, including the function_call event that tells the client the stage started.
     """
     started = time.monotonic()
-    logger.info("ADK stage start stage=%s log_date=%s skip_existing=%s", stage, log_date, skip_existing)
+    request = _invocation_id(tool_context)
+    logger.info("ADK stage start stage=%s log_date=%s skip_existing=%s request=%s", stage, log_date, skip_existing,
+                request)
     try:
         from .shutdown_diagnostics import run_in_thread
-        result = await run_in_thread(stage, log_date, _run_tracked, stage, log_date, skip_existing)
+        result = await run_in_thread(stage, log_date, _run_tracked, stage, log_date, skip_existing, request=request)
     except Exception as error:  # report it as a tool result instead of aborting the stream
         elapsed = round(time.monotonic() - started, 1)
         logger.exception("ADK stage failed stage=%s log_date=%s elapsed_s=%s", stage, log_date, elapsed)
@@ -110,23 +132,24 @@ async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = 
     return {**result, "status": result.get("status", "completed"), "elapsed_seconds": elapsed}
 
 
-async def run_daily_diagnostics(log_date: str | None = None) -> dict:
+async def run_daily_diagnostics(log_date: str | None = None, tool_context=None) -> dict:
     """Run the daily pipeline in one call (omitted date means D-1 in configured timezone)."""
-    return await _run_off_loop("all", log_date)
+    return await _run_off_loop("all", log_date, tool_context=tool_context)
 
 
-async def run_existing_bucket_diagnostics(log_date: str) -> dict:
+async def run_existing_bucket_diagnostics(log_date: str, tool_context=None) -> dict:
     """Analyze GCS logs at <prefix>/<date>/<host>/<log>.gz without Atlas access.
 
     Set MONGODB_LOG_DIAG_INPUT_MODE=existing_bucket and provide a date.
     """
-    return await _run_off_loop("all", log_date)
+    return await _run_off_loop("all", log_date, tool_context=tool_context)
 
 
 async def run_diagnostic_stage(
     stage: Literal["download", "extract", "observability", "report", "cluster-summary"],
     log_date: str | None = None,
     skip_existing: bool = True,
+    tool_context=None,
 ) -> dict:
     """Run one pipeline stage for a YYYY-MM-DD date and return its receipt.
 
@@ -134,7 +157,7 @@ async def run_diagnostic_stage(
     returned in the receipt as log_date and must be reused for the following stages.
     The receipt has status "completed" or "failed" (with error) and elapsed_seconds.
     """
-    return await _run_off_loop(stage, log_date, skip_existing)
+    return await _run_off_loop(stage, log_date, skip_existing, tool_context)
 
 
 def _stagewise() -> bool:
@@ -238,10 +261,30 @@ def _orchestration_model_from_env():
     return model
 
 
+def _streamed(model):
+    """Wrap the orchestration model so every call streams (agent/adk_streaming.py); unchanged on failure."""
+    try:
+        from agent.adk_streaming import streaming_model
+    except Exception as exc:  # noqa: BLE001 - the bundled package is optional for this wrapper
+        logger.warning("ADK model streaming wrapper not importable (%s); ADK decides per request",
+                       type(exc).__name__)
+        return model
+    return streaming_model(model)
+
+
 def build_root_agent():
     """Construct the ADK agent with non-secret model configuration."""
-    model = _orchestration_model_from_env()
+    model = _streamed(_orchestration_model_from_env())
     from google.adk.agents import LlmAgent
+    from .keepalive import keepalive_agent_class, keepalive_seconds
+    interval = keepalive_seconds()
+    if interval > 0:
+        LlmAgent = keepalive_agent_class(LlmAgent)  # noqa: N806 - same constructor, keep-alive events added
+        logger.info("ADK keepalive every %.0fs on the response stream while a stage runs "
+                    "(MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS, 0 = off)", interval)
+    else:
+        logger.info("ADK keepalive off (MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS=0): no byte is sent while a stage "
+                    "runs")
 
     if _stagewise():
         instruction = _stagewise_instruction(_existing_bucket_mode())

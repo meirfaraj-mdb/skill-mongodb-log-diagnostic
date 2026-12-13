@@ -10,10 +10,20 @@ These logs show which case happened:
 - ``ADK stage request ended`` when the request side is cancelled while the thread keeps working;
 - ``ADK stage finished after its request ended`` when such a detached stage completes;
 - ``SIGTERM received`` with the active stages, their elapsed time and the process uptime.
+
+The Agent Engine time limit applies to the whole request, not to one stage: a stagewise run (extract, report,
+cluster-summary) in ONE request adds the stages up. ``ADK stage request ended`` therefore also logs
+``request_elapsed_s`` (since the first stage of the same ADK invocation) and the stages that request ran, so a
+fixed value (the platform limit) can be told from a client disconnect.
+
+A stage whose request ended keeps running in its thread. A later call for the same stage and date (for example
+the client re-sending "run stage cluster-summary") joins that thread and returns its result instead of starting
+the same work twice (``ADK stage joined a running stage``).
 """
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import itertools
 import logging
 import os
@@ -28,6 +38,9 @@ _LOCK = threading.Lock()
 _ACTIVE: dict[int, dict] = {}
 _IDS = itertools.count(1)
 _HEARTBEAT: threading.Thread | None = None
+_RUNNING: dict[tuple, concurrent.futures.Future] = {}   # (stage, log_date) -> result of the running thread
+_REQUESTS: dict[str, dict] = {}                          # ADK invocation id -> first stage start, stage list
+_MAX_REQUESTS = 20
 _WARNED_NOT_MAIN = False
 
 
@@ -103,6 +116,29 @@ def install_sigterm_logger() -> None:
             logger.info("SIGTERM logger not installed: stages do not run in the main thread")
 
 
+def _request_entry(request: str | None, stage: str, started: float) -> dict | None:
+    """Per-invocation record: when its first stage started and each stage's [name, start, end]."""
+    if not request:
+        return None
+    with _LOCK:
+        entry = _REQUESTS.get(request)
+        if entry is None:
+            while len(_REQUESTS) >= _MAX_REQUESTS:
+                _REQUESTS.pop(next(iter(_REQUESTS)))
+            entry = _REQUESTS[request] = {"started": started, "stages": []}
+        entry["stages"].append([stage, started, None])
+    return entry
+
+
+def _request_detail(entry: dict | None, now: float) -> str:
+    if not entry:
+        return ""
+    with _LOCK:
+        stages = ",".join(f"{name}:{(end or now) - start:.0f}s" + ("" if end else "(running)")
+                          for name, start, end in entry["stages"])
+        return f" request_elapsed_s={now - entry['started']:.0f} request_stages={stages}"
+
+
 def _heartbeat_loop(interval: float) -> None:
     while True:
         time.sleep(interval)
@@ -122,34 +158,96 @@ def _start_heartbeat() -> None:
     _HEARTBEAT.start()
 
 
-async def run_in_thread(stage: str, log_date: str | None, fn, *args):
-    """``asyncio.to_thread(fn, *args)`` with stage tracking, heartbeat and SIGTERM logging."""
+async def run_in_thread(stage: str, log_date: str | None, fn, *args, request: str | None = None):
+    """``asyncio.to_thread(fn, *args)`` with stage tracking, heartbeat and SIGTERM logging.
+
+    ``request``: ADK invocation id (one per user request), used to log the request's total elapsed time.
+    A call for a (stage, log_date) whose thread is still running joins it instead of starting a second one.
+    """
     install_sigterm_logger()
     _start_heartbeat()
-    entry_id = next(_IDS)
+    key = (stage, log_date)
+    started = time.monotonic()
+    req = _request_entry(request, stage, started)
     with _LOCK:
-        _ACTIVE[entry_id] = {"stage": stage, "log_date": log_date, "started": time.monotonic(),
-                             "request_open": True}
+        running = _RUNNING.get(key)
+    if running is not None and not running.done():
+        logger.warning("ADK stage joined a running stage stage=%s log_date=%s (started by an earlier request); "
+                       "waiting for its result instead of starting it again", stage, log_date)
+        try:
+            return await _await_future(running, stage, log_date, started, req)
+        finally:
+            _close_stage(req, started)
+    entry_id = next(_IDS)
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    with _LOCK:
+        _ACTIVE[entry_id] = {"stage": stage, "log_date": log_date, "started": started, "request_open": True}
+        _RUNNING[key] = future
 
     def target():
         try:
-            return fn(*args)
+            result = fn(*args)
+            future.set_result(result)
+            return result
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
         finally:
             with _LOCK:
                 info = _ACTIVE.pop(entry_id, None)
+                if _RUNNING.get(key) is future:
+                    _RUNNING.pop(key, None)
             if info and not info["request_open"]:
-                logger.warning("ADK stage finished after its request ended stage=%s log_date=%s elapsed_s=%.0f",
-                               stage, log_date, time.monotonic() - info["started"])
+                logger.warning("ADK stage finished after its request ended stage=%s log_date=%s elapsed_s=%.0f "
+                               "outcome=%s", stage, log_date, time.monotonic() - info["started"],
+                               "failed" if future.exception() else "completed")
 
+    thread = threading.Thread(target=_quiet(target), name=f"adk-stage-{stage}", daemon=True)
+    thread.start()
     try:
-        return await asyncio.to_thread(target)
+        return await _await_future(future, stage, log_date, started, req, entry_id)
+    finally:
+        _close_stage(req, started)
+
+
+def _quiet(target):
+    """Thread body: the exception is delivered through the future, not printed by threading."""
+    def run():
+        try:
+            target()
+        except BaseException:  # noqa: BLE001 - re-raised in the awaiting request via the future
+            pass
+    return run
+
+
+def _close_stage(req: dict | None, started: float) -> None:
+    if not req:
+        return
+    with _LOCK:
+        for item in req["stages"]:
+            if item[1] == started and item[2] is None:
+                item[2] = time.monotonic()
+
+
+async def _await_future(future, stage, log_date, started, req, entry_id=None):
+    try:
+        # shield: cancelling the request must not cancel the shared future (the thread still sets it, and a
+        # later request for the same stage joins it).
+        inner = asyncio.wrap_future(future)
+        inner.add_done_callback(lambda f: f.cancelled() or f.exception())  # no "never retrieved" after a cancel
+        return await asyncio.shield(inner)
     except asyncio.CancelledError:
-        with _LOCK:
-            info = _ACTIVE.get(entry_id)
-            if info:
-                info["request_open"] = False
-        if info:
+        info = None
+        if entry_id is not None:
+            with _LOCK:
+                info = _ACTIVE.get(entry_id)
+                if info:
+                    info["request_open"] = False
+        if info or entry_id is None:
+            now = time.monotonic()
             logger.warning("ADK stage request ended (request time limit or client disconnect) stage=%s "
-                           "log_date=%s elapsed_s=%.0f; the worker thread keeps running until it finishes "
-                           "or the instance is stopped", stage, log_date, time.monotonic() - info["started"])
+                           "log_date=%s elapsed_s=%.0f%s; the worker thread keeps running until it finishes "
+                           "or the instance is stopped. Re-send the same stage in a new request to wait for it "
+                           "(it is joined, not restarted)", stage, log_date, now - started,
+                           _request_detail(req, now))
         raise
