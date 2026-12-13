@@ -8,8 +8,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 mkdir -p "$TMP_DIR/out"
 
 cat > "$TMP_DIR/slow.json" <<'JSON'
-{"t":{"$date":"2026-09-01T10:00:00.000Z"},"s":"I","c":"COMMAND","id":51800,"ctx":"conn-test","msg":"Slow query","attr":{"type":"command","ns":"test.collection","command":{"find":"collection","filter":{"status":"active"},"$db":"test"},"planSummary":"COLLSCAN","keysExamined":0,"docsExamined":1500,"nreturned":2,"durationMillis":1250,"workingMillis":1240,"cpuNanos":5000000,"numYields":3,"appName":"slow-test","queryHash":"abc123","hasSortStage":true}}
-{"t":{"$date":"2026-09-01T10:01:00.000Z"},"s":"I","c":"COMMAND","id":51801,"ctx":"conn-test","msg":"Slow query","attr":{"type":"command","ns":"test.collection","command":{"find":"collection","filter":{"status":"active"},"$db":"test"},"planSummary":"COLLSCAN","keysExamined":0,"docsExamined":1700,"nreturned":2,"durationMillis":1500,"workingMillis":1490,"cpuNanos":6000000,"numYields":4,"appName":"slow-test","queryHash":"abc123","hasSortStage":true}}
+{"t":{"$date":"2026-09-01T10:00:00.000Z"},"s":"I","c":"COMMAND","id":51800,"ctx":"conn-test","msg":"Slow query","attr":{"type":"command","ns":"test.collection","command":{"find":"collection","filter":{"status":"active"},"$db":"test"},"planSummary":"COLLSCAN","keysExamined":0,"docsExamined":1500,"nreturned":2,"durationMillis":1250,"workingMillis":1240,"cpuNanos":5000000,"numYields":3,"appName":"slow-test","queryHash":"abc123","hasSortStage":true,"storage":{"data":{"bytesRead":4096,"timeReadingMicros":150}}}}
+{"t":{"$date":"2026-09-01T10:01:00.000Z"},"s":"I","c":"COMMAND","id":51801,"ctx":"conn-test","msg":"Slow query","attr":{"type":"command","ns":"test.collection","command":{"find":"collection","filter":{"status":"active"},"$db":"test"},"planSummary":"COLLSCAN","keysExamined":0,"docsExamined":1700,"nreturned":2,"durationMillis":1500,"workingMillis":1490,"cpuNanos":6000000,"numYields":4,"appName":"slow-test","queryHash":"abc123","hasSortStage":true,"storage":{"data":{"bytesRead":8192,"timeReadingMicros":250}}}}
 {"t":{"$date":"2026-09-01T10:06:07.158+00:00"},"s":"I","c":"COMMAND","id":51803,"ctx":"conn3635323","msg":"Slow query","attr":{"type":"command","isFromUserConnection":true,"ns":"aDb.aCollection","collectionType":"normal","appName":"some_service","command":{"getMore":1919470844742893814,"collection":"aCollection","batchSize":256,"$db":"aDb","lsid":{"id":{"$uuid":"ffdd5bf3-1a8b-43c1-bc08-1694d1c2abd7"}},"$clusterTime":{"clusterTime":{"$timestamp":{"t":1788257166,"i":2}},"signature":{"hash":{"$binary":{"base64":"redacted","subType":"0"}},"keyId":7654512125343170566}}},"originatingCommand":{"aggregate":"aCollection","pipeline":[{"$changeStream":{"fullDocument":"updateLookup","startAfter":{"_data":"redacted"}}},{"$match":{"operationType":"insert"}}],"cursor":{"batchSize":256},"$db":"aDb","$readPreference":{"mode":"secondaryPreferred","maxStalenessSeconds":90}},"planSummary":"COLLSCAN","cursorid":1919470844742893814,"keysExamined":0,"docsExamined":1443,"nBatches":1,"numYields":541,"nreturned":0,"planCacheShapeHash":"B8D1FBAC","queryHash":"B8D1FBAC","planCacheKey":"A315CA1B","queryFramework":"classic","reslen":314,"locks":{"Global":{"acquireCount":{"r":1971}}},"readConcern":{"level":"majority"},"writeConcern":{"w":"majority","wtimeout":0,"provenance":"customDefault"},"storage":{},"cpuNanos":120350711,"numInterruptChecks":5580,"queues":{"execution":{"admissions":1971},"ingress":{"admissions":1}},"workingMillis":111,"durationMillis":111}}
 JSON
 
@@ -64,6 +64,22 @@ assert slow["global_stats"]["change_stream_count"] == 1, slow
 assert slow["global_stats"]["duration_ms"]["min"] == 111.0, slow
 assert slow["global_stats"]["duration_ms"]["max"] == 1500.0, slow
 assert slow["global_stats"]["cpuNanos"]["max"] == 120350711.0, slow
+# 1.9: every statistic carries total and count; global stats include examined/returned and storage.
+gs = slow["global_stats"]
+assert gs["duration_ms"]["total"] == 2861.0 and gs["duration_ms"]["count"] == 3, gs
+assert gs["cpuNanos"]["total"] == 131350711.0, gs
+assert gs["docs_examined"]["total"] == 4643.0 and gs["docs_examined"]["count"] == 3, gs
+assert gs["keys_examined"]["total"] == 0.0, gs
+assert gs["n_returned"]["total"] == 4.0, gs
+assert gs["storageBytesRead"] == {"min": 4096.0, "median": 6144.0, "max": 8192.0, "avg": 6144.0, "total": 12288.0, "count": 2}, gs
+assert gs["storageTimeReadingMicros"]["total"] == 400.0 and gs["storageTimeReadingMicros"]["count"] == 2, gs
+assert "storageBytesWritten" not in gs, gs  # no record wrote: absent, not zero
+for name in ("duration_ms", "cpuNanos", "keys_examined", "docs_examined", "n_returned", "storageBytesRead"):
+    assert group[name]["total"] is not None and group[name]["count"] >= 1, (name, group)
+assert group["docs_examined"]["total"] == 3200.0, group
+assert group["storageBytesRead"]["total"] == 12288.0 and group["storageBytesRead"]["count"] == 2, group
+assert "storageBytesRead" not in change, change  # storage: {} carries no evidence
+assert short["slow"]["global_stats"] == gs, "short output keeps global stats"
 
 def contains_occurrences(value):
     if isinstance(value, dict):

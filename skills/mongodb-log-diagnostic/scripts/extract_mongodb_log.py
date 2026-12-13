@@ -25,7 +25,7 @@ except ModuleNotFoundError:
     from ftdc_decoder import decode_ftdc_bytes, emit_source_debug
     from driver_compatibility import DriverCompatibilityAccumulator, extract_driver_compatibility
 
-VERSION = "1.8"
+VERSION = "1.9"
 
 
 def _select_fast_loads():
@@ -1163,10 +1163,41 @@ def _add_stat(state: dict[str, Any], name: str, value: Any) -> None:
 
 
 def _render_stat(item: dict[str, Any] | None) -> dict[str, float] | None:
+    """1.9: every statistic object carries ``total`` (sum over the records that reported the metric) and
+    ``count`` (how many records reported it), not only CPU; ``avg`` is ``total / count``."""
     if not item or not item.get("count"):
         return None
     values = item["values"]
-    return {"min": item["min"], "median": median(values) if values else item["total"] / item["count"], "max": item["max"], "avg": round(item["total"] / item["count"], 2)}
+    return {"min": item["min"], "median": median(values) if values else item["total"] / item["count"], "max": item["max"],
+            "avg": round(item["total"] / item["count"], 2), "total": round(item["total"], 2), "count": item["count"]}
+
+
+# 1.9: storage-engine cost of a slow operation, aggregated at the group and global level (the occurrences keep
+# the raw ``storage`` object). MongoDB logs the counters under ``attr.storage.data``; some versions put them
+# directly under ``attr.storage``. Output names carry a ``storage`` prefix so they cannot be confused with other
+# counters. Zero values are skipped (like writeConflicts): each statistic covers the records that read/wrote.
+STORAGE_STAT_FIELDS = (("bytesRead", "storageBytesRead"), ("timeReadingMicros", "storageTimeReadingMicros"),
+                       ("bytesWritten", "storageBytesWritten"), ("timeWritingMicros", "storageTimeWritingMicros"))
+
+
+def _storage_stats(storage: Any) -> list[tuple[str, float]]:
+    if not isinstance(storage, dict):
+        return []
+    data = storage.get("data") if isinstance(storage.get("data"), dict) else storage
+    out = []
+    for source, name in STORAGE_STAT_FIELDS:
+        value = data.get(source)
+        if isinstance(value, dict):  # extended JSON {"$numberLong": "123"}
+            value = value.get("$numberLong", value.get("$numberInt", value.get("$numberDouble")))
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number:
+            out.append((name, number))
+    return out
 
 
 def _slow_occurrence(event: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
@@ -1584,6 +1615,10 @@ class StreamingSummary:
         if event.get("is_change_stream"): self.slow_global["change_stream_count"] += 1
         _add_stat(self.slow_global["stats"], "duration_ms", event.get("duration_ms"))
         _add_stat(self.slow_global["stats"], "cpuNanos", event.get("cpu_nanos"))
+        for name, value in (("keys_examined", event.get("keys_examined")), ("docs_examined", event.get("docs_examined")), ("n_returned", event.get("n_returned"))):
+            _add_stat(self.slow_global["stats"], name, value)
+        storage = _storage_stats(event.get("storage"))  # 1.9: non-zero storage read/write bytes and time
+        for name, value in storage: _add_stat(self.slow_global["stats"], name, value)
         if event.get("write_conflicts"): _add_stat(self.slow_global["stats"], "writeConflicts", event["write_conflicts"])  # non-zero only
         key = (event.get("namespace"), event.get("plan_summary"), event.get("query_hash"))
         state = self.slow_groups.get(key)
@@ -1596,6 +1631,7 @@ class StreamingSummary:
         for name, value in (("duration_ms", event.get("duration_ms")), ("cpuNanos", event.get("cpu_nanos")), ("keys_examined", event.get("keys_examined")), ("docs_examined", event.get("docs_examined")), ("n_returned", event.get("n_returned")), ): _add_stat(state["stats"], name, value)
         if event.get("write_conflicts"): _add_stat(state["stats"], "writeConflicts", event["write_conflicts"])  # non-zero only
         if event.get("lock_wait_micros"): _add_stat(state["stats"], "lockWaitMicros", event["lock_wait_micros"])  # non-zero only
+        for name, value in storage: _add_stat(state["stats"], name, value)  # 1.9: non-zero only
         if (event.get("write_conflicts") or 0) > 0: state["write_conflict_records"] += 1
         if event.get("write_target"):
             targets = state["targets"]
@@ -1781,7 +1817,7 @@ class StreamingSummary:
         for state in sorted(self.slow_groups.values(), key=lambda item: (-item["count"], str(item["namespace"]), str(item["plan_summary"])))[:50]:
             stats = {name: _render_stat(value) for name, value in state["stats"].items()}
             hoisted, occurrences = _slow_group_occurrences(state)
-            item = {"namespace": state["namespace"], "plan_summary": state["plan_summary"], "query_hash": state["query_hash"], "app_names": sorted(state["app_names"]), "count": state["count"], "duration_ms": stats.get("duration_ms"), "cpuNanos": ({**stats["cpuNanos"], "total": state["stats"]["cpuNanos"]["total"]} if stats.get("cpuNanos") else None), "keys_examined": stats.get("keys_examined"), "docs_examined": stats.get("docs_examined"), "n_returned": stats.get("n_returned"), "collscan_count": state["collscan_count"], "sort_stage_count": state["sort_stage_count"], "examined_returned_ratio_max": round(state["ratio_max"], 2), "first_seen": state["first_seen"], "last_seen": state["last_seen"], "sample_query_shape": state["sample_query_shape"], "sample_message": state["sample_message"], **hoisted, "occurrence_timestamps": occurrences}
+            item = {"namespace": state["namespace"], "plan_summary": state["plan_summary"], "query_hash": state["query_hash"], "app_names": sorted(state["app_names"]), "count": state["count"], "duration_ms": stats.get("duration_ms"), "cpuNanos": stats.get("cpuNanos"), "keys_examined": stats.get("keys_examined"), "docs_examined": stats.get("docs_examined"), "n_returned": stats.get("n_returned"), "collscan_count": state["collscan_count"], "sort_stage_count": state["sort_stage_count"], "examined_returned_ratio_max": round(state["ratio_max"], 2), "first_seen": state["first_seen"], "last_seen": state["last_seen"], "sample_query_shape": state["sample_query_shape"], "sample_message": state["sample_message"], **hoisted, "occurrence_timestamps": occurrences}
             recorded = sum(len(items) for items in state["occurrences"].values())
             if recorded < state["count"]:
                 # 1.6: make the per-group occurrence cap explicit; use the top-level `timeline` for the full time series.
@@ -1791,10 +1827,13 @@ class StreamingSummary:
                 item["occurrence_sampling"] = {"method": "time_stratified", "per_minute_cap": state["occ_cap"],
                                                "minute_thinning_rounds": state["occ_minute_thinning"]}
             if stats.get("writeConflicts"):
-                item["writeConflicts"] = {**stats["writeConflicts"], "total": state["stats"]["writeConflicts"]["total"]}
+                item["writeConflicts"] = stats["writeConflicts"]
                 item["write_conflict_records"] = state["write_conflict_records"]
             if stats.get("lockWaitMicros"):
-                item["lockWaitMicros"] = {**stats["lockWaitMicros"], "total": state["stats"]["lockWaitMicros"]["total"]}
+                item["lockWaitMicros"] = stats["lockWaitMicros"]
+            for _, name in STORAGE_STAT_FIELDS:  # 1.9: present only when a record of the group read/wrote
+                if stats.get(name):
+                    item[name] = stats[name]
             if state["targets"]:
                 item["distinct_write_targets"] = len(state["targets"])
                 item["top_write_targets"] = [{"target_id": tid, "count": count} for tid, count in state["targets"].most_common(3)]
@@ -1816,10 +1855,7 @@ class StreamingSummary:
         candidates = hot_candidates + conflict + [c for c in candidates if c["category"] != "concurrency_conflict"]
         global_stats = {"count": self.slow_global["count"], "collscan_count": self.slow_global["collscan_count"], "change_stream_count": self.slow_global["change_stream_count"]}
         for name, value in self.slow_global["stats"].items():
-            rendered = _render_stat(value)
-            if rendered:
-                rendered["total"] = value["total"]
-            global_stats[name] = rendered
+            global_stats[name] = _render_stat(value)  # 1.9: total and count are part of every statistic
         return {"summary": {"severity_counts": dict(self.severity), "component_counts": dict(self.components), "category_counts": dict(self.categories), "top_message_fingerprints": [{"fingerprint": key, "count": count} for key, count in self.messages.most_common(20)], "repeated_error_groups": len(repeated), "repeated_error_events": sum(item["count"] for item in repeated)}, "error_scan": {"total_error_events": self.error_events, "unique_error_groups": len(errors), "repeated_error_groups": len(repeated), "groups": errors}, "repeated_errors": repeated, "slow": {"operations": slow_output, "global_stats": global_stats}, "slow_operations": slow_output, "concurrency": concurrency, "timeline": self._timeline_output(), "issue_candidates": candidates, "trends": [{"bucket_start": key, **dict(sorted(value.items()))} for key, value in sorted(self.buckets.items())]}
 
 
