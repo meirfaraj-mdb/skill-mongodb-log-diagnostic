@@ -51,6 +51,8 @@ Prioritize findings by impact; when a priority_decisions document is supplied, i
 
 Every finding caused by a slow query always shows in its Evidence cell the query targeting (documents and keys examined per returned document), the storage reads (bytes read from disk per operation and the total: exact from the group `storageBytesRead.total` since parser 1.9, estimated from sampled occurrences for older extracts) and the CPU time (total, average and max, human readable such as `1h 02m 03s` or `850 ms`, never raw nanoseconds). When a priority_decisions entry is supplied, copy its `evidence_metrics` text; say `not reported` for a metric the log does not contain.
 
+Since parser 1.10 each `trends` bucket carries the CPU time and disk bytes read/written by slow operations (`slow_cpu_nanos_total`, `slow_storage_bytes_read_total`, `slow_storage_bytes_written_total`) and the top 3 query hashes of each (`top_cpu_query_hashes`, `top_disk_read_query_hashes`, `top_disk_write_query_hashes`). Use them in Trends and correlations to name the hours when slow-operation CPU or disk activity peaked and the query hash that dominated each peak, with its share of the bucket. They cover slow operations only: never present them as the node's total CPU or disk usage. The node report appendix already draws them as a graph; do not reproduce the per-bucket table.
+
 ## 4. Confirmed error findings
 For each repeated or material error, explain the MongoDB behavior, likely application or deployment implication, remediation, and validation steps. Include authentication failures, authorization failures, duplicate-key errors, index-build failures, WiredTiger/storage warnings, replication/availability signals, and connection/network errors when present.
 

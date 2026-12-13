@@ -52,7 +52,7 @@ import json, sys
 full = json.load(open(sys.argv[1], encoding="utf-8"))
 short = json.load(open(sys.argv[2], encoding="utf-8"))
 raw = open(sys.argv[1], encoding="utf-8").read()
-assert full["schema_version"] == "1.8", full["schema_version"]
+assert tuple(int(x) for x in full["schema_version"].split(".")) >= (1, 8), full["schema_version"]  # contention fields exist since 1.8
 
 # 1. Literal document identifiers never leak.
 assert "HOT-DOC-0001" not in raw and "bg-1" not in raw and "000000000000000000000001" not in raw

@@ -87,6 +87,7 @@ _ENV_FIELDS.update({
     "concurrency_graphs_enabled": "CONCURRENCY_GRAPHS_ENABLED",
     "concurrency_thresholds": "CONCURRENCY_THRESHOLDS",
     "advisor_appendix_enabled": "ADVISOR_APPENDIX_ENABLED",
+    "trend_graphs_enabled": "TREND_GRAPHS_ENABLED",
     "trend_increase_pct": "TREND_INCREASE_PCT", "trend_min_abs_increase": "TREND_MIN_ABS_INCREASE",
     "trend_ratio_threshold": "TREND_RATIO_THRESHOLD",
     "query_stats_skip_existing": "QUERY_STATS_SKIP_EXISTING",
@@ -120,6 +121,7 @@ _ENV_FIELDS.update({
 })
 _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled", "profiler_enabled",
                 "metrics_graphs_enabled", "resource_investigation_enabled", "advisor_appendix_enabled",
+                "trend_graphs_enabled",
                 "concurrency_findings_enabled", "concurrency_graphs_enabled",
                 "query_stats_skip_existing", "metrics_skip_existing", "report_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
                 "cluster_summary_links", "cluster_summary_require_exec_summary", "notify_preview_images", "pdf_export",

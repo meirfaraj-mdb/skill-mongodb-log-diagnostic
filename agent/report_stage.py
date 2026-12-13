@@ -260,9 +260,36 @@ def _advisor_appendix(store, layout, log_date: str, host_dir: str) -> str | None
     return body
 
 
-def _add_appendices(report_md: str, store, layout, log_date: str, host_dir: str, metrics_payload, config) -> str:
-    """APPENDIX 1 (metrics) and APPENDIX 2 (advisor), each only when its data exists."""
-    from .report_shape_mapping import append_advisor_appendix, append_metrics_appendix
+def _trend_appendix(extract, host_dir: str) -> str | None:
+    """APPENDIX 4 body (skills/log-trend-graphs): hourly CPU / disk read / disk write of slow operations with
+    the top 3 query hashes per bucket. None when the extract has no slow-operation cost. Never raises."""
+    if not isinstance(extract, dict):
+        return None
+    try:
+        from . import skills
+        skill = skills.load_skill_module("log-trend-graphs", "trend_graphs")
+    except Exception as exc:  # noqa: BLE001 - a missing skill must not break the report
+        logger.warning("Trend appendix skipped node=%s: log-trend-graphs skill not loadable error_type=%s error=%s",
+                       host_dir, type(exc).__name__, str(exc)[:200])
+        return None
+    started = time.monotonic()
+    try:
+        out = skill.build_appendix(extract, f"Node {host_dir}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Trend appendix failed node=%s error_type=%s error=%s", host_dir, type(exc).__name__,
+                       str(exc)[:200])
+        return None
+    if out.get("reason"):
+        logger.warning("Trend graph not rendered node=%s: %s (tables kept)", host_dir, out["reason"])
+    logger.info("Trend appendix node=%s status=%s elapsed_s=%.1f", host_dir, out.get("status"),
+                time.monotonic() - started)
+    return out.get("markdown")
+
+
+def _add_appendices(report_md: str, store, layout, log_date: str, host_dir: str, metrics_payload, config,
+                    extract=None) -> str:
+    """APPENDIX 1 (metrics), APPENDIX 2 (advisor) and APPENDIX 4 (log trends), each only when its data exists."""
+    from .report_shape_mapping import append_advisor_appendix, append_metrics_appendix, append_trend_appendix
     if metrics_payload is not None and config.get("metrics_graphs_enabled", True):
         metrics_md = _metrics_appendix(metrics_payload, host_dir)
         if metrics_md:
@@ -271,6 +298,10 @@ def _add_appendices(report_md: str, store, layout, log_date: str, host_dir: str,
         advisor_md = _advisor_appendix(store, layout, log_date, host_dir)
         if advisor_md:
             report_md = append_advisor_appendix(report_md, advisor_md)
+    if extract is not None and config.get("trend_graphs_enabled", True):
+        trend_md = _trend_appendix(extract, host_dir)
+        if trend_md:
+            report_md = append_trend_appendix(report_md, trend_md)
     return report_md
 
 
@@ -645,7 +676,8 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
     # base64 image is never altered (the advisor renderer already omits system namespaces).
     steps.mark("appendices_metrics_graph_and_advisor", metrics=metrics_payload is not None,
                graphs_enabled=config.get("metrics_graphs_enabled", True))
-    report_md = _add_appendices(report_md, store, layout, log_date, host_dir, metrics_payload, config)
+    report_md = _add_appendices(report_md, store, layout, log_date, host_dir, metrics_payload, config,
+                                extract=current)
     # Optional write-contention graph (base64 PNG) inside its section, also after the internal filter.
     steps.mark("contention_graph", incident_windows=len((findings or {}).get("incident_windows") or []),
                graphs_enabled=config.get("concurrency_graphs_enabled", True))
@@ -1301,7 +1333,8 @@ def write_fallback_report(store, layout, log_date, host_dir, log_name, error, co
             stats_key = layout.query_stats(log_date, host_dir)
             report_md = append_reported_shapes(
                 report_md, current, store.get_text(stats_key) if store.exists(stats_key) else None)
-        report_md = _add_appendices(report_md, store, layout, log_date, host_dir, metrics_payload, config)
+        report_md = _add_appendices(report_md, store, layout, log_date, host_dir, metrics_payload, config,
+                                    extract=current)
     except Exception as exc:
         logger.warning("Fallback appendix failed node=%s error_type=%s", host_dir, type(exc).__name__)
     uri = store.put_text(layout.report(log_date, host_dir, log_name, "report.md"),

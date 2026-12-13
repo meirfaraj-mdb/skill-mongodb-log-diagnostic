@@ -59,7 +59,7 @@ class Inventory(unittest.TestCase):
         inv = skills.inventory(ROOT / "skills")
         self.assertEqual(inv["missing"], [])
         self.assertEqual(sorted(inv["present"]), sorted(skills.EXPECTED_SKILL_FILES))
-        self.assertEqual(len(skills.EXPECTED_SKILL_FILES), 7)
+        self.assertEqual(len(skills.EXPECTED_SKILL_FILES), 8)
 
     def test_missing_files_are_listed_with_effect(self):
         with tempfile.TemporaryDirectory() as tmp:

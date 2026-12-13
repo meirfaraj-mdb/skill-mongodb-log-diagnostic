@@ -1,6 +1,6 @@
 # Extracted signal reference
 
-Applies to parser version 1.9 (`metadata.parser_version`). Sections and fields marked 1.5, 1.6, 1.7, 1.8 or 1.9 are absent from older extractions; when analyzing an older file, report them as "not extracted by this parser version", not as zero.
+Applies to parser version 1.10 (`metadata.parser_version`). Sections and fields marked 1.5, 1.6, 1.7, 1.8, 1.9 or 1.10 are absent from older extractions; when analyzing an older file, report them as "not extracted by this parser version", not as zero.
 
 ## AI-facing file description
 
@@ -19,7 +19,7 @@ The wrapper emits `extractionOccurence.json` with these top-level sections and a
 - `slow`: aggregated slow-operation evidence under `operations` plus `global_stats` for total slow count, COLLSCAN count, change-stream count, and duration, CPU, keys/docs examined, returned-document, and (parser 1.9) storage read/write bytes and time statistics, each with its `total`. Explicit MongoDB `msg: "Slow query"` records are included even when their duration is below the configured threshold.
 - `slow_operations`: backward-compatible alias of `slow.operations`.
 - `issue_candidates`: grouped candidates with category, severity, recurrence, first/last seen, affected components, and evidence metrics. Since 1.7, `hot_write_target` candidates come first, then `concurrency_conflict`, so consumers that cap the list keep the contention evidence.
-- `trends`: chronological buckets for errors, warnings, slow operations, write conflicts, and candidate categories.
+- `trends`: chronological buckets for errors, warnings, slow operations, write conflicts, and candidate categories; since 1.10 also the CPU time and disk bytes read/written by slow operations in the bucket, with the top 3 query hashes of each.
 - `concurrency` (parser 1.6): write-conflict totals and breakdowns, lock-wait and flow-control totals, transaction outcomes, conflict error codes, and `hot_write_targets` — single documents (equality targets) written repeatedly. Parser 1.8 adds `write_conflict_documents` and `write_conflict_queries` (only when write conflicts were logged). See section 8.
 - `timeline` (parser 1.6): uncapped per-minute counters for slow load, CPU, write-concern wait, write conflicts, lock wait, and transaction outcomes. See section 9.
 - `quality`: parsed, skipped, malformed, and unsupported-record counts.
@@ -85,7 +85,7 @@ The root object normally contains:
 - `slow.global_stats`: totals and statistics across all slow records accepted by the extractor.
 - `slow_operations`: compatibility alias containing the same array as `slow.operations`.
 - `issue_candidates`: category-level and repeated-error candidates; these are observations to investigate, not confirmed root causes.
-- `trends`: time-bucket counters.
+- `trends`: time-bucket counters and (1.10) slow-operation CPU/disk totals with the top query hashes per bucket (section 10).
 - `concurrency`: write conflicts, lock wait, flow control, transactions, and hot write targets (1.6).
 - `timeline`: uncapped per-minute load and concurrency counters (1.6).
 - `ftdc`: optional FTDC resource, concurrency, and temporal-correlation data.
@@ -297,3 +297,14 @@ Interpretation rule: one `target_id` with a large `count`, a high `share_of_name
 Per-minute keys (zero values omitted): `slow` (slow records), `slowCpuMs`, `slowDurationMs`, `writeConcernWaitMs`, `writeConflicts`, `conflictRecords`, `lockWaitMs`, `flowControlMs`, `queueMs`, `conflictErrors`, `txnCommitted`, `txnAborted`, `temporarilyUnavailable`. `peak_minutes` lists the top 10 minutes per metric, each with the minute's `slow` count for context. At most 20,160 minutes (14 days) are kept; records in later new minutes are counted in `dropped_records`. `slowCpuMs` covers logged slow operations only; it is not node CPU utilization — use FTDC or Atlas metrics for that.
 
 Sum of `slow` across all minutes equals `slow.global_stats.count` for timestamped records; use this as a consistency check.
+
+### 10. Trend buckets (slow-operation cost, parser 1.10)
+
+`trends[]` has one object per `metadata.bucket_minutes` bucket (60 by default), keyed by `bucket_start` (UTC). Besides the counters (`errors`, `warnings`, `slow_operations`, `write_conflicts`, candidate categories), since 1.10 a bucket with slow-operation cost carries:
+
+- `slow_cpu_nanos_total`: sum of `cpuNanos` of the bucket's slow records.
+- `slow_storage_bytes_read_total`, `slow_storage_bytes_written_total`, `slow_storage_time_reading_micros_total`, `slow_storage_time_writing_micros_total`: sums of `storage.data.bytesRead`, `bytesWritten`, `timeReadingMicros`, `timeWritingMicros`.
+- `top_cpu_query_hashes`, `top_disk_read_query_hashes`, `top_disk_write_query_hashes`: up to 3 objects `{query_hash, namespace, count}` plus the metric (`cpu_nanos`, `bytes_read` or `bytes_written`), largest first, ranked per `(query_hash, namespace)`. `count` is the number of the hash's slow records in the bucket that had CPU or storage cost. `query_hash` is null for operations without a hash.
+- `top_query_hashes_capped_ops`: present when a bucket had more than 5,000 distinct `(query_hash, namespace)` pairs; those operations are in the totals but not ranked.
+
+Totals are exact over every slow record (not a sample). A field is absent when its value is zero. Only slow records are counted: use them to say which query hash dominated the slow-operation CPU or disk activity in an hour, not the node's total CPU or disk usage (use metrics for that). The node report shows them in APPENDIX 4 (graph and tables).
