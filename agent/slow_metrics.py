@@ -5,9 +5,11 @@ group(s) of its query hash:
 
 - Query targeting: documents (and index keys) examined per returned document, from the group averages,
   plus the group's maximum examined/returned ratio.
-- Storage: ``storage.data.bytesRead`` / ``timeReadingMicros`` of the retained occurrences. The extractor
-  keeps a time-stratified sample of occurrences, so storage figures are per sampled operation and the day
-  total is an estimate (average per sampled operation x count).
+- Storage: since parser 1.9 the group carries exact ``storageBytesRead`` / ``storageTimeReadingMicros`` /
+  ``storageBytesWritten`` / ``storageTimeWritingMicros`` statistics over every record (``total`` and ``count``),
+  used as is. Older extracts only have ``storage.data.bytesRead`` / ``timeReadingMicros`` of the retained
+  occurrences: a time-stratified sample, so storage figures are per sampled operation and the day total is an
+  estimate (average per sampled operation x count).
 - CPU: ``cpuNanos`` total / average / max, pretty-printed (``1h 02m 03s``, ``850 ms``).
 
 Metrics of several groups (one hash with several plans, or one hash on several nodes) can be combined.
@@ -75,6 +77,11 @@ def _ratio(value) -> str:
 
 
 # --------------------------------------------------------------------------- extraction
+# Exact group-level storage statistics written by parser >= 1.9 (metric key -> extraction field).
+EXACT_STORAGE = {"bytes_read_total": "storageBytesRead", "time_reading_us_total": "storageTimeReadingMicros",
+                 "bytes_written_total": "storageBytesWritten", "time_writing_us_total": "storageTimeWritingMicros"}
+
+
 def _storage_samples(op: dict):
     """(bytesRead, timeReadingMicros) per retained occurrence; a group-level storage applies to all."""
     hoisted = op.get("storage") if isinstance(op.get("storage"), dict) else None
@@ -114,6 +121,13 @@ def from_group(op: dict) -> dict:
     }
     if metrics["cpu_ns_total"] is None and metrics["cpu_ns_avg"] is not None:
         metrics["cpu_ns_total"] = metrics["cpu_ns_avg"] * count
+    exact = {key: _stat(op, name, "total") for key, name in EXACT_STORAGE.items()}
+    if any(value is not None for value in exact.values()):  # parser >= 1.9: every record, not a sample
+        metrics.update({"storage_exact": True, **{key: value or 0.0 for key, value in exact.items()},
+                        "storage_read_ops": int(_stat(op, "storageBytesRead", "count") or 0),
+                        "storage_write_ops": int(_stat(op, "storageBytesWritten", "count") or 0)})
+        if _stat(op, "storageBytesRead", "max") is not None:
+            metrics["bytes_read_max"] = _stat(op, "storageBytesRead", "max")
     return {k: (round(v, 2) if isinstance(v, float) else v) for k, v in metrics.items()}
 
 
@@ -135,6 +149,10 @@ def combine(items: list[dict]) -> dict:
     out["cpu_ns_total"] = sum(totals) if totals else None
     for key in ("storage_sampled_ops", "storage_ops_with_reads", "bytes_read_sampled", "time_reading_us_sampled"):
         out[key] = sum(_num(m.get(key)) or 0 for m in items)
+    if all(m.get("storage_exact") for m in items):  # mixed parser versions fall back to the sampled figures
+        out["storage_exact"] = True
+        for key in (*EXACT_STORAGE, "storage_read_ops", "storage_write_ops"):
+            out[key] = sum(_num(m.get(key)) or 0 for m in items)
     return out
 
 
@@ -158,7 +176,30 @@ def query_targeting_text(m: dict) -> str:
     return f"Query targeting: avg {examined} examined per op, {returned}{tail}"
 
 
+def _exact_storage_text(m: dict) -> str:
+    count = _num(m.get("count")) or 0
+    read_ops, write_ops = int(m.get("storage_read_ops") or 0), int(m.get("storage_write_ops") or 0)
+    read, written = _num(m.get("bytes_read_total")) or 0.0, _num(m.get("bytes_written_total")) or 0.0
+    if not read and not written:
+        return f"Storage: no disk reads in {count:,.0f} ops (data served from cache)"
+    parts = []
+    if read:
+        reading = (_num(m.get("time_reading_us_total")) or 0.0) / count if count else 0.0
+        parts.append(f"avg {human_bytes(read / count if count else read)} read/op, max {human_bytes(m.get('bytes_read_max'))}, "
+                     f"{human_bytes(read)} total ({read_ops / count if count else 0:.0%} of {count:,.0f} ops read from disk"
+                     + (f", avg {human_duration_ns(reading * 1000)} reading" if reading else "") + ")")
+    else:
+        parts.append(f"no disk reads in {count:,.0f} ops")
+    if written:
+        writing = _num(m.get("time_writing_us_total")) or 0.0
+        parts.append(f"{human_bytes(written)} written by {write_ops:,} op{'' if write_ops == 1 else 's'}"
+                     + (f" ({human_duration_ns(writing * 1000)} writing)" if writing else ""))
+    return "Storage: " + ", ".join(parts)
+
+
 def storage_text(m: dict) -> str:
+    if m.get("storage_exact"):
+        return _exact_storage_text(m)
     sampled = int(m.get("storage_sampled_ops") or 0)
     with_reads = int(m.get("storage_ops_with_reads") or 0)
     if not sampled:

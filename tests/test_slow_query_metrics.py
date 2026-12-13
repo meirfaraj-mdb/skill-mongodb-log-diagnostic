@@ -71,6 +71,57 @@ class MetricsTextTest(unittest.TestCase):
         self.assertEqual(m["storage_sampled_ops"], 4)
 
 
+def exact_slow(count=1000, read=None, written=None):
+    """Group of a parser >= 1.9 extract: exact storage statistics over every record (total/count)."""
+    op = rich_slow(count)
+    if read:
+        op["storageBytesRead"] = {"min": MIB, "median": 2 * MIB, "max": 8 * MIB, "avg": read[0] / read[1],
+                                  "total": read[0], "count": read[1]}
+        op["storageTimeReadingMicros"] = {"min": 100, "median": 500, "max": 9000, "avg": 5000 / read[1],
+                                          "total": 5000, "count": read[1]}
+    if written:
+        op["storageBytesWritten"] = {"min": 512, "median": 512, "max": 4096, "avg": written[0] / written[1],
+                                     "total": written[0], "count": written[1]}
+        op["storageTimeWritingMicros"] = {"min": 10, "median": 20, "max": 40, "avg": 2000 / written[1],
+                                          "total": 2000, "count": written[1]}
+    return op
+
+
+class ExactStorageTest(unittest.TestCase):
+    """Parser 1.9 group storage statistics are exact (every record), not estimated from the sample."""
+
+    def test_exact_totals_replace_the_estimate(self):
+        m = sm.from_group(exact_slow(1000, read=(500 * MIB, 250)))
+        self.assertTrue(m["storage_exact"])
+        self.assertEqual((m["bytes_read_total"], m["storage_read_ops"], m["bytes_read_max"]), (500 * MIB, 250, 8 * MIB))
+        text = sm.storage_text(m)
+        self.assertEqual(text, "Storage: avg 512 KiB read/op, max 8.0 MiB, 500 MiB total (25% of 1,000 ops read "
+                               "from disk, avg 5.0 µs reading)")
+        self.assertNotIn("est.", text)
+
+    def test_writes_are_shown(self):
+        text = sm.storage_text(sm.from_group(exact_slow(10, read=(10 * MIB, 10), written=(3 * MIB, 1))))
+        self.assertIn("10 MiB total (100% of 10 ops read from disk", text)
+        self.assertIn("3.0 MiB written by 1 op (2.0 ms writing)", text)
+        self.assertIn("no disk reads in 10 ops, 3.0 MiB written by 1 op",
+                      sm.storage_text(sm.from_group(exact_slow(10, written=(3 * MIB, 1)))))
+
+    def test_legacy_extract_keeps_the_sampled_estimate(self):
+        m = sm.from_group(rich_slow())
+        self.assertNotIn("storage_exact", m)
+        self.assertIn("est. total", sm.storage_text(m))
+
+    def test_combine_sums_exact_only_when_every_group_is_exact(self):
+        a, b = sm.from_group(exact_slow(1000, read=(100 * MIB, 100))), sm.from_group(exact_slow(3000, read=(300 * MIB, 300)))
+        m = sm.combine([a, b])
+        self.assertTrue(m["storage_exact"])
+        self.assertEqual((m["bytes_read_total"], m["storage_read_ops"], m["count"]), (400 * MIB, 400, 4000))
+        self.assertIn("400 MiB total (10% of 4,000 ops", sm.storage_text(m))
+        mixed = sm.combine([a, sm.from_group(rich_slow(3000))])  # mixed parser versions: sampled fallback
+        self.assertNotIn("storage_exact", mixed)
+        self.assertIn("est. total", sm.storage_text(mixed))
+
+
 class DecisionAndAnnotationTest(unittest.TestCase):
     def setUp(self):
         self.rules = rules()

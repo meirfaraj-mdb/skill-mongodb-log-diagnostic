@@ -1,6 +1,6 @@
 # Extracted signal reference
 
-Applies to parser version 1.8 (`metadata.parser_version`). Sections and fields marked 1.5, 1.6, 1.7 or 1.8 are absent from older extractions; when analyzing an older file, report them as "not extracted by this parser version", not as zero.
+Applies to parser version 1.9 (`metadata.parser_version`). Sections and fields marked 1.5, 1.6, 1.7, 1.8 or 1.9 are absent from older extractions; when analyzing an older file, report them as "not extracted by this parser version", not as zero.
 
 ## AI-facing file description
 
@@ -16,7 +16,7 @@ The wrapper emits `extractionOccurence.json` with these top-level sections and a
 - `mongodbServer` (parser 1.8): the server version logged in `buildInfo` (`version`, `major_minor`, `source`, `status`), used for the MongoDB server CVE review.
 - `driverCompatibility`: bundled analysis of client-driver metadata and incompatibility messages, including compatible-driver versions and `incompatible_drivers`; each driver version includes distinct IPs, application names, and platform names.
 - `summary`: severity, component, message-fingerprint, issue-category, and time-bucket counts.
-- `slow`: aggregated slow-operation evidence under `operations` plus `global_stats` for total slow count, COLLSCAN count, change-stream count, duration statistics, and CPU statistics. Explicit MongoDB `msg: "Slow query"` records are included even when their duration is below the configured threshold.
+- `slow`: aggregated slow-operation evidence under `operations` plus `global_stats` for total slow count, COLLSCAN count, change-stream count, and duration, CPU, keys/docs examined, returned-document, and (parser 1.9) storage read/write bytes and time statistics, each with its `total`. Explicit MongoDB `msg: "Slow query"` records are included even when their duration is below the configured threshold.
 - `slow_operations`: backward-compatible alias of `slow.operations`.
 - `issue_candidates`: grouped candidates with category, severity, recurrence, first/last seen, affected components, and evidence metrics. Since 1.7, `hot_write_target` candidates come first, then `concurrency_conflict`, so consumers that cap the list keep the contention evidence.
 - `trends`: chronological buckets for errors, warnings, slow operations, write conflicts, and candidate categories.
@@ -143,7 +143,7 @@ Important group fields are:
 - `query_hash`: group query hash when present.
 - `app_names`: distinct application names in the group.
 - `count`: number of slow records in this group.
-- `duration_ms`, `cpuNanos`, `keys_examined`, `docs_examined`, and `n_returned`: statistics objects when values were present.
+- `duration_ms`, `cpuNanos`, `keys_examined`, `docs_examined`, and `n_returned`: statistics objects (`{min, median, max, avg, total, count}`, see section 5) when values were present.
 - `collscan_count` and `sort_stage_count`: counts within the group.
 - `examined_returned_ratio_max`: maximum examined-to-returned ratio using the larger of keys/docs examined.
 - `first_seen` and `last_seen`: normalized UTC timestamps.
@@ -154,6 +154,7 @@ Important group fields are:
 - `occurrence_sampling` (1.7): present with `occurrences_truncated`: `{method: "time_stratified", per_minute_cap, minute_thinning_rounds}`. The retained occurrences are at most `per_minute_cap` per UTC minute across the whole log day (`minute_thinning_rounds > 0`: every other minute was also dropped that many times), so every active period keeps samples.
 - `writeConflicts` (1.6): `{min, median, max, avg, total}` over records that reported `writeConflicts > 0`, plus `write_conflict_records` (how many records had conflicts). Absent when no record of the group conflicted.
 - `lockWaitMicros` (1.6): statistics including `total` over records with lock-acquisition wait (sum of `locks.*.timeAcquiringMicros`).
+- `storageBytesRead`, `storageTimeReadingMicros`, `storageBytesWritten`, `storageTimeWritingMicros` (1.9): statistics over every record of the group (not only the retained occurrences) from the `storage.data` object (`bytesRead`, `timeReadingMicros`, `bytesWritten`, `timeWritingMicros`). Zero values are skipped, so each statistic covers only the records that read from or wrote to disk: its `count` is the number of such records and `total` the exact group sum. Absent when no record of the group reported a non-zero value (data served from cache, or `storage: {}`).
 - `distinct_write_targets` and `top_write_targets` (1.6): for update/delete/findAndModify groups with an equality filter, the number of distinct target documents and the three most frequent `{target_id, count}`. One target holding most of `count` means the group is a single hot document, not a broad workload.
 - `occurrence_timestamps`: full-file occurrence evidence only.
 
@@ -179,14 +180,21 @@ Lossless trimming since parser 1.5: `namespace` is never repeated per occurrence
   "count": 3,
   "collscan_count": 3,
   "change_stream_count": 1,
-  "duration_ms": {"min": 111.0, "median": 1250.0, "max": 1500.0, "avg": 953.67, "total": 2861.0},
-  "cpuNanos": {"min": 5000000.0, "median": 6000000.0, "max": 120350711.0, "avg": 43785237.0, "total": 131355711.0}
+  "duration_ms": {"min": 111.0, "median": 1250.0, "max": 1500.0, "avg": 953.67, "total": 2861.0, "count": 3},
+  "cpuNanos": {"min": 5000000.0, "median": 6000000.0, "max": 120350711.0, "avg": 43783570.33, "total": 131350711.0, "count": 3},
+  "docs_examined": {"min": 1443.0, "median": 1500.0, "max": 1700.0, "avg": 1547.67, "total": 4643.0, "count": 3},
+  "keys_examined": {"min": 0.0, "median": 0.0, "max": 0.0, "avg": 0.0, "total": 0.0, "count": 3},
+  "n_returned": {"min": 0.0, "median": 2.0, "max": 2.0, "avg": 1.33, "total": 4.0, "count": 3},
+  "storageBytesRead": {"min": 4096.0, "median": 6144.0, "max": 8192.0, "avg": 6144.0, "total": 12288.0, "count": 2},
+  "storageTimeReadingMicros": {"min": 150.0, "median": 200.0, "max": 250.0, "avg": 200.0, "total": 400.0, "count": 2}
 }
 ```
 
 Since 1.6, `global_stats.writeConflicts` (statistics with `total`) is present when any slow record reported write conflicts; its statistics cover only conflicting records.
 
-`count` is the number of accepted slow log records. `collscan_count` is the number of those records whose plan summary contains `COLLSCAN`. `change_stream_count` is the number recognized as change-stream operations. Statistic objects use `min`, `median`, `max`, and `avg`; `total` is included for global CPU/duration statistics and group CPU statistics when available. A `null` statistic means the source records did not provide that metric.
+Since 1.9, `global_stats` also carries `keys_examined`, `docs_examined`, `n_returned`, and the storage statistics `storageBytesRead`, `storageTimeReadingMicros`, `storageBytesWritten`, and `storageTimeWritingMicros` (same rules as the group fields in section 4: non-zero values only, so `count` is the number of slow records that read or wrote and `total` is the exact sum over every slow record, not a sample). Use the storage totals for "how much did slow operations read from disk" instead of extrapolating from occurrences; `storageBytesRead.count / count` is the share of slow records that went to disk. A missing storage key means no slow record reported a non-zero value (or the extract is older than 1.9: check `metadata.parser_version`).
+
+`count` is the number of accepted slow log records. `collscan_count` is the number of those records whose plan summary contains `COLLSCAN`. `change_stream_count` is the number recognized as change-stream operations. Statistic objects use `min`, `median`, `max`, `avg`, `total`, and `count` (since 1.9 every statistic, group or global, carries `total` and `count`; up to 1.8 `total` was only on CPU, duration, write-conflict, and lock-wait statistics). `count` is the number of records that reported the metric, which can be lower than the group or global `count`; `avg` is `total / count`. `median` is computed on the first 2,048 values of the metric; `min`, `max`, `avg`, and `total` are exact. A `null` statistic means the source records did not provide that metric.
 
 ### 6. Full versus short occurrence behavior
 
