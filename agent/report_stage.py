@@ -1650,6 +1650,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             logger.exception("Node-report cluster summary failed error_type=%s error=%s", type(exc).__name__,
                              str(exc)[:300])
     generated = bool(regenerated or cluster_uri or node_reports_uri)
+    # After the summaries: manifest, notifications, related documents, PDF (SIGTERM / keep-alive show the step).
+    finish = diag.Steps("report_finish", node=log_date)
     manifest_key = layout.cluster_report(log_date, "manifest.json")
     # Kept summaries whose notification result is missing, failed or out of date are notified now.
     from . import notifications as _notifications
@@ -1662,7 +1664,9 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
         except (TypeError, ValueError):
             manifest = None
         if isinstance(manifest, dict):
+            finish.mark("related")
             _refresh_related(config, store, layout, log_date)
+            finish.mark("pdf")
             _export_pdf(config, store, log_date, manifest)
             if _notifications.enabled(config):
                 _notifications.log_slack_skip_for_config(
@@ -1672,6 +1676,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                     "re-sending the same finding)", level="info")
             logger.info("Reports already present for %s: nothing regenerated (use --force-report or "
                         "MONGODB_LOG_DIAG_REPORT_SKIP_EXISTING=false)", log_date)
+            finish.done()
             return {**manifest, "status": "skipped_existing",
                     "skipped_existing": [f"{r['node']}/{r['log_name']}" for r in results]}
     cluster_uri = cluster_uri or kept_summaries.get("extract")
@@ -1696,6 +1701,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                             + [f"cluster/{v}" for v in kept_summaries],
         "regenerated": {"node_reports": regenerate_reasons, "cluster_summaries": summary_reasons},
     }
+    finish.mark("manifest")
     store.put_text(layout.cluster_report(log_date, "manifest.json"),
                    json.dumps(manifest, indent=2), "application/json")
     notified = None
@@ -1707,14 +1713,18 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     if (cluster_uri or node_reports_uri) and (generated or notify_missing):
         if notify_missing:
             logger.info("Notifications missing, failed or out of date for %s: running them on the kept cluster summary", log_date)
+        finish.mark("notifications")
         notified = _run_notifications(config, log_date, store)
         if notified is not None:
             manifest["notifications"] = notified
             store.put_text(layout.cluster_report(log_date, "manifest.json"),
                            json.dumps(manifest, indent=2), "application/json")
     if cluster_uri or node_reports_uri:  # after notifications, so the tickets of the day are listed (or why not)
+        finish.mark("related")
         _refresh_related(config, store, layout, log_date, notified)
+    finish.mark("pdf")
     _export_pdf(config, store, log_date, manifest)
+    finish.done()
     if summary_only and not (cluster_uri or node_reports_uri):
         raise RuntimeError("Cluster summary generation disabled or failed")
     if not results:

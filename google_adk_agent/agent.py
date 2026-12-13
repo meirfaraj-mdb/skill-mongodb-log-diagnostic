@@ -11,6 +11,10 @@ Model calls: the orchestration model is wrapped by agent/adk_streaming.py so eve
 (streamGenerateContent), even when the request's run_config does not ask for SSE (ADK's default is a
 non-streamed generateContent: "Sending out request ... stream: False"). MONGODB_LOG_DIAG_ADK_STREAM=false
 restores ADK's per-request choice.
+
+Keep-alive: while a stage tool runs, the agent sends a keep-alive event on the response stream every
+MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS (default 30, 0 = off; google_adk_agent/keepalive.py), so bytes reach
+the client during long stages. Each one is logged as ``ADK keepalive sent``.
 """
 
 from __future__ import annotations
@@ -272,6 +276,15 @@ def build_root_agent():
     """Construct the ADK agent with non-secret model configuration."""
     model = _streamed(_orchestration_model_from_env())
     from google.adk.agents import LlmAgent
+    from .keepalive import keepalive_agent_class, keepalive_seconds
+    interval = keepalive_seconds()
+    if interval > 0:
+        LlmAgent = keepalive_agent_class(LlmAgent)  # noqa: N806 - same constructor, keep-alive events added
+        logger.info("ADK keepalive every %.0fs on the response stream while a stage runs "
+                    "(MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS, 0 = off)", interval)
+    else:
+        logger.info("ADK keepalive off (MONGODB_LOG_DIAG_ADK_KEEPALIVE_SECONDS=0): no byte is sent while a stage "
+                    "runs")
 
     if _stagewise():
         instruction = _stagewise_instruction(_existing_bucket_mode())
