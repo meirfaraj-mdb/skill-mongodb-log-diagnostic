@@ -60,6 +60,12 @@ _ENV_FIELDS = {
     "prompt_cache": "PROMPT_CACHE", "llm_batch": "LLM_BATCH",
     "llm_batch_poll_seconds": "LLM_BATCH_POLL_SECONDS", "llm_batch_timeout_seconds": "LLM_BATCH_TIMEOUT_SECONDS",
     "llm_batch_fallback_sync": "LLM_BATCH_FALLBACK_SYNC", "llm_batch_gcs_uri": "LLM_BATCH_GCS_URI",
+    # Local / self-hosted report model (llm_provider=local, agent/llm.py LocalLLM).
+    "local_llm_api": "LOCAL_LLM_API", "local_llm_base_url": "LOCAL_LLM_BASE_URL",
+    "local_llm_model": "LOCAL_LLM_MODEL", "local_llm_num_ctx": "LOCAL_LLM_NUM_CTX",
+    "local_llm_timeout_seconds": "LOCAL_LLM_TIMEOUT_SECONDS", "local_llm_stream": "LOCAL_LLM_STREAM",
+    "local_llm_gpu_layers": "LOCAL_LLM_GPU_LAYERS", "local_llm_threads": "LOCAL_LLM_THREADS",
+    "local_llm_cache_dir": "LOCAL_LLM_CACHE_DIR",
 }
 _ENV_FIELDS.update({
     "observability_enabled": "OBSERVABILITY_ENABLED", "deployment_type": "DEPLOYMENT_TYPE",
@@ -118,14 +124,15 @@ _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled
                 "query_stats_skip_existing", "metrics_skip_existing", "report_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
                 "cluster_summary_links", "cluster_summary_require_exec_summary", "notify_preview_images", "pdf_export",
                 "jira_comment_on_existing", "anthropic_stream", "vertex_stream",
-                "prompt_cache", "llm_batch", "llm_batch_fallback_sync"}
+                "prompt_cache", "llm_batch", "llm_batch_fallback_sync", "local_llm_stream"}
 _JSON_FIELDS = {"observability_sources": dict, "atlas_process_ids": dict, "ops_manager_host_ids": dict,
                 "query_plan_requests": list, "metrics_graph_groups": list, "metrics_graph_config": dict,
                 "resource_thresholds": dict, "concurrency_thresholds": dict, "notify_env_overrides": dict, "jira_priority_map": dict,
                 "jira_extra_fields": dict}
 _INT_FIELDS = {"http_timeout_seconds", "max_retries", "slow_ms", "expected_node_count",
                "report_max_tokens", "report_max_input_chars", "vertex_timeout_seconds",
-               "llm_batch_poll_seconds", "llm_batch_timeout_seconds"}
+               "llm_batch_poll_seconds", "llm_batch_timeout_seconds",
+               "local_llm_num_ctx", "local_llm_timeout_seconds", "local_llm_gpu_layers", "local_llm_threads"}
 _INT_FIELDS.update({"mongodb_timeout_ms", "mongodb_max_time_ms", "observability_max_rows",
                     "index_stats_max_collections", "query_shape_window_hours", "query_stats_max_summaries",
                     "observability_api_max_pages", "trend_increase_pct", "trend_min_abs_increase",
@@ -368,4 +375,6 @@ def get_llm(config: dict):
         if config.get("cloud") != "local":
             raise ValueError("claude_cli is for locally executed runs only")
         return llm.ClaudeCLILLM(config)
-    raise ValueError(f"Unknown or missing llm_provider {provider!r} (bedrock|vertex|anthropic|claude_cli)")
+    if provider == "local":
+        return llm.LocalLLM(config)
+    raise ValueError(f"Unknown or missing llm_provider {provider!r} (bedrock|vertex|anthropic|claude_cli|local)")

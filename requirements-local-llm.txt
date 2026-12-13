@@ -1,0 +1,13 @@
+# Optional: local model for the reports (MONGODB_LOG_DIAG_LLM_PROVIDER=local) and/or the ADK agent
+# (MONGODB_LOG_DIAG_ADK_PROVIDER=local). The default "embedded" mode runs the model inside the Python
+# process (llama.cpp): no Ollama or other server. Not installed by the cloud deployments.
+#
+# Apple Silicon: recent llama-cpp-python builds Metal by default. Prebuilt wheels:
+#   pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/metal
+# NVIDIA: CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python --no-cache-dir
+llama-cpp-python>=0.3.34          # Gemma 4 architecture
+huggingface-hub>=0.23             # first-use download of the GGUF (Llama.from_pretrained)
+# ADK agent on the local model (adk web / adk run). Not needed for local reports only.
+# google-adk==1.39.1
+# Only for MONGODB_LOG_DIAG_ADK_MODEL=ollama_chat/... or openai/... (external server):
+# litellm>=1.65.5

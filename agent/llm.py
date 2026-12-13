@@ -15,6 +15,11 @@ Cost controls:
   cachePoint). Later nodes and continuations read it at about 10% of the input price. Gemini on
   Vertex caches repeated prefixes implicitly. Usage logs show the cache read/write token counts.
 - Batch API (MONGODB_LOG_DIAG_LLM_BATCH, default false): see agent/llm_batch.py.
+
+Local models (llm_provider=local, LocalLLM): by default the model runs inside this process
+(llama.cpp via llama-cpp-python, agent/embedded_llm.py; default Gemma 4 12B GGUF, no server).
+Optional: an Ollama server (native /api/chat) or any OpenAI-compatible server (/v1/chat/completions),
+reached with the standard library. No batch API or prompt-cache marker.
 """
 from __future__ import annotations
 
@@ -1045,3 +1050,290 @@ class ClaudeCLILLM:
         if not result.stdout.strip():
             raise RuntimeError("Claude CLI returned an empty report")
         return result.stdout.strip()
+
+
+# ---- Local / self-hosted models (Ollama native API or any OpenAI-compatible server) -----------
+DEFAULT_LOCAL_LLM_MODEL = "gemma4:12b"  # Ollama / OpenAI-compatible servers; embedded: embedded_llm.DEFAULT_EMBEDDED_MODEL
+DEFAULT_LOCAL_LLM_NUM_CTX = 65536
+LOCAL_LLM_APIS = ("embedded", "ollama", "openai")
+_LOCAL_DEFAULT_URLS = {"ollama": "http://localhost:11434", "openai": "http://localhost:8000/v1"}
+_LOCAL_HTTP_HOSTS = _LOCAL_HOSTS | {"host.docker.internal"}
+_LOCAL_RETRY_STATUSES = {429, 502, 503, 504}
+
+
+def _local_setting(config: dict, key: str, env: str, default=None):
+    value = config.get(key)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        value = os.environ.get(env)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    return value.strip() if isinstance(value, str) else value
+
+
+def _http_allowed_host(host: str) -> bool:
+    """http is accepted for loopback, private/link-local addresses and *.local / Docker host names."""
+    host = host.lower()
+    if host in _LOCAL_HTTP_HOSTS or host.endswith(".local") or host.endswith(".localhost"):
+        return True
+    import ipaddress
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private or address.is_link_local
+
+
+def resolve_local_llm_base_url(value, api: str) -> str:
+    """Validated base URL of the local model server (no credentials, query or fragment).
+
+    ollama: the server root (http://localhost:11434); /api/chat is appended.
+    openai: the API base (http://localhost:8000/v1); /chat/completions is appended unless the URL
+    already ends with it. https is always accepted; http only for local/private hosts, because the
+    prompts carry log evidence.
+    """
+    value = str(value or _LOCAL_DEFAULT_URLS[api]).strip().rstrip("/")
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ValueError("Local LLM base URL is not a valid URL") from exc
+    if parsed.scheme not in ("https", "http") or not host:
+        raise ValueError("Local LLM base URL must be an absolute http(s) URL, e.g. http://localhost:11434")
+    if parsed.scheme == "http" and not _http_allowed_host(host):
+        raise ValueError("Local LLM base URL must use https unless the host is localhost, a private IP "
+                         "address, host.docker.internal or a *.local name")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Local LLM base URL must not contain credentials, a query string or a fragment")
+    return value
+
+
+def _strip_think(text: str) -> str:
+    """Drop a leading <think>...</think> block that some local reasoning models put in the answer."""
+    stripped = text.lstrip()
+    if stripped.startswith("<think>") and "</think>" in stripped:
+        return stripped.split("</think>", 1)[1].lstrip()
+    return text
+
+
+class LocalLLM:
+    """Report generation on a local model (for example Gemma).
+
+    MONGODB_LOG_DIAG_LOCAL_LLM_API=embedded (default): the GGUF model runs in this process through
+    llama-cpp-python (agent/embedded_llm.py); nothing listens on a port and no prompt leaves the machine.
+    MONGODB_LOG_DIAG_LOCAL_LLM_API=ollama: POST <base>/api/chat with options.num_ctx, so the
+    long system prompt is not silently truncated by Ollama's small default context window.
+    MONGODB_LOG_DIAG_LOCAL_LLM_API=openai: POST <base>/chat/completions (vLLM, LM Studio, llama.cpp,
+    LiteLLM proxy...). Optional LOCAL_LLM_API_KEY (environment only) is sent as a Bearer token.
+    Output that stops on the token limit is continued like the cloud providers.
+    """
+
+    def __init__(self, config: dict, http_client=None, sleep=time.sleep, engine=None):
+        api = str(_local_setting(config, "local_llm_api", "MONGODB_LOG_DIAG_LOCAL_LLM_API", "embedded")).lower()
+        if api not in LOCAL_LLM_APIS:
+            raise ValueError("MONGODB_LOG_DIAG_LOCAL_LLM_API must be embedded, ollama or openai")
+        self.api = api
+        self.max_tokens = int(config.get("report_max_tokens", DEFAULT_REPORT_MAX_TOKENS))
+        self.max_continuations = int(config.get("report_max_continuations", 3))
+        self.prompt_cache = False  # llama.cpp / Ollama reuse the KV cache of a repeated prefix themselves
+        self.batch_settings = _no_batch("local", config, "local models have no batch API")
+        self.batch = False
+        if api == "embedded":
+            from . import embedded_llm
+            self._embedded_config = config
+            self.settings = embedded_llm.embedded_settings(config)  # validates before any work
+            self.model, self.num_ctx = self.settings["model"], self.settings["n_ctx"]
+            self.url = self.base_url = None
+            self.stream = False
+            self._engine = engine
+            if engine is None:
+                import importlib.util
+                if importlib.util.find_spec("llama_cpp") is None:
+                    raise RuntimeError("MONGODB_LOG_DIAG_LOCAL_LLM_API=embedded needs llama-cpp-python: "
+                                       "pip install -r requirements-local-llm.txt")
+            logger.info("Local LLM client api=embedded model=%s n_ctx=%d max_tokens=%d (loaded on first use)",
+                        self.model, self.num_ctx, self.max_tokens)
+            return
+        self.model = str(_local_setting(config, "local_llm_model", "MONGODB_LOG_DIAG_LOCAL_LLM_MODEL",
+                                        DEFAULT_LOCAL_LLM_MODEL))
+        self.base_url = resolve_local_llm_base_url(
+            _local_setting(config, "local_llm_base_url", "MONGODB_LOG_DIAG_LOCAL_LLM_BASE_URL"), api)
+        if api == "ollama":
+            for suffix in ("/api/chat", "/api"):  # accept the endpoint itself as well as the server root
+                if self.base_url.endswith(suffix):
+                    self.base_url = self.base_url[:-len(suffix)]
+                    break
+            self.url = self.base_url + "/api/chat"
+        else:
+            self.url = (self.base_url if self.base_url.endswith("/chat/completions")
+                        else self.base_url + "/chat/completions")
+        self.num_ctx = int(_local_setting(config, "local_llm_num_ctx", "MONGODB_LOG_DIAG_LOCAL_LLM_NUM_CTX",
+                                          DEFAULT_LOCAL_LLM_NUM_CTX))
+        self.timeout = int(_local_setting(config, "local_llm_timeout_seconds",
+                                          "MONGODB_LOG_DIAG_LOCAL_LLM_TIMEOUT_SECONDS", 1800))
+        if self.num_ctx <= 0 or self.timeout <= 0:
+            raise ValueError("local_llm_num_ctx and local_llm_timeout_seconds must be positive")
+        stream = config.get("local_llm_stream")
+        if stream is None:
+            from .env_bool import parse_bool_env
+            stream = parse_bool_env("MONGODB_LOG_DIAG_LOCAL_LLM_STREAM", default=True)
+        self._http = http_client or _UrllibHttp(timeout=float(self.timeout))  # max silence between bytes
+        self.stream = bool(stream) and hasattr(self._http, "stream_lines")
+        self._api_key = os.environ.get("LOCAL_LLM_API_KEY") or None
+        self._sleep = sleep
+        self.max_retries = 2
+        logger.info("Local LLM client api=%s model=%s endpoint=%s streaming=%s num_ctx=%s max_tokens=%d "
+                    "timeout_seconds=%d", self.api, self.model, self.url, self.stream,
+                    self.num_ctx if self.api == "ollama" else "server", self.max_tokens, self.timeout)
+
+    # ---- request building -------------------------------------------------------------------
+    def _headers(self) -> dict:
+        headers = {"content-type": "application/json"}
+        if self._api_key:
+            headers["authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _body(self, messages: list) -> dict:
+        if self.api == "ollama":
+            return {"model": self.model, "messages": messages, "stream": self.stream,
+                    "options": {"num_ctx": self.num_ctx, "num_predict": self.max_tokens, "temperature": 0.1}}
+        return {"model": self.model, "messages": messages, "stream": self.stream,
+                "max_tokens": self.max_tokens, "temperature": 0.1}
+
+    def _check_context(self, messages: list) -> None:
+        if self.api != "ollama":
+            return
+        chars = sum(len(m.get("content", "")) for m in messages)
+        estimated = chars // 3  # conservative: about 3-4 characters per token
+        if estimated + min(self.max_tokens, 8192) > self.num_ctx:
+            logger.warning("Local LLM prompt is about %d tokens for num_ctx=%d: Ollama truncates the start of "
+                           "the prompt (the report rules). Raise MONGODB_LOG_DIAG_LOCAL_LLM_NUM_CTX or lower "
+                           "MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS", estimated, self.num_ctx)
+
+    # ---- response parsing -------------------------------------------------------------------
+    def _assemble(self, lines) -> tuple[str, str | None, dict | None]:
+        """(text, stop, usage) from an Ollama NDJSON stream or an OpenAI SSE stream."""
+        if self.api == "ollama":
+            texts, stop, usage, done = [], None, None, False
+            for line in lines:
+                if not line.strip():
+                    continue
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise RuntimeError(f"Local LLM stream error error_message={str(chunk['error'])[:500]}")
+                texts.append((chunk.get("message") or {}).get("content", "") or "")
+                if chunk.get("done"):
+                    done, stop = True, chunk.get("done_reason")
+                    usage = {k: chunk.get(k) for k in ("prompt_eval_count", "eval_count") if k in chunk}
+                    break
+            if not done:
+                raise ConnectionError("Local LLM stream ended before done=true")
+            return "".join(texts), stop, usage
+        texts, stop, usage, seen = [], None, None, False
+        for chunk in _sse_payloads(lines):
+            seen = True
+            if isinstance(chunk.get("error"), (dict, str)):
+                raise RuntimeError(f"Local LLM stream error error_message={str(chunk['error'])[:500]}")
+            choice = (chunk.get("choices") or [{}])[0]
+            texts.append((choice.get("delta") or {}).get("content") or "")
+            stop = choice.get("finish_reason") or stop
+            usage = chunk.get("usage") or usage
+        if not seen or stop is None:
+            raise ConnectionError("Local LLM stream ended before finish_reason")
+        return "".join(texts), stop, usage
+
+    def _from_json(self, data) -> tuple[str, str | None, dict | None]:
+        if not isinstance(data, dict):
+            raise ValueError("Local LLM returned a non-object JSON response")
+        if self.api == "ollama":
+            usage = {k: data.get(k) for k in ("prompt_eval_count", "eval_count") if k in data}
+            return (data.get("message") or {}).get("content", "") or "", data.get("done_reason"), usage
+        choice = (data.get("choices") or [{}])[0]
+        return ((choice.get("message") or {}).get("content") or "", choice.get("finish_reason"),
+                data.get("usage"))
+
+    def _error(self, resp) -> RuntimeError:
+        message = None
+        try:
+            data = resp.json()
+            error = data.get("error") if isinstance(data, dict) else None
+            message = str(error.get("message") if isinstance(error, dict) else error)[:500]
+        except (ValueError, TypeError, AttributeError):
+            pass
+        hint = ""
+        if resp.status_code == 404:
+            hint = (f" hint=model {self.model!r} not found: run `ollama pull {self.model}`" if self.api == "ollama"
+                    else " hint=check the model name and that the base URL ends with /v1")
+        elif resp.status_code == 400 and message and "context" in message.lower():
+            hint = " hint=lower MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS or raise the server context length"
+        return RuntimeError(f"Local LLM HTTP {resp.status_code} endpoint={self.url} model={self.model} "
+                            f"error_message={message}{hint}")
+
+    def _embedded_call(self, messages: list, turn: int) -> tuple[str, str | None]:
+        if self._engine is None:
+            from . import embedded_llm
+            self._engine = embedded_llm.get_engine(self._embedded_config)
+        logger.info("Local LLM request starting turn=%d api=embedded model=%s", turn, self.model)
+        text, stop, _usage = self._engine.chat(messages, self.max_tokens)
+        return _strip_think(text), stop
+
+    def _call(self, messages: list, turn: int) -> tuple[str, str | None]:
+        if self.api == "embedded":
+            return self._embedded_call(messages, turn)
+        self._check_context(messages)
+        body = self._body(messages)
+        for attempt in range(self.max_retries + 1):
+            started = time.monotonic()
+            logger.info("Local LLM request starting turn=%d api=%s model=%s stream=%s", turn, self.api,
+                        self.model, self.stream)
+            try:
+                if self.stream:
+                    resp, lines = self._http.stream_lines(self.url, json=body, headers=self._headers())
+                    if lines is not None and resp.status_code < 400:
+                        if (self.api == "openai"
+                                and "text/event-stream" not in resp.headers.get("content-type", "text/event-stream")):
+                            text, stop, usage = self._from_json(json.loads("\n".join(lines) or "null"))
+                        else:
+                            text, stop, usage = self._assemble(lines)
+                        resp = None
+                else:
+                    resp = self._http.post(self.url, json=body, headers=self._headers())
+                    if resp.status_code < 400:
+                        text, stop, usage = self._from_json(resp.json())
+                        resp = None
+            except RuntimeError:
+                raise
+            except (urlerror.URLError, ConnectionError, OSError) as exc:
+                if attempt >= self.max_retries:
+                    logger.error("Local LLM request failed endpoint=%s error_type=%s", self.url, type(exc).__name__)
+                    raise RuntimeError(f"Local LLM request to {self.url} failed ({type(exc).__name__}); is the "
+                                       f"server running and reachable (Ollama: `ollama serve`)?") from exc
+                logger.warning("Local LLM transport error endpoint=%s error_type=%s retry=%d",
+                               self.url, type(exc).__name__, attempt + 1)
+                self._sleep(min(2.0 ** attempt, 30.0))
+                continue
+            if resp is not None:
+                if resp.status_code in _LOCAL_RETRY_STATUSES and attempt < self.max_retries:
+                    logger.warning("Local LLM HTTP %s endpoint=%s retry=%d", resp.status_code, self.url, attempt + 1)
+                    self._sleep(min(2.0 ** attempt, 30.0))
+                    continue
+                raise self._error(resp)
+            logger.info("Local LLM request done turn=%d elapsed=%.1fs stop=%s usage=%s",
+                        turn, time.monotonic() - started, stop, usage)
+            return _strip_think(text), stop
+        raise RuntimeError("unreachable")  # pragma: no cover
+
+    def generate(self, system_prompt: str, user_content: str) -> str:
+        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}]
+        parts = []
+        for turn in range(self.max_continuations + 1):
+            text, stop = self._call(messages, turn)
+            if not text and stop != "length":
+                raise RuntimeError(f"Local LLM produced no report text (stop={stop})")
+            parts.append(text)
+            if stop != "length":
+                break
+            messages = messages + [{"role": "assistant", "content": text}, {"role": "user", "content": CONTINUE}]
+        return "".join(parts)
+
+    def generate_many(self, system_prompt: str, users: list[str]) -> list:
+        return [_safe(self.generate, system_prompt, u) for u in users]

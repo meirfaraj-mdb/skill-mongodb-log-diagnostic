@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# macOS: Atlas API -> local folder / S3 / GCS -> extraction -> optional reports
+# macOS: Atlas API -> local folder / S3 / GCS -> extraction -> optional reports (cloud model or a
+#        local model such as Gemma, run inside this script: no server needed)
 #        -> optional P0 Jira / P1 Slack notifications (each: off | json | create/send).
 # Usage: samples/macos-local-atlas-folder-test.sh [--profile NAME [--yes]] [--list-profiles]
 #        [--copy-profile BASE NAME] [--delete-profile NAME] [--force-report] [--batch] [--help]
@@ -244,12 +245,25 @@ if [[ "$ENABLE_OBSERVABILITY" == yes ]]; then
     [[ -n "$MONGODB_URI_TEMPLATE" ]] || die "A MongoDB URI template is required for direct MongoDB collection."
   fi
 fi
-prompt REPORT_PROVIDER "Report provider (none/bedrock/vertex/anthropic/claude_cli)" "none"
+prompt REPORT_PROVIDER "Report provider (none/bedrock/vertex/anthropic/claude_cli/local)" "none"
 REPORT_PROVIDER=$(printf '%s' "$REPORT_PROVIDER" | tr '[:upper:]' '[:lower:]')
-[[ "$REPORT_PROVIDER" == none || "$REPORT_PROVIDER" == bedrock || "$REPORT_PROVIDER" == vertex || "$REPORT_PROVIDER" == anthropic || "$REPORT_PROVIDER" == claude_cli ]] || die "Choose none, bedrock, vertex, anthropic, or claude_cli."
+[[ "$REPORT_PROVIDER" == none || "$REPORT_PROVIDER" == bedrock || "$REPORT_PROVIDER" == vertex || "$REPORT_PROVIDER" == anthropic || "$REPORT_PROVIDER" == claude_cli || "$REPORT_PROVIDER" == local ]] || die "Choose none, bedrock, vertex, anthropic, claude_cli, or local."
 BEDROCK_REGION=""; BEDROCK_MODEL_ID=""; AWS_PROFILE_NAME=""
 GCP_PROJECT=""; VERTEX_LOCATION=""; VERTEX_MODEL=""; ANTHROPIC_MODEL=""; CLAUDE_CLI_MODEL=""
 ANTHROPIC_BASE_URL_OVERRIDE=""
+LOCAL_LLM_API=""; LOCAL_LLM_BASE_URL=""; LOCAL_LLM_MODEL=""; LOCAL_LLM_NUM_CTX=""
+# Same rule as agent/llm.py resolve_local_llm_base_url: https anywhere; http only for localhost,
+# private IPv4 addresses, host.docker.internal and *.local; no credentials, query or fragment.
+valid_local_llm_base_url() {
+  local u="$1" host
+  [[ "$u" != *[@?#[:space:]]* ]] || return 1
+  [[ "$u" =~ ^https://[^/:]+(:[0-9]+)?(/.*)?$ ]] && return 0
+  [[ "$u" =~ ^http://([^/:]+|\[::1\])(:[0-9]+)?(/.*)?$ ]] || return 1
+  host="${BASH_REMATCH[1]}"
+  [[ "$host" == localhost || "$host" == "[::1]" || "$host" == host.docker.internal || "$host" == *.local ||
+     "$host" =~ ^127\. || "$host" =~ ^10\. || "$host" =~ ^192\.168\. ||
+     "$host" =~ ^172\.(1[6-9]|2[0-9]|3[01])\. || "$host" =~ ^169\.254\. ]]
+}
 # Same rule as agent/llm.py: https (http only for localhost), no credentials, query or fragment.
 valid_anthropic_base_url() {
   local u="$1"
@@ -284,6 +298,49 @@ case "$REPORT_PROVIDER" in
     [[ -n "$GCP_PROJECT" ]] || die "A GCP project ID is required for Vertex reports."
     prompt VERTEX_LOCATION "Vertex location" "global"
     prompt VERTEX_MODEL "Vertex Claude model ID" "claude-sonnet-5"
+    ;;
+  local)
+    note "Local model configuration (e.g. Gemma; prompts and log evidence stay on this machine)"
+    printf '  embedded - run the model inside this script (llama.cpp), no server (default)\n'
+    printf '  ollama   - an Ollama server you already run\n'
+    printf '  openai   - an OpenAI-compatible server (vLLM, LM Studio, llama.cpp server, LiteLLM)\n'
+    prompt LOCAL_LLM_API "Local model runtime (embedded/ollama/openai)" "embedded"
+    LOCAL_LLM_API="$(lower "$LOCAL_LLM_API")"
+    [[ "$LOCAL_LLM_API" == embedded || "$LOCAL_LLM_API" == ollama || "$LOCAL_LLM_API" == openai ]] || die "Choose embedded, ollama, or openai."
+    if [[ "$LOCAL_LLM_API" == embedded ]]; then
+      # Default: Gemma 4 12B instruct, 4-bit (~7.7 GB), downloaded once into the Hugging Face cache.
+      prompt LOCAL_LLM_MODEL "GGUF model: local .gguf path or <huggingface-repo>:<file>" "bartowski/gemma-4-12B-it-GGUF:gemma-4-12B-it-Q4_K_M.gguf"
+      prompt LOCAL_LLM_NUM_CTX "Context window in tokens (prompt + report; more = more memory)" "65536"
+      [[ "$LOCAL_LLM_NUM_CTX" =~ ^[0-9]+$ && "$LOCAL_LLM_NUM_CTX" -ge 8192 ]] || die "Enter a context window of at least 8192 tokens."
+      LOCAL_LLM_MODEL="${LOCAL_LLM_MODEL/#\~/$HOME}"
+      if [[ "$LOCAL_LLM_MODEL" == *.gguf && "$LOCAL_LLM_MODEL" == */* && "$LOCAL_LLM_MODEL" != *:* ]]; then
+        [[ -f "$LOCAL_LLM_MODEL" ]] || die "Model file not found: $LOCAL_LLM_MODEL"
+      elif [[ ! "$LOCAL_LLM_MODEL" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+:[^[:space:]]+$ ]]; then
+        die "Enter a .gguf file path or <huggingface-repo>:<file>, e.g. bartowski/gemma-4-12B-it-GGUF:gemma-4-12B-it-Q4_K_M.gguf"
+      fi
+      note "Local model: $LOCAL_LLM_MODEL (in-process, context $LOCAL_LLM_NUM_CTX tokens)"
+    elif [[ "$LOCAL_LLM_API" == ollama ]]; then
+      prompt LOCAL_LLM_BASE_URL "Ollama server URL" "http://localhost:11434"
+      prompt LOCAL_LLM_MODEL "Ollama model (must be pulled: ollama pull <model>)" "gemma4:12b"
+      # The system prompt alone is ~25k tokens; Ollama's small default context would cut the report rules.
+      prompt LOCAL_LLM_NUM_CTX "Context window in tokens (num_ctx; prompt + report)" "65536"
+      [[ "$LOCAL_LLM_NUM_CTX" =~ ^[0-9]+$ && "$LOCAL_LLM_NUM_CTX" -ge 8192 ]] || die "Enter a context window of at least 8192 tokens."
+    else
+      prompt LOCAL_LLM_BASE_URL "OpenAI-compatible API base URL (ending in /v1)" "http://localhost:8000/v1"
+      prompt LOCAL_LLM_MODEL "Model name served by that endpoint" "gemma4:12b"
+      if [[ -n "${LOCAL_LLM_API_KEY:-}" ]]; then
+        note "Using LOCAL_LLM_API_KEY from your shell"
+      else
+        prompt_secret LOCAL_LLM_API_KEY "API key for that endpoint (blank = none)"
+      fi
+    fi
+    if [[ "$LOCAL_LLM_API" != embedded ]]; then
+      LOCAL_LLM_BASE_URL="$(printf '%s' "$LOCAL_LLM_BASE_URL" | tr -d '[:space:]')"; LOCAL_LLM_BASE_URL="${LOCAL_LLM_BASE_URL%/}"
+      if [[ "$LOCAL_LLM_API" == ollama ]]; then LOCAL_LLM_BASE_URL="${LOCAL_LLM_BASE_URL%/api/chat}"; LOCAL_LLM_BASE_URL="${LOCAL_LLM_BASE_URL%/api}"; fi
+      valid_local_llm_base_url "$LOCAL_LLM_BASE_URL" || die "Invalid local model URL: use http://localhost:PORT (or a private IP / *.local host), or https://, without credentials, query or fragment."
+      [[ -n "$LOCAL_LLM_MODEL" ]] || die "A local model name is required."
+      note "Local model: $LOCAL_LLM_API $LOCAL_LLM_MODEL at $LOCAL_LLM_BASE_URL"
+    fi
     ;;
   claude_cli)
     note "Claude Code CLI configuration (uses your existing CLI login; still requires network)"
@@ -510,6 +567,52 @@ PYCODE
   anthropic)
     python -m pip install 'anthropic>=0.49'
     ;;
+  local)
+    if [[ "$LOCAL_LLM_API" == embedded ]]; then
+      # llama.cpp in-process (Metal on Apple Silicon). The first install compiles it: Xcode command line tools.
+      note "Installing the in-process model runtime (llama-cpp-python; first time compiles llama.cpp)"
+      python -m pip install -r requirements-local-llm.txt || die "Could not install llama-cpp-python (see above; xcode-select --install may be needed)."
+      # Fetch the model now (once, then cached), not after download and extraction.
+      note "Preparing local model $LOCAL_LLM_MODEL (first time downloads several GB)"
+      MONGODB_LOG_DIAG_LOCAL_LLM_MODEL="$LOCAL_LLM_MODEL" MONGODB_LOG_DIAG_LOCAL_LLM_NUM_CTX="$LOCAL_LLM_NUM_CTX" python - <<'PYCODE' || die "Local model is not usable (see above)."
+from agent import embedded_llm
+path = embedded_llm.ensure_model_file(embedded_llm.embedded_settings())
+print(f"Local model ready: {path}")
+PYCODE
+    else
+    # No extra package: agent/llm.py LocalLLM uses the standard library. Check the server and the model now,
+    # not after download and extraction.
+    note "Checking local model server $LOCAL_LLM_BASE_URL"
+    local_model_status=0
+    L_API="$LOCAL_LLM_API" L_URL="$LOCAL_LLM_BASE_URL" L_MODEL="$LOCAL_LLM_MODEL" python - <<'PYCODE' || local_model_status=$?
+import json, os, sys, urllib.request
+api, base, model = os.environ["L_API"], os.environ["L_URL"].rstrip("/"), os.environ["L_MODEL"]
+url = base + ("/api/tags" if api == "ollama" else "/models")
+headers = {"authorization": "Bearer " + os.environ["LOCAL_LLM_API_KEY"]} if os.environ.get("LOCAL_LLM_API_KEY") else {}
+try:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as resp:
+        data = json.load(resp)
+except Exception as exc:
+    print(f"Local model server not reachable at {url} ({type(exc).__name__})."
+          + (" Start it with: ollama serve" if api == "ollama" else ""), file=sys.stderr)
+    sys.exit(2)
+names = ({m.get("name") for m in data.get("models", [])} | {m.get("model") for m in data.get("models", [])}
+         if api == "ollama" else {m.get("id") for m in data.get("data", [])})
+wanted = {model} | ({model + ":latest"} if api == "ollama" and ":" not in model else set())
+if names and not (wanted & names):
+    print(f"Model {model} is not available on {base} (found: {', '.join(sorted(n for n in names if n)) or 'none'}).",
+          file=sys.stderr)
+    sys.exit(3)
+print(f"Local model server OK: {model}")
+PYCODE
+    if [[ "$local_model_status" == 3 && "$LOCAL_LLM_API" == ollama ]] && command -v ollama >/dev/null; then
+      note "Pulling $LOCAL_LLM_MODEL with Ollama (first time only; several GB)"
+      ollama pull "$LOCAL_LLM_MODEL" || die "ollama pull $LOCAL_LLM_MODEL failed."
+    elif [[ "$local_model_status" != 0 ]]; then
+      die "Local model check failed (see above)."
+    fi
+    fi
+    ;;
 esac
 
 # Use a fresh keys-only file, never the prior mixed config file. Remove it on exit.
@@ -591,6 +694,18 @@ if [[ "$REPORT_PROVIDER" != none ]]; then
       ;;
     claude_cli)
       note "The unchanged provider loader does not expose per-provider model overrides; using its default model."
+      ;;
+    local)
+      export MONGODB_LOG_DIAG_LOCAL_LLM_API="$LOCAL_LLM_API"
+      if [[ -n "$LOCAL_LLM_BASE_URL" ]]; then export MONGODB_LOG_DIAG_LOCAL_LLM_BASE_URL="$LOCAL_LLM_BASE_URL"; else unset MONGODB_LOG_DIAG_LOCAL_LLM_BASE_URL; fi
+      export MONGODB_LOG_DIAG_LOCAL_LLM_MODEL="$LOCAL_LLM_MODEL"
+      if [[ -n "$LOCAL_LLM_NUM_CTX" ]]; then export MONGODB_LOG_DIAG_LOCAL_LLM_NUM_CTX="$LOCAL_LLM_NUM_CTX"; fi
+      if [[ -n "${LOCAL_LLM_API_KEY:-}" ]]; then export LOCAL_LLM_API_KEY; else unset LOCAL_LLM_API_KEY; fi
+      # Smaller evidence and output budgets than the cloud defaults (80k-200k chars in, 32k tokens out) fit
+      # the context window of a local model. Values exported in your shell win.
+      export MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS="${MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS:-60000}"
+      export MONGODB_LOG_DIAG_REPORT_MAX_TOKENS="${MONGODB_LOG_DIAG_REPORT_MAX_TOKENS:-16000}"
+      if [[ "$BATCH" == yes ]]; then note "--batch is ignored with a local model (on-demand calls)"; fi
       ;;
   esac
   [[ "$REPORT_PROVIDER" == anthropic ]] || unset MONGODB_LOG_DIAG_ANTHROPIC_BASE_URL

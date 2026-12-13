@@ -9,8 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from .common import logger
 
-_SCALARS = frozenset('anthropic_stream vertex_stream vertex_timeout_seconds prompt_cache llm_batch llm_batch_poll_seconds llm_batch_timeout_seconds llm_batch_fallback_sync cloud input_mode storage_provider llm_provider timezone slow_ms expected_node_count report_max_tokens report_max_input_chars cluster_summary http_timeout_seconds max_retries bedrock_region vertex_location aws_region observability_enabled deployment_type mongodb_timeout_ms mongodb_max_time_ms observability_max_rows index_stats_enabled index_stats_max_collections query_shape_source query_shape_window_hours query_stats_max_summaries profiler_enabled observability_api_max_pages metrics_skip_existing query_stats_skip_existing advisor_appendix_enabled concurrency_findings_enabled concurrency_graphs_enabled trend_increase_pct trend_min_abs_increase trend_ratio_threshold environment notify_source notify_after_report jira_mode jira_priorities jira_deployment jira_project_key jira_issue_type jira_dedupe_scope jira_max_issues slack_mode slack_priorities slack_repeat_after_days slack_max_findings'.split())
-_LOCATORS = frozenset('jira_base_url bucket input_bucket prefix group_id cluster_name bedrock_model_id vertex_model vertex_project gcp_project anthropic_base_url llm_batch_gcs_uri'.split())
+_SCALARS = frozenset('anthropic_stream vertex_stream vertex_timeout_seconds prompt_cache llm_batch llm_batch_poll_seconds llm_batch_timeout_seconds llm_batch_fallback_sync cloud input_mode storage_provider llm_provider timezone slow_ms expected_node_count report_max_tokens report_max_input_chars cluster_summary http_timeout_seconds max_retries bedrock_region vertex_location aws_region observability_enabled deployment_type mongodb_timeout_ms mongodb_max_time_ms observability_max_rows index_stats_enabled index_stats_max_collections query_shape_source query_shape_window_hours query_stats_max_summaries profiler_enabled observability_api_max_pages metrics_skip_existing query_stats_skip_existing advisor_appendix_enabled concurrency_findings_enabled concurrency_graphs_enabled trend_increase_pct trend_min_abs_increase trend_ratio_threshold environment notify_source notify_after_report jira_mode jira_priorities jira_deployment jira_project_key jira_issue_type jira_dedupe_scope jira_max_issues slack_mode slack_priorities slack_repeat_after_days slack_max_findings local_llm_api local_llm_num_ctx local_llm_timeout_seconds local_llm_stream'.split())
+_LOCATORS = frozenset('jira_base_url bucket input_bucket prefix group_id cluster_name bedrock_model_id vertex_model vertex_project gcp_project anthropic_base_url llm_batch_gcs_uri local_llm_base_url local_llm_model'.split())
 _SOURCES = {'bucket', 'mongodb', 'atlas_api', 'ops_manager', 'disabled'}
 
 
@@ -53,6 +53,8 @@ def log_config(config):
     summary['input_bucket'] = safe_locator(config.get('input_bucket') or config.get('bucket', ''))
     summary['results_prefix'] = safe_locator(config.get('results_prefix') or config.get('prefix', ''))
     summary['adk_model'] = safe_locator(__import__('os').environ.get('MONGODB_LOG_DIAG_ADK_MODEL', ''))
+    if __import__('os').environ.get('MONGODB_LOG_DIAG_ADK_PROVIDER'):
+        summary['adk_provider'] = safe_locator(__import__('os').environ['MONGODB_LOG_DIAG_ADK_PROVIDER'])
     logger.info('Configuration (allowlisted; credentials omitted): %s', json.dumps(summary, sort_keys=True))
 
 
