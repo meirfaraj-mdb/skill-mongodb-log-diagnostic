@@ -11,6 +11,8 @@ import os
 def configure_gcp_runtime() -> None:
     """Set non-secret defaults required by the cloud-neutral pipeline."""
     os.environ.setdefault("CLOUD_PROVIDER", "gcp")
+    if os.environ["CLOUD_PROVIDER"].strip().lower() == "local":
+        return  # local ADK run (e.g. `adk web` with a local model): local storage, ATLAS_CONFIG_FILE, no GCP
     if not os.environ.get("GOOGLE_CLOUD_PROJECT"):
         import google.auth
         _, project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])

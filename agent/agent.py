@@ -50,12 +50,18 @@ def run_diagnostic_stage(
     return _run(stage, log_date, skip_existing)
 
 
+def _root_model():
+    """claude-sonnet-5 (unchanged default) or, with MONGODB_LOG_DIAG_ADK_PROVIDER=local, a local LiteLLM model."""
+    from agent.adk_model import adk_provider, build_local_adk_model
+    return build_local_adk_model() if adk_provider() == "local" else "claude-sonnet-5"
+
+
 def build_root_agent():
     """Construct lazily so local pipeline tests need not install Google ADK."""
     from google.adk.agents import LlmAgent
     return LlmAgent(
         name="mongodb_log_diagnostic",
-        model="claude-sonnet-5",
+        model=_root_model(),
         description="Runs MongoDB Atlas log diagnostics and uploads reports to cloud storage.",
         instruction=(
             "You operate the MongoDB log diagnostic workflow. For a daily Atlas API run, "

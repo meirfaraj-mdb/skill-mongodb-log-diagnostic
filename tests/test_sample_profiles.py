@@ -19,7 +19,8 @@ DUMPED = ["STORAGE_PROVIDER", "LOCAL_BUCKET", "PREFIX", "LOG_DATE", "TIMEZONE", 
           "ATLAS_PUBLIC_KEY", "ATLAS_PRIVATE_KEY", "ENABLE_OBSERVABILITY", "INDEX_STATS_ENABLED",
           "MONGODB_URI_TEMPLATE", "REPORT_PROVIDER", "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL_OVERRIDE",
           "ANTHROPIC_API_KEY", "CLUSTER_SUMMARY_SOURCE", "JIRA_MODE", "JIRA_PROJECT_KEY", "JIRA_EMAIL",
-          "JIRA_API_TOKEN", "SLACK_MODE", "SLACK_WEBHOOK_URL"]
+          "JIRA_API_TOKEN", "SLACK_MODE", "SLACK_WEBHOOK_URL", "LOCAL_LLM_API", "LOCAL_LLM_BASE_URL",
+          "LOCAL_LLM_MODEL", "LOCAL_LLM_NUM_CTX", "LOCAL_LLM_API_KEY"]
 SKILL_FILES = ["skills/mongodb-atlas-logs/scripts/atlas_logs.py",
                "skills/mongodb-log-diagnostic/scripts/extract_mongodb_log.py",
                "skills/mongodb-log-diagnostic/scripts/ftdc_decoder.py",
@@ -188,6 +189,66 @@ class SampleProfiles(unittest.TestCase):
         remembered = json.loads((self.home / ".localsample.atlas-folder.json").read_text())
         self.assertNotIn("atlas_private_key", remembered)
         self.assertEqual(remembered["atlas_public_key"], "pub-key")
+
+
+def local_model_answers(bucket, model_answers):
+    return ["local", str(bucket), "", "2026-11-10", "UTC", "prod", "grp1", "pub-key", "priv-key", "",
+            "no", "local", *model_answers, "", "no"]   # observability, provider, model..., summary, notifications
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is required")
+class SampleLocalModel(unittest.TestCase):
+    """Report provider "local" (in-process Gemma by default); the cloud-provider tests above are unchanged."""
+
+    setUp = SampleProfiles.setUp            # same harness, without re-running the SampleProfiles tests
+    run_script = SampleProfiles.run_script
+
+    def test_embedded_gemma_default_saved_in_profile_and_replayed(self):
+        _, values = self.run_script(["--profile", "gemma"],
+                                    local_model_answers(self.bucket, ["", "", ""]) + ["", "no"])
+        self.assertEqual((values["REPORT_PROVIDER"], values["LOCAL_LLM_API"], values["LOCAL_LLM_BASE_URL"],
+                          values["LOCAL_LLM_MODEL"], values["LOCAL_LLM_NUM_CTX"]),
+                         ("local", "embedded", "", "bartowski/gemma-4-12B-it-GGUF:gemma-4-12B-it-Q4_K_M.gguf",
+                          "65536"))
+        saved = json.loads((self.profiles / "gemma.json").read_text())["values"]
+        self.assertEqual(saved["LOCAL_LLM_API"], "embedded")
+        _, values = self.run_script(["--profile", "gemma", "--yes"], ["priv-key"])
+        self.assertEqual((values["LOCAL_LLM_API"], values["LOCAL_LLM_NUM_CTX"]), ("embedded", "65536"))
+
+    def test_embedded_local_gguf_file(self):
+        gguf = self.tmp / "gemma-4-e4b.gguf"
+        gguf.write_text("")
+        _, values = self.run_script([], local_model_answers(self.bucket, ["embedded", str(gguf), "32768"]) + ["no"])
+        self.assertEqual((values["LOCAL_LLM_MODEL"], values["LOCAL_LLM_NUM_CTX"]), (str(gguf), "32768"))
+        proc, _ = self.run_script([], local_model_answers(self.bucket, ["embedded", str(self.tmp / "no.gguf"), ""])
+                                  + ["no"], check=False)
+        self.assertIn("Model file not found", proc.stdout + proc.stderr)
+
+    def test_ollama_server_option_still_available(self):
+        _, values = self.run_script([], local_model_answers(self.bucket, ["ollama", "", "", ""]) + ["no"])
+        self.assertEqual((values["LOCAL_LLM_API"], values["LOCAL_LLM_BASE_URL"], values["LOCAL_LLM_MODEL"]),
+                         ("ollama", "http://localhost:11434", "gemma4:12b"))
+
+    def test_ollama_endpoint_url_is_trimmed_to_server_root(self):
+        _, values = self.run_script([], local_model_answers(
+            self.bucket, ["ollama", "http://gpu.local:11434/api/chat", "gemma4:26b", "131072"]) + ["no"])
+        self.assertEqual((values["LOCAL_LLM_BASE_URL"], values["LOCAL_LLM_MODEL"], values["LOCAL_LLM_NUM_CTX"]),
+                         ("http://gpu.local:11434", "gemma4:26b", "131072"))
+
+    def test_openai_compatible_key_is_a_profile_secret(self):
+        answers = local_model_answers(self.bucket, ["openai", "http://192.168.1.9:8000/v1", "gemma-4", "sk-local"])
+        proc, values = self.run_script(["--profile", "vllm"], answers + ["", "yes"])
+        self.assertEqual((values["LOCAL_LLM_API"], values["LOCAL_LLM_API_KEY"]), ("openai", "sk-local"))
+        self.assertNotIn("sk-local", proc.stdout + proc.stderr)
+        self.assertNotIn("sk-local", (self.profiles / "vllm.json").read_text())
+        secrets = json.loads((self.profiles / "vllm.secrets.json").read_text())["secrets"]
+        self.assertEqual(secrets["LOCAL_LLM_API_KEY"], "sk-local")
+
+    def test_public_http_url_is_rejected(self):
+        proc, _ = self.run_script([], local_model_answers(
+            self.bucket, ["ollama", "http://llm.example.com:11434", "", ""]) + ["no"], check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Invalid local model URL", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

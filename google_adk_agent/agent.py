@@ -196,11 +196,29 @@ def _stagewise_instruction(existing_bucket: bool) -> str:
     )
 
 
-def _orchestration_model_from_env() -> str:
+def _adk_provider() -> str:
+    """MONGODB_LOG_DIAG_ADK_PROVIDER: vertex (default, Gemini on Vertex AI) or local (LiteLLM, e.g. Ollama Gemma)."""
+    value = os.environ.get("MONGODB_LOG_DIAG_ADK_PROVIDER", "").strip().lower() or "vertex"
+    if value not in ("vertex", "local"):
+        raise ValueError("MONGODB_LOG_DIAG_ADK_PROVIDER must be vertex or local")
+    return value
+
+
+def _local_orchestration_model():
+    """Local orchestration model (agent/adk_model.py); reports keep MONGODB_LOG_DIAG_LLM_PROVIDER."""
+    configure_gcp_runtime()
+    from agent.adk_model import build_local_adk_model
+    return build_local_adk_model()
+
+
+def _orchestration_model_from_env():
     """Load ADK model settings from env without accessing the Atlas secret."""
+    if _adk_provider() == "local":
+        return _local_orchestration_model()
     configure_gcp_runtime()
     if os.environ.get("MONGODB_LOG_DIAG_LLM_PROVIDER", "vertex").strip().lower() != "vertex":
-        raise ValueError("ADK orchestration requires MONGODB_LOG_DIAG_LLM_PROVIDER=vertex")
+        raise ValueError("ADK orchestration requires MONGODB_LOG_DIAG_LLM_PROVIDER=vertex "
+                         "(or MONGODB_LOG_DIAG_ADK_PROVIDER=local for a local orchestration model)")
     # ADK must use Gemini, even if the report pipeline uses a Claude Vertex model.
     model = os.environ.get("MONGODB_LOG_DIAG_ADK_MODEL", "").strip()
     if model.startswith("publishers/google/models/"):
@@ -236,7 +254,9 @@ def build_root_agent():
     return LlmAgent(
         name="mongodb_log_diagnostic",
         model=model,
-        description="Runs MongoDB Atlas log diagnostics and uploads reports to Google Cloud Storage.",
+        description=("Runs MongoDB Atlas log diagnostics and uploads reports to Google Cloud Storage."
+                     if _adk_provider() == "vertex" else
+                     "Runs MongoDB Atlas log diagnostics and writes the reports to the configured storage."),
         instruction=instruction,
         tools=tools,
     )

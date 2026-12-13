@@ -29,6 +29,8 @@ Run it from any directory; it switches to the repository root itself.
 | Google Cloud CLI + ADC login                                                              | GCS storage or Vertex reports                                                          |
 | `ANTHROPIC_API_KEY` (asked hidden if unset); optional complete gateway/proxy Messages URL | `anthropic` reports                                                                    |
 | Claude Code CLI signed in (`claude`)                                                      | `claude_cli` reports                                                                   |
+| ~10 GB free disk and memory for the default Gemma 4 12B model; Xcode command line tools (first `llama-cpp-python` build) | `local` reports (`embedded`, default) |
+| A running Ollama or OpenAI-compatible server                                              | `local` reports with runtime `ollama` / `openai` (optional)                            |
 
 
 The script creates `.venv-local-atlas-folder/` and installs only what the chosen options need. Use `--no-install` on a machine without PyPI access.
@@ -42,7 +44,7 @@ The script creates `.venv-local-atlas-folder/` and installs only what the chosen
 | Download (`--stage download`)                                       | yes      | skipped       | –                      |
 | Extract (`--stage extract`)                                         | yes      | yes           | yes (synthetic log)    |
 | Observability (Atlas metrics, query shapes, indexStats)             | optional | not available | –                      |
-| Reports: `none` / `bedrock` / `vertex` / `anthropic` / `claude_cli` | optional | optional      | –                      |
+| Reports: `none` / `bedrock` / `vertex` / `anthropic` / `claude_cli` / `local` | optional | optional | – |
 | Jira (P0) / Slack (P1): `off` / `json` / `create`·`send`            | optional | optional      | –                      |
 | Unit tests + skill shell tests + `bash -n` \+ `compileall`          | –        | –             | yes                    |
 
@@ -109,7 +111,7 @@ About batch mode:
 * `MONGODB_LOG_DIAG_LLM_BATCH_TIMEOUT_SECONDS` (default `3600`) cancels the batch after that time. Requests that failed, expired or timed out are retried as on-demand calls (`MONGODB_LOG_DIAG_LLM_BATCH_FALLBACK_SYNC=false` writes the partial fallback report instead).
 * Vertex stages the batch input and output as JSONL in Cloud Storage: by default `gs://<bucket>/<results prefix>/_llm-batch` with GCS storage, else set `MONGODB_LOG_DIAG_LLM_BATCH_GCS_URI=gs://bucket/prefix`. The files are deleted after reading.
 * Anthropic with a Messages URL override uses `<override>/batches`. Your gateway must support the Message Batches API; if it does not, the requests fall back to on-demand calls.
-* Bedrock and `claude_cli` ignore `--batch` and log a warning. Bedrock batch jobs need an IAM role, S3 staging and a minimum number of records per job, more than one cluster provides.
+* Bedrock, `claude_cli` and `local` ignore `--batch` and log a warning. Bedrock batch jobs need an IAM role, S3 staging and a minimum number of records per job, more than one cluster provides.
 
 ```bash
 ./samples/macos-local-atlas-folder-test.sh --profile prod --yes --batch
@@ -135,7 +137,22 @@ With local storage, the script can import a folder shaped `<dir>/<host>/*.gz` in
 | `vertex`     | GCP project, location, model                            | `MONGODB_LOG_DIAG_VERTEX_PROJECT`, `_LOCATION`, `_MODEL`                              |
 | `anthropic`  | model, API key, complete Messages URL (blank = default) | `ANTHROPIC_MODEL`, `ANTHROPIC_API_KEY`, `MONGODB_LOG_DIAG_ANTHROPIC_BASE_URL`         |
 | `claude_cli` | model (blank = CLI default)                             | `CLAUDE_CLI_MODEL`                                                                    |
+| `local`      | runtime (`embedded`/`ollama`/`openai`), model, context window; server URL and optional API key for `ollama`/`openai` | `MONGODB_LOG_DIAG_LOCAL_LLM_API`, `_MODEL`, `_NUM_CTX`, `_BASE_URL`, `LOCAL_LLM_API_KEY` |
 
+#### Local model (e.g. Gemma)
+
+With `local`, reports are generated on your machine; prompts and log evidence are not sent anywhere. The default runtime `embedded` runs the model inside the script's Python process (llama.cpp): no Ollama or other server.
+
+```text
+Report provider (none/bedrock/vertex/anthropic/claude_cli/local) [none]: local
+Local model runtime (embedded/ollama/openai) [embedded]:
+GGUF model: local .gguf path or <huggingface-repo>:<file> [bartowski/gemma-4-12B-it-GGUF:gemma-4-12B-it-Q4_K_M.gguf]:
+Context window in tokens (prompt + report; more = more memory) [65536]:
+```
+
+* Before downloading any log, the script installs `requirements-local-llm.txt` (`llama-cpp-python` compiles llama.cpp with Metal the first time) and downloads the model once into the Hugging Face cache (~7.7 GB for the default).
+* The script lowers the budgets for a local context window unless you export your own: `MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS=60000` (cloud default 80,000, 200,000 with resource investigation) and `MONGODB_LOG_DIAG_REPORT_MAX_TOKENS=16000` (cloud default 32,000).
+* `ollama` / `openai` use a server you already run (server URL; OpenAI-compatible API base ending in `/v1`; optional API key asked hidden and saved only with the profile secrets). The script checks the server and model before starting; with Ollama a missing model is pulled. `http://` is accepted only for localhost, private IP addresses, `host.docker.internal` and `*.local` names.
 
 #### Anthropic Messages URL override
 

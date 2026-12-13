@@ -26,6 +26,7 @@ The exact pipeline depends on the chosen input mode, provider, and deployment pr
 | Deploy to GCP Agent Engine with the gateway | [`redeploy_agent.sh`](redeploy_agent.sh) | The architecture guide documents the managed Agent Engine redeploy flow. |
 | Deploy to GCP Agent Engine without the gateway | [`redeploy_agent_no_gateway.sh`](redeploy_agent_no_gateway.sh) | Use this variant when the managed gateway is intentionally omitted; review the corresponding identity and network permissions. |
 | Deploy to AWS | [`deploy/aws/deploy.sh`](deploy/aws/deploy.sh) | AWS deployment assets are present. The exact invocation and resource prerequisites should be documented from the script before running it; see the review notes in [`DOCUMENTATION_REVIEW.md`](DOCUMENTATION_REVIEW.md). |
+| Run reports and/or the ADK agent on a local model (e.g. Gemma), no server | [Local models](#local-models-eg-gemma-no-server) | Opt-in; every cloud provider keeps working unchanged. |
 | Collect data manually for a customer-controlled environment | [Manual collection guide](scripts/manual_collection/README.md) | The guide explains the customer-run collection flow and its security boundary. |
 
 ### Local self-test
@@ -70,6 +71,39 @@ The repository also contains `deploy/gcp/deploy.sh` and `deploy/gcp/deploy-adk-a
 The AWS profile uses the AWS region, S3 storage, and the configured model provider (including Bedrock where selected). Atlas API credentials should be supplied through the configured secret mechanism rather than committed in an env file. Install the AWS dependency set from `requirements-aws.txt`, configure the required IAM permissions, and use [`deploy/aws/deploy.sh`](deploy/aws/deploy.sh) as the deployment entry point.
 
 The checked-in Markdown does not currently give a verified command line or a complete AWS resource/permission checklist for that script. Inspect its usage and prerequisites before running it; this is an identified documentation gap, not a command to guess. See [`DOCUMENTATION_REVIEW.md`](DOCUMENTATION_REVIEW.md).
+
+## Local models (e.g. Gemma, no server)
+
+Both parts can run on a local model. By default the model runs **inside the Python process** (llama.cpp via `llama-cpp-python`): no Ollama, no server, nothing listens on a port, and prompts never leave the machine. Both options are opt-in and independent; nothing changes unless you set them.
+
+| Part | Setting | Default when set |
+|---|---|---|
+| Node reports and cluster summary | `MONGODB_LOG_DIAG_LLM_PROVIDER=local` | in-process Gemma 4 12B instruct, Q4_K_M GGUF (~7.7 GB, downloaded once from Hugging Face) |
+| ADK orchestration agent | `MONGODB_LOG_DIAG_ADK_PROVIDER=local` | the same in-process model, loaded once and shared with the reports |
+
+```bash
+pip install -r requirements-local-llm.txt       # llama-cpp-python (+ Metal on Apple Silicon), huggingface-hub
+
+# Reports through the sample runner: choose report provider "local", runtime "embedded".
+./samples/macos-local-atlas-folder-test.sh
+
+# Reports with the pipeline CLI.
+export MONGODB_LOG_DIAG_LLM_PROVIDER=local
+export MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS=60000 MONGODB_LOG_DIAG_REPORT_MAX_TOKENS=16000
+python -m agent.handler --stage report --log-date 2026-11-28
+
+# ADK agent and reports both on the local model, local storage, no Google Cloud.
+pip install google-adk==1.39.1
+export CLOUD_PROVIDER=local MONGODB_LOG_DIAG_ADK_PROVIDER=local MONGODB_LOG_DIAG_LLM_PROVIDER=local
+export MONGODB_LOG_DIAG_BUCKET=file://$HOME/mongodb-logs ATLAS_CONFIG_FILE=$PWD/secret.json   # keys-only file
+adk web    # from the repository root; select google_adk_agent
+```
+
+* `MONGODB_LOG_DIAG_LOCAL_LLM_MODEL` is a `.gguf` path or `<huggingface-repo>:<file>`; `MONGODB_LOG_DIAG_LOCAL_LLM_NUM_CTX` (default 65536) is the context window. The report system prompt alone is about 25k tokens; the output budget is capped to what the context still holds.
+* The agent's tool calls are constrained to JSON by a llama.cpp grammar, so they do not depend on the model's own tool-call template.
+* Memory: about 8 GB for the 12B Q4 model plus the context. On a smaller machine use a smaller GGUF (for example Gemma 4 E4B) and a lower context.
+* Optional external servers still work: `MONGODB_LOG_DIAG_LOCAL_LLM_API=ollama` or `openai` (vLLM, LM Studio, llama.cpp server, LiteLLM) with `MONGODB_LOG_DIAG_LOCAL_LLM_BASE_URL`; for the agent, `MONGODB_LOG_DIAG_ADK_MODEL=ollama_chat/<model>` (needs `litellm`).
+* Report quality depends on the model size. Compare a local run with a cloud run on the same day before relying on it.
 
 ## Configuration
 
