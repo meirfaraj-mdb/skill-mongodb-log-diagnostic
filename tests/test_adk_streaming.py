@@ -112,6 +112,20 @@ class StreamingAgentTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "completed")
         self.assertGreaterEqual(receipt["elapsed_seconds"], 0.2)
 
+    def test_tool_context_is_hidden_from_the_model_and_gives_the_request_id(self):
+        import inspect
+        module = self.load()
+        for tool in module.root_agent["tools"]:
+            # ADK injects a parameter named tool_context and leaves it out of the function declaration.
+            self.assertIn("tool_context", inspect.signature(tool).parameters)
+        ctx = types.SimpleNamespace(invocation_id="e-42")
+        with self.assertLogs("google_adk_agent.agent", level="INFO") as logs:
+            asyncio.run(module.run_diagnostic_stage("extract", "2026-11-29", tool_context=ctx))
+        self.assertTrue(any("request=e-42" in line for line in logs.output), logs.output)
+        self.assertIsNone(module._invocation_id(None))
+        legacy = types.SimpleNamespace(_invocation_context=types.SimpleNamespace(invocation_id="e-7"))
+        self.assertEqual(module._invocation_id(legacy), "e-7")
+
     def test_pipeline_event_unchanged(self):
         module = self.load()
         asyncio.run(module.run_diagnostic_stage("observability", None, skip_existing=False))
@@ -187,6 +201,53 @@ class DescribeEventTests(unittest.TestCase):
             "stage": "report", "status": "failed", "error": "RuntimeError: x"}}}]}}
         self.assertEqual(self.describe(result), [("result", "run_diagnostic_stage report failed - RuntimeError: x")])
         self.assertEqual(self.describe({"error_code": "MALFORMED"}), [("error", "MALFORMED")])
+
+
+class OneRequestPerStageTests(unittest.TestCase):
+    """scripts/stream_agent_engine.py --one-request-per-stage: one stream_query per stage, same session."""
+
+    def run_client(self, outcomes, *extra):
+        client = importlib.import_module("stream_agent_engine")
+        sent = []
+
+        class Remote:
+            def create_session(self, user_id):
+                return {"id": "s-1"}
+
+            def stream_query(self, **kwargs):
+                sent.append(kwargs)
+                stage = kwargs["message"].split("stage ")[1].split(" ")[0]
+                status = outcomes.get(stage, "completed")
+                if status is None:
+                    return iter([])  # the request ended before the tool result
+                return iter([{"content": {"parts": [{"function_response": {
+                    "name": "run_diagnostic_stage", "response": {"stage": stage, "status": status}}}]}}])
+
+        vertexai = types.ModuleType("vertexai")
+        vertexai.init = lambda **kw: None
+        engines = types.ModuleType("vertexai.agent_engines")
+        engines.get = lambda name: Remote()
+        vertexai.agent_engines = engines
+        argv = ["--project", "p", "--region", "r", "--engine-id", "e", "--one-request-per-stage", "2026-11-30",
+                *extra]
+        with patch.dict(sys.modules, {"vertexai": vertexai, "vertexai.agent_engines": engines}), \
+                patch("sys.stdout"), patch("sys.stderr"):
+            code = client.main(argv)
+        return code, sent
+
+    def test_each_stage_is_its_own_request_in_one_session(self):
+        code, sent = self.run_client({})
+        self.assertEqual(code, 0)
+        self.assertEqual([m["message"].split("stage ")[1].split(" ")[0] for m in sent],
+                         ["extract", "report", "cluster-summary"])
+        self.assertEqual({m["session_id"] for m in sent}, {"s-1"})
+        self.assertIn("2026-11-30", sent[-1]["message"])
+
+    def test_stops_on_failure_or_missing_result(self):
+        self.assertEqual(len(self.run_client({"report": "failed"})[1]), 2)
+        self.assertEqual(len(self.run_client({"extract": "failed"})[1]), 3)  # extract failure: continue
+        code, sent = self.run_client({"cluster-summary": None}, "--stages", "cluster-summary")
+        self.assertEqual((code, len(sent)), (1, 1))
 
 
 if __name__ == "__main__":

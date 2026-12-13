@@ -89,17 +89,30 @@ def _run_tracked(stage: str, log_date: str | None = None, skip_existing: bool = 
             diag.stage_finished(stage, outcome)
 
 
-async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = True) -> dict:
+def _invocation_id(tool_context) -> str | None:
+    """ADK invocation id of the current user request (one per stream_query), when ADK passed a ToolContext."""
+    for attr in ("invocation_id",):
+        value = getattr(tool_context, attr, None)
+        if value:
+            return str(value)
+    ctx = getattr(tool_context, "_invocation_context", None)
+    value = getattr(ctx, "invocation_id", None)
+    return str(value) if value else None
+
+
+async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = True, tool_context=None) -> dict:
     """Run the blocking pipeline in a worker thread so ADK keeps streaming events.
 
     A synchronous tool would hold the event loop for the whole stage and delay every
     event, including the function_call event that tells the client the stage started.
     """
     started = time.monotonic()
-    logger.info("ADK stage start stage=%s log_date=%s skip_existing=%s", stage, log_date, skip_existing)
+    request = _invocation_id(tool_context)
+    logger.info("ADK stage start stage=%s log_date=%s skip_existing=%s request=%s", stage, log_date, skip_existing,
+                request)
     try:
         from .shutdown_diagnostics import run_in_thread
-        result = await run_in_thread(stage, log_date, _run_tracked, stage, log_date, skip_existing)
+        result = await run_in_thread(stage, log_date, _run_tracked, stage, log_date, skip_existing, request=request)
     except Exception as error:  # report it as a tool result instead of aborting the stream
         elapsed = round(time.monotonic() - started, 1)
         logger.exception("ADK stage failed stage=%s log_date=%s elapsed_s=%s", stage, log_date, elapsed)
@@ -110,23 +123,24 @@ async def _run_off_loop(stage: str, log_date: str | None, skip_existing: bool = 
     return {**result, "status": result.get("status", "completed"), "elapsed_seconds": elapsed}
 
 
-async def run_daily_diagnostics(log_date: str | None = None) -> dict:
+async def run_daily_diagnostics(log_date: str | None = None, tool_context=None) -> dict:
     """Run the daily pipeline in one call (omitted date means D-1 in configured timezone)."""
-    return await _run_off_loop("all", log_date)
+    return await _run_off_loop("all", log_date, tool_context=tool_context)
 
 
-async def run_existing_bucket_diagnostics(log_date: str) -> dict:
+async def run_existing_bucket_diagnostics(log_date: str, tool_context=None) -> dict:
     """Analyze GCS logs at <prefix>/<date>/<host>/<log>.gz without Atlas access.
 
     Set MONGODB_LOG_DIAG_INPUT_MODE=existing_bucket and provide a date.
     """
-    return await _run_off_loop("all", log_date)
+    return await _run_off_loop("all", log_date, tool_context=tool_context)
 
 
 async def run_diagnostic_stage(
     stage: Literal["download", "extract", "observability", "report", "cluster-summary"],
     log_date: str | None = None,
     skip_existing: bool = True,
+    tool_context=None,
 ) -> dict:
     """Run one pipeline stage for a YYYY-MM-DD date and return its receipt.
 
@@ -134,7 +148,7 @@ async def run_diagnostic_stage(
     returned in the receipt as log_date and must be reused for the following stages.
     The receipt has status "completed" or "failed" (with error) and elapsed_seconds.
     """
-    return await _run_off_loop(stage, log_date, skip_existing)
+    return await _run_off_loop(stage, log_date, skip_existing, tool_context)
 
 
 def _stagewise() -> bool:

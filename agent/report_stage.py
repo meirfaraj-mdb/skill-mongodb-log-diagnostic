@@ -262,7 +262,8 @@ def _advisor_appendix(store, layout, log_date: str, host_dir: str) -> str | None
 
 def _trend_appendix(extract, host_dir: str) -> str | None:
     """APPENDIX 4 body (skills/log-trend-graphs): hourly CPU / disk read / disk write of slow operations with
-    the top 3 query hashes per bucket. None when the extract has no slow-operation cost. Never raises."""
+    the top 3 query hashes per bucket, and connections created/closed per bucket. None when the extract has
+    neither. Never raises."""
     if not isinstance(extract, dict):
         return None
     try:
@@ -281,8 +282,8 @@ def _trend_appendix(extract, host_dir: str) -> str | None:
         return None
     if out.get("reason"):
         logger.warning("Trend graph not rendered node=%s: %s (tables kept)", host_dir, out["reason"])
-    logger.info("Trend appendix node=%s status=%s elapsed_s=%.1f", host_dir, out.get("status"),
-                time.monotonic() - started)
+    logger.info("Trend appendix node=%s status=%s slow=%s connections=%s elapsed_s=%.1f", host_dir,
+                out.get("status"), out.get("slow_status"), out.get("connections_status"), time.monotonic() - started)
     return out.get("markdown")
 
 

@@ -1,11 +1,11 @@
 ---
 name: log-trend-graphs
-description: Draw the hourly slow-operation trend graph of one MongoDB node from its log extract (extractionOccurence.json, parser 1.10 or later) - CPU time, disk bytes read and disk bytes written by slow operations per trend bucket, each bar split into the bucket's top 3 query hashes - and build a Markdown appendix with the embedded PNG and per-bucket tables. Use for the node report APPENDIX 4, or whenever someone asks which query hash used the most CPU or disk in a given hour.
+description: Draw the hourly trend graphs of one MongoDB node from its log extract (extractionOccurence.json) - CPU time, disk bytes read and disk bytes written by slow operations per trend bucket, each bar split into the bucket's top 3 query hashes (parser 1.10 or later), and the connections created and closed per bucket with the peak open count (parser 1.11 or later) - and build a Markdown appendix with the embedded PNGs and tables. Use for the node report APPENDIX 4, or whenever someone asks which query hash used the most CPU or disk, or when connections spiked, in a given hour.
 ---
 
 # Log trend graphs
 
-Turns the `trends` buckets of the log extract into one PNG plus Markdown tables. No network, no credentials,
+Turns the `trends` buckets of the log extract into two PNGs plus Markdown tables. No network, no credentials,
 no raw log access.
 
 ## Input (extract parser >= 1.10)
@@ -24,6 +24,9 @@ Each `trends[]` bucket (`metadata.bucket_minutes`, 60 by default) carries, for s
 Totals are exact sums over every slow record of the bucket. Fields are present only when non-zero. A hash is
 ranked per `(query_hash, namespace)`; operations without a hash appear with `query_hash: null`.
 
+Since parser 1.11 a bucket also carries `connections_created` (Connection accepted, id 22943),
+`connections_closed` (Connection ended, id 22944) and `connections_open_max` (highest `connectionCount` logged).
+
 ## Output
 - **Graph** (one PNG, three panels: CPU, disk read, disk written; panels without data are left out):
   - one stacked bar per bucket; from the bottom, the bucket's top 1, 2 and 3 query hashes, then the rest in grey;
@@ -32,6 +35,12 @@ ranked per `(query_hash, namespace)`; operations without a hash appear with `que
   - the legend names each colour (`hash · namespace`).
 - **Tables:** per bucket, slow operations and the total plus top hash (with its share) of each metric; then the
   hashes shown in the graph with their summed values.
+- **Connections graph** (second PNG): per bucket, a bar of connections created and a bar of connections closed,
+  the 3 highest bars of each labelled; a line (right axis) with the highest open-connection count logged in the
+  bucket. Then a table of the 8 busiest buckets (created, closed, net, peak open).
+- **Time axis** (both graphs): the hour only under each bar (`HH`, or `HH:MM` for buckets under an hour); the
+  date is written once below the hours, at the first bucket and at each date change, with a dotted separator.
+  Up to 60 buckets every hour is labelled, beyond that every 2nd, 3rd... so labels never overlap.
 
 ## Safety
 - Only query hashes, namespaces and numbers are shown: no query shape, literal, application name or IP.
@@ -40,10 +49,14 @@ ranked per `(query_hash, namespace)`; operations without a hash appear with `que
 - Only slow operations (log `Slow query` records) are counted, never the whole workload; the appendix says so.
 
 ## API (`scripts/trend_graphs.py`)
-- `build_appendix(extract, title, embed=True, png_path=None)` -> `{"status", "markdown", "reason"}`;
-  `status` is `rendered`, `tables_only` (no matplotlib, or rendering failed: `reason` says why), `not_extracted`
-  (parser < 1.10: the Markdown asks to re-extract) or `no_data` (`markdown` is None).
-- `plan(extract)`, `render_png(plan, path, title)`, `appendix_markdown(plan, data_uri, title)`, `available()`.
+- `build_appendix(extract, title, embed=True, png_path=None)` -> `{"status", "markdown", "reason", "slow_status",
+  "connections_status"}`; `status` is `rendered`, `tables_only` (no matplotlib, or rendering failed: `reason` says
+  why), `not_extracted` (the Markdown asks to re-extract) or `no_data` (`markdown` is None). Each part is built on
+  its own: a 1.10 extract gets the slow-operation graph and a note that connections need parser 1.11.
+  With `png_path`, the connections PNG is written next to it as `<name>-connections.png`.
+- `plan(extract)`, `render_png(plan, path, title)`, `appendix_markdown(plan, data_uri, title)`,
+  `connection_plan(extract)`, `render_connections_png(plan, path, title)`, `connections_markdown(plan, data_uri,
+  title)`, `available()`.
 - Requires `matplotlib` for the graph (Pillow, installed with it, palette-compresses the PNG). Without it, the
   tables are still produced and nothing raises.
 
@@ -54,6 +67,6 @@ python3 scripts/trend_graphs.py extractionOccurence.json --md appendix.md   # Ma
 ```
 
 ## Pipeline
-`agent/report_stage.py` adds the result as `### APPENDIX 4 — Hourly slow-operation trends (log)` in every node
-report (`MONGODB_LOG_DIAG_TREND_GRAPHS_ENABLED`, default on). The embedded image is removed before a report is
+`agent/report_stage.py` adds the result as `### APPENDIX 4 — Hourly trends (log): slow operations and connections` in every node
+report (`MONGODB_LOG_DIAG_TREND_GRAPHS_ENABLED`, default on). The embedded images are removed before a report is
 sent to a model (cluster summary), like the other graphs.

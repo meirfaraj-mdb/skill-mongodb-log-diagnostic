@@ -39,7 +39,7 @@ EXPECTED_SKILL_FILES: dict[str, dict[str, str]] = {
     },
     "notification-preview": {"scripts/notification_preview.py": "Slack/Jira preview images not rendered (warning)"},
     "report-pdf": {"scripts/report_pdf.py": "PDF export skipped (warning)"},
-    "log-trend-graphs": {"scripts/trend_graphs.py": "node report APPENDIX 4 (hourly slow-operation trends) skipped (warning)"},
+    "log-trend-graphs": {"scripts/trend_graphs.py": "node report APPENDIX 4 (hourly slow-operation and connection trends) skipped (warning)"},
 }
 
 _inventory_logged = False

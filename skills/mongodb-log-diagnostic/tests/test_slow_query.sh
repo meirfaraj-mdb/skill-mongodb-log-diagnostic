@@ -79,7 +79,7 @@ for name in ("duration_ms", "cpuNanos", "keys_examined", "docs_examined", "n_ret
 assert group["docs_examined"]["total"] == 3200.0, group
 assert group["storageBytesRead"]["total"] == 12288.0 and group["storageBytesRead"]["count"] == 2, group
 # 1.10: trend buckets carry the slow-operation CPU/disk totals and the top query hashes of each.
-assert payload["metadata"]["parser_version"] == "1.10", payload["metadata"]
+assert tuple(int(x) for x in payload["metadata"]["parser_version"].split(".")) >= (1, 10), payload["metadata"]
 bucket = next(b for b in payload["trends"] if b["bucket_start"] == "2026-09-01T10:00:00Z")
 assert bucket["slow_cpu_nanos_total"] == 131350711, bucket
 assert bucket["slow_storage_bytes_read_total"] == 12288 and bucket["slow_storage_time_reading_micros_total"] == 400, bucket

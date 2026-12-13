@@ -26,13 +26,15 @@ import io
 import json
 import os
 import posixpath
+import logging
 import re
 import sys
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-RENDERER_VERSION = "1.0"
+RENDERER_VERSION = "1.1"
+logger = logging.getLogger(__name__)
 PDF_DIR = "pdf"
 MANIFEST_FILE = "manifest.json"
 
@@ -46,8 +48,8 @@ try:  # optional dependency: available() is False without it, never an import er
     from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.pdfgen import canvas as rl_canvas
     from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Flowable, Frame, HRFlowable, Image,
-                                    KeepTogether, PageTemplate, Paragraph, Preformatted, Spacer, Table,
-                                    TableStyle)
+                                    Indenter, KeepTogether, PageTemplate, Paragraph, Preformatted, Spacer,
+                                    Table, TableStyle)
     from reportlab.platypus.doctemplate import LayoutError
     _IMPORT_ERROR = None
 except ImportError as exc:  # pragma: no cover - exercised only without reportlab
@@ -660,11 +662,12 @@ def _decode_image(src: str, image_loader=None) -> bytes | None:
 
 
 class Renderer:
-    def __init__(self, width, height, resolver=None, image_loader=None, simple_tables=False):
+    def __init__(self, width, height, resolver=None, image_loader=None, simple_tables=False, plain=False):
         self.width, self.height = width, height
         self.inline = Inline(resolver)
         self.image_loader = image_loader
-        self.simple_tables = simple_tables
+        self.simple_tables = simple_tables or plain
+        self.plain = plain  # last LayoutError fallback: no boxes (quotes, code) and smaller images
         self.s = _styles()
         self.used: dict[str, int] = {}
         self.images = 0
@@ -710,24 +713,46 @@ class Renderer:
         return [HRFlowable(width="100%", thickness=0.6, color=colors.HexColor(RULE), spaceBefore=4, spaceAfter=6)]
 
     def _code(self, b):
-        chars = max(40, int(self.width / (self.s["code"].fontSize * 0.6)) - 4)
-        pre = Preformatted(clean_text(_wrap_code(b["text"], chars)), self.s["code"])
-        t = Table([[pre]], colWidths=[self.width])
-        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(CODE_BG)),
-                               ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor(RULE)),
-                               ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                               ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
-        return [t, Spacer(1, 5)] if len(b["text"]) < 6000 else [pre, Spacer(1, 5)]
+        """Code block in a shaded box, cut into boxes of at most ~70% of a page.
+
+        A table row cannot split across pages: one box taller than the frame raised LayoutError (1.0 boxed any
+        block under 6000 characters, so ~100 short lines were enough). Each chunk now fits on a page whatever the
+        font metrics of the platform."""
+        style = self.s["code"]
+        chars = max(40, int(self.width / (style.fontSize * 0.6)) - 4)
+        lines = clean_text(_wrap_code(b["text"], chars)).split("\n")
+        if self.plain:
+            return [Preformatted("\n".join(lines), style), Spacer(1, 5)]
+        per_box = max(5, int(self.height * 0.7 / (style.leading or style.fontSize * 1.2)))
+        out = []
+        for start in range(0, len(lines), per_box):
+            t = Table([[Preformatted("\n".join(lines[start:start + per_box]), style)]], colWidths=[self.width])
+            t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(CODE_BG)),
+                                   ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor(RULE)),
+                                   ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                                   ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+            out.append(t)
+        return out + [Spacer(1, 5)]
 
     def _quote(self, b):
-        inner = Renderer(self.width - 14, self.height, self.inline.resolver, self.image_loader, self.simple_tables)
+        """Block quote: one table row per inner flowable, so a long quote splits between rows across pages.
+
+        1.0 put the whole quote in one cell: a quote taller than the page raised LayoutError. Plain mode (last
+        fallback) drops the box and indents the inner blocks."""
+        inner = Renderer(self.width - 18, self.height * 0.9, self.inline.resolver, self.image_loader,
+                         self.simple_tables, self.plain)
         inner.used, inner.inline = self.used, self.inline
-        flow = inner.story(b["blocks"]) or [Spacer(1, 1)]
-        t = Table([[flow]], colWidths=[self.width])
+        flow = [f for f in inner.story(b["blocks"]) if not isinstance(f, CondPageBreak)] or [Spacer(1, 1)]
+        self.images += inner.images
+        if self.plain or any(_too_tall(f, self.width - 18, self.height * 0.85) for f in flow):
+            # A cell cannot split across pages: a block taller than the page stays outside the box.
+            return [Indenter(14), *flow, Indenter(-14), Spacer(1, 5)]
+        t = Table([[f] for f in flow], colWidths=[self.width], splitByRow=1)
         t.setStyle(TableStyle([("LINEBEFORE", (0, 0), (0, -1), 2.2, colors.HexColor(BRAND)),
                                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F2F8F6")),
-                               ("LEFTPADDING", (0, 0), (-1, -1), 9), ("TOPPADDING", (0, 0), (-1, -1), 4),
-                               ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+                               ("LEFTPADDING", (0, 0), (-1, -1), 9), ("TOPPADDING", (0, 0), (-1, -1), 1),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                               ("TOPPADDING", (0, 0), (-1, 0), 4), ("BOTTOMPADDING", (0, -1), (-1, -1), 2)]))
         return [t, Spacer(1, 5)]
 
     def _list(self, b):
@@ -771,7 +796,8 @@ class Renderer:
             iw, ih = reader.getSize()
         except Exception:
             return [self.para(f"_[unreadable image: {b['alt'] or 'image'}]_", "caption")]
-        scale = min(self.width / iw, (self.height * 0.82) / ih, 1.0 if iw < self.width * 0.6 else 99)
+        scale = min(self.width / iw, (self.height * (0.6 if self.plain else 0.78)) / ih,
+                    1.0 if iw < self.width * 0.6 else 99)
         img = Image(io.BytesIO(data), width=iw * scale, height=ih * scale)
         img.hAlign = "CENTER"
         self.images += 1
@@ -779,6 +805,8 @@ class Renderer:
         if b["alt"]:
             out.append(Paragraph(_esc(clean_text(b["alt"])), ParagraphStyle("cap", parent=self.s["caption"],
                                                                             alignment=1)))
+        if self.plain:
+            return out + [Spacer(1, 4)]
         return [KeepTogether(out), Spacer(1, 4)]
 
     # -- tables
@@ -899,8 +927,9 @@ def markdown_to_pdf(markdown: str, pdf_path, *, title: str | None = None, subtit
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     plain_title = re.sub(r"[*_`]", "", re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", title))
 
-    def build(target, total, simple):
-        r = Renderer(width, height, link_resolver, image_loader, simple_tables=simple)
+    def build(target, total, mode):
+        r = Renderer(width, height, link_resolver, image_loader, simple_tables=mode != "normal",
+                     plain=mode == "plain")
         body = r.story(rest)
         head = [_Banner(r.inline(title), r.inline(subtitle) if subtitle else "",
                         f"Generated {stamp}" + (f" from {source_name}" if source_name else "")), Spacer(1, 8)]
@@ -921,15 +950,43 @@ def markdown_to_pdf(markdown: str, pdf_path, *, title: str | None = None, subtit
         doc.build(head + body, canvasmaker=_Canvas)
         return doc.page, r
 
-    simple = False
-    try:
-        pages, _ = build(io.BytesIO(), None, simple)
-    except LayoutError:
-        simple = True
-        pages, _ = build(io.BytesIO(), None, simple)
-    pages, r = build(str(pdf_path), pages, simple)
+    # LayoutError = one flowable taller than the page frame. Retry with tables as lists, then without any boxed
+    # block. Font metrics differ between platforms (DejaVu vs Helvetica), so a report can overflow on one only.
+    modes = ("normal", "simple_tables", "plain")
+    errors = []
+    for mode in modes:
+        try:
+            pages, _ = build(io.BytesIO(), None, mode)
+            break
+        except LayoutError as exc:
+            errors.append(f"{mode}: {_layout_error_summary(exc)}")
+            logger.warning("PDF layout retry source=%s mode=%s error=%s", source_name, mode, errors[-1])
+    else:
+        raise LayoutError(f"{source_name or 'report'}: a block is taller than the page in every layout mode "
+                          f"({'; '.join(errors)})")
+    pages, r = build(str(pdf_path), pages, mode)
     return {"pages": pages, "links": r.inline.links, "images": r.images,
-            "fonts": fonts().get("family", "base14"), "simple_tables": simple}
+            "fonts": fonts().get("family", "base14"), "simple_tables": mode != "normal", "layout_mode": mode,
+            "layout_retries": errors}
+
+
+def _too_tall(flowable, width: float, limit: float) -> bool:
+    """True when ``flowable`` (wrapped at ``width``) is taller than ``limit`` points."""
+    try:
+        return flowable.wrap(width, limit * 4)[1] > limit
+    except Exception:  # noqa: BLE001 - measuring is best effort; build() still has the fallbacks
+        return False
+
+
+def _layout_error_summary(exc: Exception) -> str:
+    """Short LayoutError text: the flowable type, its size and the start of its content (no long dumps)."""
+    text = re.sub(r"<(\w+) at 0x[0-9a-fA-F]+>", r"\1: ", re.sub(r"\s+", " ", str(exc)))
+    kind = re.search(r"Flowable <(\w+)", text)
+    size = re.search(r"\(([\d.]+) x ([\d.]+)\)", text)
+    detail = (kind.group(1) if kind else "flowable") + (
+        f" {float(size.group(1)):.0f}x{float(size.group(2)):.0f}pt" if size else "")
+    content = re.search(r"'([^']{0,80})", text)
+    return detail + (f" starting {content.group(1)!r}" if content else "")
 
 
 # --------------------------------------------------------------------------- batch export

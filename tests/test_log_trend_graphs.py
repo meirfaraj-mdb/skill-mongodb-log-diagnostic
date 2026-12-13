@@ -1,4 +1,4 @@
-"""Parser 1.10 trend buckets (slow CPU / disk per bucket + top 3 query hashes) and the APPENDIX 4 graph."""
+"""Parser 1.10/1.11 trend buckets (slow CPU / disk + top 3 query hashes; connections) and the APPENDIX 4 graphs."""
 import json
 import subprocess
 import sys
@@ -55,7 +55,7 @@ class ExtractorTrendBuckets(unittest.TestCase):
         cls.buckets = {b["bucket_start"]: b for b in cls.payload["trends"]}
 
     def test_version(self):
-        self.assertEqual(self.payload["metadata"]["parser_version"], "1.10")
+        self.assertEqual(self.payload["metadata"]["parser_version"], "1.11")
 
     def test_totals_are_exact(self):
         b = self.buckets["2026-12-01T10:00:00Z"]
@@ -142,11 +142,14 @@ class TrendGraphSkill(unittest.TestCase):
         self.assertEqual(out["status"], "not_extracted")
         self.assertIn("parser 1.9", out["markdown"])
         self.assertIn("parser 1.10", out["markdown"])
+        self.assertIn("parser 1.11", out["markdown"])  # connections note too
 
     def test_no_slow_cost_no_appendix(self):
         empty = {"metadata": {"parser_version": "1.10"}, "trends": [{"bucket_start": "2026-12-01T10:00:00Z",
                                                                     "errors": 2}]}
-        self.assertEqual(tg.build_appendix(empty, "Node n1"), {"status": "no_data", "markdown": None, "reason": None})
+        empty["metadata"]["parser_version"] = "1.11"
+        out = tg.build_appendix(empty, "Node n1")
+        self.assertEqual((out["status"], out["markdown"], out["reason"]), ("no_data", None, None))
 
     def test_cli_writes_png(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,7 +159,113 @@ class TrendGraphSkill(unittest.TestCase):
                             str(tmp / "x.json"), "--png", str(tmp / "g.png"), "--md", str(tmp / "a.md")],
                            check=True, capture_output=True)
             self.assertEqual((tmp / "g.png").read_bytes()[:4], b"\x89PNG")
+            self.assertFalse((tmp / "g-connections.png").exists())  # no connection record in LINES
             self.assertIn("data:image/png;base64,", (tmp / "a.md").read_text())
+
+
+def conn_line(ts, accepted, count, legacy=False):
+    if legacy:
+        stamp = ts.replace("Z", "+0000")
+        if accepted:
+            return f"{stamp} I NETWORK  [listener] connection accepted from 10.0.0.9:5000 #1 ({count} connections now open)"
+        return f"{stamp} I NETWORK  [conn1] end connection 10.0.0.9:5000 ({count} connections now open)"
+    return json.dumps({"t": {"$date": ts}, "s": "I", "c": "NETWORK", "id": 22943 if accepted else 22944,
+                       "ctx": "listener" if accepted else "conn1",
+                       "msg": "Connection accepted" if accepted else "Connection ended",
+                       "attr": {"remote": "10.0.0.9:5000", "connectionId": 1, "connectionCount": count}})
+
+
+CONN_LINES = LINES + [
+    conn_line("2026-12-01T10:01:00Z", True, 41), conn_line("2026-12-01T10:02:00Z", True, 42),
+    conn_line("2026-12-01T10:03:00Z", True, 43), conn_line("2026-12-01T10:30:00Z", False, 42),
+    conn_line("2026-12-01T11:10:00Z", False, 41), conn_line("2026-12-01T11:20:00Z", False, 40),
+    conn_line("2026-12-02T00:10:00Z", True, 9, legacy=True), conn_line("2026-12-02T00:20:00Z", False, 8, legacy=True),
+]
+
+
+class ConnectionBuckets(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.payload = extract(CONN_LINES)
+        cls.buckets = {b["bucket_start"]: b for b in cls.payload["trends"]}
+
+    def test_created_closed_and_peak_per_bucket(self):
+        b10, b11 = self.buckets["2026-12-01T10:00:00Z"], self.buckets["2026-12-01T11:00:00Z"]
+        self.assertEqual((b10["connections_created"], b10["connections_closed"], b10["connections_open_max"]),
+                         (3, 1, 43))
+        self.assertEqual((b11.get("connections_created"), b11["connections_closed"], b11["connections_open_max"]),
+                         (None, 2, 41))
+
+    def test_legacy_text_lines(self):
+        b = self.buckets["2026-12-02T00:00:00Z"]
+        self.assertEqual((b["connections_created"], b["connections_closed"], b["connections_open_max"]), (1, 1, 9))
+
+    def test_no_connection_fields_without_records(self):
+        payload = extract(LINES)
+        self.assertFalse(any(k.startswith("connections_") for b in payload["trends"] for k in b))
+
+    def test_connection_change_by_id_and_text(self):
+        ex = skills.load_skill_module("mongodb-log-diagnostic", "extract_mongodb_log")
+        self.assertEqual(ex.connection_change(22943, "anything"), "created")
+        self.assertEqual(ex.connection_change("22944", ""), "closed")
+        self.assertIsNone(ex.connection_change(51803, "Connection accepted"))  # another id wins over the text
+        self.assertEqual(ex.connection_change(None, "end connection 1.2.3.4:5 (3 connections now open)"), "closed")
+        self.assertIsNone(ex.connection_change(None, "Slow query"))
+
+    def test_connection_graph_and_table(self):
+        c = tg.connection_plan(self.payload)
+        self.assertEqual((c["status"], c["created"], c["closed"], c["peak_open"]), ("ok", 4, 4, 43))
+        out = tg.build_appendix(self.payload, "Node n1")
+        self.assertEqual((out["status"], out["connections_status"]), ("rendered", "ok"), out.get("reason"))
+        md = out["markdown"]
+        self.assertIn("#### Connections created and closed", md)
+        self.assertIn("![Node n1 — connections created and closed per bucket](data:image/png;base64,", md)
+        self.assertIn("| 12-01 10:00 | 3 | 1 | +2 | 43 |", md)
+        self.assertLess(md.index("#### Slow operations: CPU and disk"), md.index("#### Connections created"))
+
+    def test_connections_only_extract(self):
+        only = {"metadata": {"parser_version": "1.11", "bucket_minutes": 60},
+                "trends": [{"bucket_start": "2026-12-01T10:00:00Z", "connections_created": 5}]}
+        out = tg.build_appendix(only, "Node n1")
+        self.assertEqual((out["status"], out["slow_status"], out["connections_status"]), ("rendered", "no_data", "ok"))
+        self.assertNotIn("Slow operations: CPU and disk", out["markdown"])
+
+    def test_parser_1_10_keeps_slow_graph_and_notes_connections(self):
+        old = json.loads(json.dumps(extract(LINES)))
+        old["metadata"]["parser_version"] = "1.10"
+        out = tg.build_appendix(old, "Node n1")
+        self.assertEqual((out["slow_status"], out["connections_status"]), ("ok", "not_extracted"))
+        self.assertIn("they need parser 1.11 or later", out["markdown"])
+
+
+class TimeAxis(unittest.TestCase):
+    def labels(self, starts, minutes=60):
+        import matplotlib
+        matplotlib.use("Agg")
+        from matplotlib import pyplot as plt
+        fig, ax = plt.subplots()
+        tg._time_axis(ax, starts, minutes)
+        fig.canvas.draw()
+        ticks = [t.get_text() for t in ax.get_xticklabels()]
+        dates = [t.get_text() for t in ax.texts]
+        plt.close(fig)
+        return ticks, dates
+
+    def test_hours_only_and_date_at_each_change(self):
+        starts = [f"2026-12-0{d}T{h:02d}:00:00Z" for d in (1, 2) for h in range(22, 24)] + ["2026-12-03T00:00:00Z"]
+        ticks, dates = self.labels(starts)
+        self.assertEqual(ticks, ["22", "23", "22", "23", "00"])
+        self.assertEqual(dates, ["2026-12-01", "2026-12-02", "2026-12-03"])
+
+    def test_sub_hour_buckets_keep_minutes(self):
+        ticks, dates = self.labels(["2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"], minutes=30)
+        self.assertEqual((ticks, dates), (["10:00", "10:30"], ["2026-12-01"]))
+
+    def test_long_ranges_thin_the_labels(self):
+        starts = [f"2026-12-{1 + i // 24:02d}T{i % 24:02d}:00:00Z" for i in range(24 * 4)]
+        ticks, dates = self.labels(starts)
+        self.assertEqual(sum(1 for t in ticks if t), 48)  # every 2nd hour of 96
+        self.assertEqual(len(dates), 4)
 
 
 class ReportAppendix4(unittest.TestCase):
@@ -167,6 +276,8 @@ class ReportAppendix4(unittest.TestCase):
         order = [md.index(h) for h in (rsm.METRICS_HEADING, rsm.SHAPES_HEADING, rsm.TRENDS_HEADING)]
         self.assertEqual(order, sorted(order))
         self.assertEqual(rsm.append_trend_appendix(md, "again"), md)
+        legacy = "# R\n\n## APPENDIX\n\n" + rsm.LEGACY_TRENDS_HEADINGS[0] + "\n\nold body\n"
+        self.assertEqual(rsm.append_trend_appendix(legacy, "new"), legacy)  # report written before 1.11
         md2 = rsm.append_trend_appendix("# R\n\nbody\n", "trend body")
         md2 = rsm.append_advisor_appendix(md2, "advisor")
         self.assertLess(md2.index(rsm.ADVISOR_HEADING), md2.index(rsm.TRENDS_HEADING))
