@@ -6,6 +6,11 @@ the whole pipeline returns. By default the agent runs the stages one by one
 (download -> extract -> observability -> report, the same split as
 deploy/gcp/workflow.yaml) so the client sees a call/result pair and a status line
 per stage. Set MONGODB_LOG_DIAG_ADK_STAGEWISE=false to restore the single-call tools.
+
+Model calls: the orchestration model is wrapped by agent/adk_streaming.py so every call is streamed
+(streamGenerateContent), even when the request's run_config does not ask for SSE (ADK's default is a
+non-streamed generateContent: "Sending out request ... stream: False"). MONGODB_LOG_DIAG_ADK_STREAM=false
+restores ADK's per-request choice.
 """
 
 from __future__ import annotations
@@ -252,9 +257,20 @@ def _orchestration_model_from_env():
     return model
 
 
+def _streamed(model):
+    """Wrap the orchestration model so every call streams (agent/adk_streaming.py); unchanged on failure."""
+    try:
+        from agent.adk_streaming import streaming_model
+    except Exception as exc:  # noqa: BLE001 - the bundled package is optional for this wrapper
+        logger.warning("ADK model streaming wrapper not importable (%s); ADK decides per request",
+                       type(exc).__name__)
+        return model
+    return streaming_model(model)
+
+
 def build_root_agent():
     """Construct the ADK agent with non-secret model configuration."""
-    model = _orchestration_model_from_env()
+    model = _streamed(_orchestration_model_from_env())
     from google.adk.agents import LlmAgent
 
     if _stagewise():

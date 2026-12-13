@@ -9,6 +9,8 @@ google_adk_agent/agent.py. MONGODB_LOG_DIAG_ADK_PROVIDER=local:
 - MONGODB_LOG_DIAG_ADK_MODEL=ollama_chat/<model> or openai/<model>: optional external server through
   ADK's LiteLlm connector (pip install litellm), base URL MONGODB_LOG_DIAG_ADK_LOCAL_BASE_URL.
   Use ollama_chat/, not ollama/ (it can loop on tool calls); the model must support tool calling.
+  Every LiteLlm call is streamed (agent/adk_streaming.py). The in-process model has no connection to keep
+  open, so it answers in one piece.
 
 Never contacts Google Cloud.
 """
@@ -76,4 +78,5 @@ def build_local_adk_model():
                            "(or use MONGODB_LOG_DIAG_ADK_MODEL=embedded, no server)") from exc
     logger.info("ADK orchestration configured provider=local model=%s endpoint=%s",
                 settings["model"], settings["base_url"])
-    return LiteLlm(**kwargs)
+    from .adk_streaming import streaming_instance
+    return streaming_instance(LiteLlm, **kwargs)  # every call streamed (agent/adk_streaming.py)

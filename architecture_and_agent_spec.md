@@ -247,6 +247,7 @@ Configuration is split into two parts:
 | Storage backend | `MONGODB_LOG_DIAG_STORAGE_PROVIDER` | `s3` \| `gcs` \| `local` | Derived from `CLOUD_PROVIDER` when omitted |
 | Report model | `MONGODB_LOG_DIAG_LLM_PROVIDER` | `bedrock` \| `vertex` \| `anthropic` \| `claude_cli` | `vertex` |
 | Orchestration model (ADK) | `MONGODB_LOG_DIAG_ADK_MODEL` | Model name (any supported model) | `gemini-2.5-flash` |
+| Stream every orchestration call (ADK) | `MONGODB_LOG_DIAG_ADK_STREAM` | `true` streams every model call (`agent/adk_streaming.py`), whatever the request's `run_config`; `false` lets ADK decide per request (non-streamed by default) | `true` |
 | ADK cluster summary as its own stage | `MONGODB_LOG_DIAG_ADK_SPLIT_CLUSTER_SUMMARY` | `true` (report = node reports; then stage `cluster-summary` = summary + notifications, re-runnable alone) or `false` (one report request) | `true` |
 | Cluster-wide report | `MONGODB_LOG_DIAG_CLUSTER_SUMMARY` | `true` \| `false` | `true` |
 
@@ -318,6 +319,8 @@ Keep both buckets on the same storage backend. For `local`, set the bucket value
 | `claude_cli` (local) | `CLAUDE_CLI_MODEL` | Uses a locally installed and authenticated Claude CLI. |
 
 The ADK orchestration layer uses its own model, set by `MONGODB_LOG_DIAG_ADK_MODEL`. Any supported model can be used, independently of the report provider.
+
+Every model call is streamed. ADK chooses `stream=True` only when the request sets `run_config` `streaming_mode=sse`; otherwise it sends one non-streamed `generateContent` call per turn (log: `Sending out request, model: ..., stream: False`). `agent/adk_streaming.py` subclasses the model class ADK resolves (Gemini, Claude, LiteLlm) and always calls it with `stream=True`; for a request without SSE it consumes the partial chunks and returns only the complete response, as ADK expects. Report calls stream too: Vertex (`streamGenerateContent` / `streamRawPredict`), Bedrock (`converse_stream`), Anthropic (`messages.stream`, or SSE on the endpoint override) and local servers. A client whose streaming is turned off logs a WARNING. The in-process local model (llama.cpp) has no connection to keep open and answers in one piece.
 
 ### 14.6 Extraction and report limits
 

@@ -220,6 +220,11 @@ class VertexLLM:
         logger.info("Vertex client publisher=%s model=%s streaming=%s timeout_seconds=%d max_tokens=%d "
                     "prompt_cache=%s batch=%s", self.publisher, self.model, self.stream, self.timeout,
                     self.max_tokens, self.prompt_cache, self.batch)
+        if not self.stream:
+            logger.warning("Vertex streaming is off (%s): each report call waits for the whole answer with nothing "
+                           "on the connection, which gateway or proxy idle timeouts cut",
+                           "MONGODB_LOG_DIAG_VERTEX_STREAM=false" if not _vertex_stream_enabled(config)
+                           else "the HTTP session does not support stream=True")
 
     def _host(self) -> str:
         return "aiplatform.googleapis.com" if self.location == "global" else f"{self.location}-aiplatform.googleapis.com"
@@ -893,9 +898,13 @@ class AnthropicLLM:
                 import anthropic
                 client = anthropic.Anthropic(timeout=900.0, max_retries=3)
         self.client = client
-        logger.info("Anthropic client model=%s endpoint=%s max_tokens=%d prompt_cache=%s batch=%s", self.model,
-                    self.base_url or "default (https://api.anthropic.com/v1/messages)", self.max_tokens,
-                    self.prompt_cache, self.batch)
+        stream = getattr(getattr(client, "messages", None), "stream", None)
+        logger.info("Anthropic client model=%s endpoint=%s max_tokens=%d prompt_cache=%s batch=%s streaming=%s",
+                    self.model, self.base_url or "default (https://api.anthropic.com/v1/messages)", self.max_tokens,
+                    self.prompt_cache, self.batch, callable(stream) or bool(stream))
+        if stream is False:
+            logger.warning("Anthropic endpoint streaming is off (MONGODB_LOG_DIAG_ANTHROPIC_STREAM=false): long "
+                           "reports can hit gateway or proxy idle timeouts")
 
     def _batches_url(self) -> str | None:
         """Message Batches endpoint: <override>/batches, else the SDK base + /v1/messages/batches."""
@@ -925,10 +934,8 @@ class AnthropicLLM:
         messages = [{"role": "user", "content": user_content}]
         parts = []
         for turn in range(self.max_continuations + 1):
-            response = self.client.messages.create(
-                model=self.model, max_tokens=self.max_tokens,
-                system=self._system(system_prompt), messages=messages,
-            )
+            response = self._message(model=self.model, max_tokens=self.max_tokens,
+                                     system=self._system(system_prompt), messages=messages)
             text = "".join(block.text for block in response.content if block.type == "text")
             parts.append(text)
             logger.info("Anthropic turn=%d stop=%s usage=%s", turn, response.stop_reason, response.usage)
@@ -937,6 +944,20 @@ class AnthropicLLM:
             messages.extend([{"role": "assistant", "content": text},
                              {"role": "user", "content": CONTINUE}])
         return "".join(parts)
+
+    def _message(self, **kwargs):
+        """One Messages call, streamed.
+
+        Anthropic SDK: ``messages.stream(...)`` + ``get_final_message()`` (same Message object as
+        ``messages.create``; the answer flows as it is written, so no idle timeout cuts it). The endpoint
+        override (_EndpointMessages) streams inside ``create``. Stand-ins without ``stream`` use ``create``.
+        """
+        messages = self.client.messages
+        stream = getattr(messages, "stream", None)
+        if callable(stream):
+            with stream(**kwargs) as events:
+                return events.get_final_message()
+        return messages.create(**kwargs)
 
     # ---- Message Batches API ------------------------------------------------------------------
     def _batch_user(self, text: str) -> dict:
@@ -1184,6 +1205,9 @@ class LocalLLM:
         logger.info("Local LLM client api=%s model=%s endpoint=%s streaming=%s num_ctx=%s max_tokens=%d "
                     "timeout_seconds=%d", self.api, self.model, self.url, self.stream,
                     self.num_ctx if self.api == "ollama" else "server", self.max_tokens, self.timeout)
+        if not self.stream:
+            logger.warning("Local LLM streaming is off (MONGODB_LOG_DIAG_LOCAL_LLM_STREAM=false or a client "
+                           "without stream support): long answers can hit the read timeout")
 
     # ---- request building -------------------------------------------------------------------
     def _headers(self) -> dict:
