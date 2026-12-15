@@ -57,7 +57,8 @@ def build_system_prompt(rules: dict | None = None) -> str:
         "it to an internal component. If attribution is unavailable, say 'source not identified from the "
         "available evidence'. Never recommend a customer change to Atlas-managed software. Distinguish "
         "observed from plausible customer impact. A customer namespace alone does not prove client "
-        "ownership. Index recommendations require query-shape metrics plus explain/index inventory; "
+        "ownership. Index recommendations require query-shape metrics plus explain/index inventory (the index_review "
+        "document: check existing indexes first and prefer replacing one over adding one); "
         "change streams and natural scans do not establish missing indexes.",
         "Query Shape Insights rule: when a query_shape_insights_status document is supplied, this node has no "
         "per-node Query Shape Insights shape for the day. State its explanation in one sentence (e.g. sharded "
@@ -89,6 +90,7 @@ def build_system_prompt(rules: dict | None = None) -> str:
         "=== references/extracted-signal-reference.md ===\n" + _read_skill_text("references/extracted-signal-reference.md"),
         "=== references/analysis-prompt.offline-cve-overlay.md ===\n" + _read_skill_text("references/analysis-prompt.offline-cve-overlay.md"),
         *_optional_skill_texts("references/resource-investigation-rules.md"),
+        *_query_optimizer_texts(),
         # Last block: overrides the generic "Prioritize P0, P1, and P2 findings" of analysis-prompt.md.
         priority_rules.render_prompt(rules),
     ])
@@ -103,6 +105,33 @@ def _optional_skill_texts(*rels: str) -> list[str]:
         except OSError as exc:
             logger.warning("Skill reference %s not readable (%s); not added to the system prompt",
                            rel, type(exc).__name__)
+    return out
+
+
+QUERY_OPTIMIZER_SKILL = "mongodb-query-optimizer"
+# Upstream references (skills/mongodb-query-optimizer, copied from mongodb/agent-skills) then the pipeline overlay,
+# which replaces the MCP tools by the index_review document and overrides conflicting upstream rules.
+QUERY_OPTIMIZER_REFERENCES = ("references/core-indexing-principles.md", "references/antipattern-examples.md",
+                              "references/aggregation-optimization.md", "references/update-query-examples.md",
+                              "references/log-diagnostic-pipeline.md")
+
+
+def _query_optimizer_texts() -> list[str]:
+    """mongodb-query-optimizer references for slow-query fixes (missing file: warning, left out)."""
+    from .skills import skills_dir
+    base = skills_dir() / QUERY_OPTIMIZER_SKILL
+    out = []
+    for rel in QUERY_OPTIMIZER_REFERENCES:
+        try:
+            out.append(f"=== {QUERY_OPTIMIZER_SKILL}/{rel} ===\n" + (base / rel).read_text(encoding="utf-8"))
+        except OSError as exc:
+            logger.warning("Query optimizer reference %s/%s not readable (%s); not added to the system prompt",
+                           QUERY_OPTIMIZER_SKILL, rel, type(exc).__name__)
+    if out:
+        out.insert(0, "Slow-query fixes (index or query changes) follow the mongodb-query-optimizer skill below: "
+                      "use the index_review document (existing indexes and their usage, ESR candidate, indexes it "
+                      "replaces) and state where each query runs (read preference, PRIMARY/SECONDARY). "
+                      "references/log-diagnostic-pipeline.md overrides the upstream skill where they conflict.")
     return out
 
 
@@ -497,6 +526,15 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
                 len(decisions["hot_document_contention"]),
                 [(d["resource"], d["priority"]) for d in decisions.get("high_resource_usage", [])])
 
+    from . import index_review
+    try:  # existing indexes + usage + ESR candidate per slow query, on the FULL extract (small, never reduced)
+        review = index_review.document(store, layout, log_date, host_dir, log_name, current, decisions, config)
+    except Exception as exc:  # noqa: BLE001 - an index review must never block the node report
+        logger.warning("Index review node=%s failed (%s: %s); report written without it", host_dir,
+                       type(exc).__name__, str(exc)[:200])
+        review = None
+    review_json = json.dumps(review, separators=(",", ":"), default=str) if review is not None else None
+
     raw_docs = {"enabled": True}
 
     def assemble(cur_payload, cur_name, base_payloads):
@@ -512,6 +550,8 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
         docs.append(_doc("offline_driver_cves", {}, json.dumps(offline_cves, separators=(",", ":"))))
         docs.append(_doc("priority_decisions", {"rules_version": decisions.get("rules_version")},
                          json.dumps(decisions, separators=(",", ":"), default=str)))
+        if review_json is not None:
+            docs.append(_doc(index_review.DOC_LABEL, {"node": host_dir}, review_json))
         if analysis is not None:
             docs.append(_doc("resource_investigation", {"node": host_dir},
                              json.dumps(analysis, separators=(",", ":"), default=str)))
@@ -1006,7 +1046,9 @@ CLUSTER_PROMPT = (
     "attribution unknown) and confidence. The detailed analysis stays in the node reports: do not copy "
     "their explanations. Query Shape Insights may use a recent lookback rather than the "
     "log day: don't claim same-day timing without timestamps. Rank customer query shapes by work, "
-    "latency, volume and documents examined per returned document. Treat high scan ratio as an index "
+    "latency, volume and documents examined per returned document. For each slow-query item keep from the node "
+    "reports where it runs (read preference and PRIMARY/SECONDARY) and whether the proposed index replaces an "
+    "existing one; never propose two indexes for one query shape across nodes. Treat high scan ratio as an index "
     "candidate, not proof of missing index; require explain and index inventory before asserting an "
     "index is missing or naming a key order. Change streams, $natural, oplog, admin, and "
     "__mdb_internal_search are not evidence of a missing customer index. If shapes/indexStats are "

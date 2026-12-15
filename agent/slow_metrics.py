@@ -11,12 +11,31 @@ group(s) of its query hash:
   occurrences: a time-stratified sample, so storage figures are per sampled operation and the day total is an
   estimate (average per sampled operation x count).
 - CPU: ``cpuNanos`` total / average / max, pretty-printed (``1h 02m 03s``, ``850 ms``).
+- Read preference: the ``$readPreference`` modes of the group's operations and the replica-set state of the
+  node when they ran (PRIMARY / SECONDARY ...), since parser 1.12 (``read_preferences``, ``node_states``).
+  Older extracts only have the mode of the sample query shape.
 
 Metrics of several groups (one hash with several plans, or one hash on several nodes) can be combined.
 """
 from __future__ import annotations
 
-LABELS = ("Query targeting", "Storage", "CPU")
+LABELS = ("Query targeting", "Storage", "CPU", "Read preference")
+_MODE_TEXT = {"not_sent": "not sent (primary default)", "write": "write (primary only)", "other": "other mode"}
+_SOURCE_TEXT = {"log_transition": "replica-set state transitions in the log",
+                "inferred_client_writes": "inferred: client writes executed on this node",
+                "inferred_secondary_reads": "inferred: only secondary-mode reads, no client write",
+                "unknown": "no state transition in the log"}
+
+
+def _counts(value) -> dict:
+    return {str(k): int(v) for k, v in value.items() if _num(v)} if isinstance(value, dict) else {}
+
+
+def _sample_mode(op: dict):
+    shape = op.get("sample_query_shape")
+    pref = shape.get("$readPreference") if isinstance(shape, dict) else None
+    mode = pref.get("mode") if isinstance(pref, dict) else None
+    return mode if isinstance(mode, str) and mode != "?" else None
 
 
 def _num(value):
@@ -121,6 +140,12 @@ def from_group(op: dict) -> dict:
     }
     if metrics["cpu_ns_total"] is None and metrics["cpu_ns_avg"] is not None:
         metrics["cpu_ns_total"] = metrics["cpu_ns_avg"] * count
+    if "read_preferences" in op or "node_states" in op:  # parser >= 1.12
+        metrics["read_preferences"] = _counts(op.get("read_preferences"))
+        metrics["node_states"] = _counts(op.get("node_states"))
+        metrics["node_state_sources"] = sorted(str(s) for s in op.get("node_state_sources") or [])
+    elif _sample_mode(op):
+        metrics["read_preference_sample"] = _sample_mode(op)
     exact = {key: _stat(op, name, "total") for key, name in EXACT_STORAGE.items()}
     if any(value is not None for value in exact.values()):  # parser >= 1.9: every record, not a sample
         metrics.update({"storage_exact": True, **{key: value or 0.0 for key, value in exact.items()},
@@ -149,6 +174,18 @@ def combine(items: list[dict]) -> dict:
     out["cpu_ns_total"] = sum(totals) if totals else None
     for key in ("storage_sampled_ops", "storage_ops_with_reads", "bytes_read_sampled", "time_reading_us_sampled"):
         out[key] = sum(_num(m.get(key)) or 0 for m in items)
+    for key in ("read_preferences", "node_states"):
+        if any(key in m for m in items):
+            merged: dict = {}
+            for m in items:
+                for k, v in (m.get(key) or {}).items():
+                    merged[k] = merged.get(k, 0) + int(v)
+            out[key] = merged
+    if any("node_state_sources" in m for m in items):
+        out["node_state_sources"] = sorted({s for m in items for s in m.get("node_state_sources") or []})
+    samples = sorted({m["read_preference_sample"] for m in items if m.get("read_preference_sample")})
+    if samples:
+        out["read_preference_sample"] = ", ".join(samples)
     if all(m.get("storage_exact") for m in items):  # mixed parser versions fall back to the sampled figures
         out["storage_exact"] = True
         for key in (*EXACT_STORAGE, "storage_read_ops", "storage_write_ops"):
@@ -227,8 +264,37 @@ def cpu_text(m: dict) -> str:
     return "CPU: " + ", ".join(parts)
 
 
+def _ranked(counts: dict, names: dict | None = None) -> str:
+    items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ", ".join(f"{(names or {}).get(k, k)} {v:,}" for k, v in items)
+
+
+def read_preference_text(m: dict) -> str:
+    """'Read preference: secondaryPreferred 1,200, not sent (primary default) 30 — ran on SECONDARY 1,100, PRIMARY 130
+    (replica-set state transitions in the log)' (no ';' or '|': safe in a table cell and the metric parsers)."""
+    if "read_preferences" not in m and "node_states" not in m:
+        sample = m.get("read_preference_sample")
+        head = (f"{sample} in the sample query shape" if sample
+                else "no $readPreference in the sample query shape (primary default for reads)")
+        return f"Read preference: {head} — node state not extracted (parser < 1.12: re-extract the day)"
+    modes = m.get("read_preferences") or {}
+    states = {k: v for k, v in (m.get("node_states") or {}).items() if k != "UNKNOWN"}
+    unknown = (m.get("node_states") or {}).get("UNKNOWN", 0)
+    head = _ranked(modes, _MODE_TEXT) if modes else "not reported for this operation type"
+    if states:
+        tail = "ran on " + _ranked(states) + (f", unknown {unknown:,}" if unknown else "")
+        sources = [s for s in m.get("node_state_sources") or [] if s != "unknown"]
+        if sources:
+            tail += " (" + ", ".join(_SOURCE_TEXT.get(s, s) for s in sources) + ")"
+    else:
+        tail = ("node state unknown: no replica-set state transition or client write in the log of this day "
+                "(check the node role in Atlas)")
+    return f"Read preference: {head} — {tail}"
+
+
 def texts(m: dict) -> dict:
-    return {"Query targeting": query_targeting_text(m), "Storage": storage_text(m), "CPU": cpu_text(m)}
+    return {"Query targeting": query_targeting_text(m), "Storage": storage_text(m), "CPU": cpu_text(m),
+            "Read preference": read_preference_text(m)}
 
 
 def display(m: dict) -> str:

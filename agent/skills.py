@@ -40,6 +40,13 @@ EXPECTED_SKILL_FILES: dict[str, dict[str, str]] = {
     "notification-preview": {"scripts/notification_preview.py": "Slack/Jira preview images not rendered (warning)"},
     "report-pdf": {"scripts/report_pdf.py": "PDF export skipped (warning)"},
     "log-trend-graphs": {"scripts/trend_graphs.py": "node report APPENDIX 4 (hourly slow-operation and connection trends) skipped (warning)"},
+    "mongodb-query-optimizer": {
+        "references/core-indexing-principles.md": "query optimizer guidance left out of the node-report prompt (warning)",
+        "references/antipattern-examples.md": "query optimizer guidance left out of the node-report prompt (warning)",
+        "references/aggregation-optimization.md": "query optimizer guidance left out of the node-report prompt (warning)",
+        "references/update-query-examples.md": "query optimizer guidance left out of the node-report prompt (warning)",
+        "references/log-diagnostic-pipeline.md": "query optimizer guidance left out of the node-report prompt (warning)",
+    },
 }
 
 _inventory_logged = False

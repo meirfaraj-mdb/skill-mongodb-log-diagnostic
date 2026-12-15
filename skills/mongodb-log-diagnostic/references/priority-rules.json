@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-08.3",
+  "version": "2026-12-13.1",
   "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume and slow_medium_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, enforces suppressions and fixed priorities on the generated Markdown, and appends the query targeting, storage and CPU metrics to every slow-query finding.",
   "excluded_namespace_prefixes": [
     "admin.",
@@ -201,8 +201,9 @@
     "slow_query_metrics": {
       "enabled": true,
       "guidance": [
-        "Every finding (table row, heading or list item) about a slow query must show, in its Evidence cell, the three metrics of the evidence_metrics field of its priority_decisions entry, copied as written: 'Query targeting: ...', 'Storage: ...' and 'CPU: ...'.",
+        "Every finding (table row, heading or list item) about a slow query must show, in its Evidence cell, the four metrics of the evidence_metrics field of its priority_decisions entry, copied as written: 'Query targeting: ...', 'Storage: ...', 'CPU: ...' and 'Read preference: ...'.",
         "CPU time is shown human readable (for example '1h 02m 03s total, avg 850 ms, max 4.2 s'); never quote raw cpuNanos values.",
+        "'Read preference: ...' gives the $readPreference modes of the query's operations (not sent = primary default) and the replica-set state of the node when they ran (PRIMARY, SECONDARY, ...). Use it to say where the query runs: a recommendation for a query served by secondaries (or a mode that sends reads to secondaries) applies to the secondaries, and a fix may be to change the read preference rather than add an index.",
         "When a metric is not reported by the log say so ('CPU: not reported'); never invent it. The post-processing appends any metric missing from a slow-query row."
       ]
     }

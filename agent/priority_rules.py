@@ -49,7 +49,8 @@ _SLOW_QUERY_MARKER = re.compile(
 _SLOW_METRIC_TEXT = re.compile(
     r"\bQuery targeting\s*:[^;|]*"
     r"|\bStorage\s*:\s*(?:avg [^;|]*read/op[^;|]*|no disk reads[^;|]*|not available[^;|]*)"
-    r"|\bCPU\s*:\s*(?:not reported[^;|]*|[^;|]*\b(?:total|avg)\b[^;|]*)", re.I)
+    r"|\bCPU\s*:\s*(?:not reported[^;|]*|[^;|]*\b(?:total|avg)\b[^;|]*)"
+    r"|\bRead preference\s*:[^;|]*", re.I)
 _RULE_TAG_ANY = re.compile(r"\[rule:[^\]]*\]")
 # Count-band rules: typed log events counted per node and log day, prioritized by count bands.
 EVENT_COUNT_RULES = ("auth_failures", "storage_stats_timeouts")
@@ -831,7 +832,7 @@ def _append_to_cell(cell: str, addition: str) -> str:
 
 
 def annotate_slow_metrics(report_md: str, decisions: dict, rules: dict) -> tuple[str, int]:
-    """Make every slow-query finding show Query targeting, Storage and CPU (rule slow_query_metrics).
+    """Make every slow-query finding show Query targeting, Storage, CPU and Read preference (rule slow_query_metrics).
 
     A prioritized findings-table row (or a P0-P3 list item under a findings heading) naming the query hash
     of a slow decision gets the metrics it lacks appended to its Evidence cell (or to the cell naming the

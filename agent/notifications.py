@@ -572,14 +572,14 @@ def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[
 
 # Slow-query metrics appended by priority_rules.annotate_slow_metrics (rule slow_query_metrics).
 def slow_query_metrics(evidence: str) -> dict[str, str]:
-    """{'Query targeting': ..., 'Storage': ..., 'CPU': ...} found in an Evidence cell (first of each)."""
+    """{'Query targeting': ..., 'Storage': ..., 'CPU': ..., 'Read preference': ...} found in an Evidence cell (first of each)."""
     found: dict[str, str] = {}
-    for m in re.finditer(r"\b(Query targeting|Storage|CPU):\s*", evidence or ""):
+    for m in re.finditer(r"\b(Query targeting|Storage|CPU|Read preference):\s*", evidence or ""):
         label = m.group(1)
         if label in found:
             continue
         rest = evidence[m.end():]
-        stop = re.search(r";\s*(?=(?:Query targeting|Storage|CPU):)|\s*\[rule:|\s*\|", rest)
+        stop = re.search(r";\s*(?=(?:Query targeting|Storage|CPU|Read preference):)|\s*\[rule:|\s*\|", rest)
         value = (rest[:stop.start()] if stop else rest).strip(" ;")
         if value:
             found[label] = value
@@ -1219,7 +1219,7 @@ def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_
         for label, key in (("Nodes", "nodes"), ("Impact", "impact"), ("Action", "action"), ("Confidence", "confidence")):
             if item.get(key):
                 lines.append(f"• {label}: {_esc(item[key][:400])}")
-        # Slow-query findings always show query targeting, storage and CPU (rule slow_query_metrics).
+        # Slow-query findings always show query targeting, storage, CPU and read preference (rule slow_query_metrics).
         metrics = slow_query_metrics(item.get("evidence", ""))
         for label, value in (metrics.items() if "Query targeting" in metrics else ()):
             lines.append(f"• {label}: {_esc(value[:300])}")
