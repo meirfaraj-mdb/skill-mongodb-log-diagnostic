@@ -144,6 +144,10 @@ For each finding include:
 * **Confidence:** High, medium, or low, with a short reason.
 * **Impact/next check:** What the user can verify next; no automatic remediation.
 
+### Slow-query fixes: existing indexes and read preference
+
+A fix proposed for a slow query follows `skills/mongodb-query-optimizer` (copied from mongodb/agent-skills; its references are in the node-report system prompt, followed by `references/log-diagnostic-pipeline.md`, which replaces the MCP tools by pipeline evidence). `agent/index_review.py` builds the `index_review` document for each prioritized slow query of a node: equality / sort / range fields from the redacted query shape, the Equality-Sort-Range candidate, every existing index of the namespace (index definitions and `$indexStats` of the node: options, `ops`/`since`, used by the plan) with its relation to the candidate, and a verdict (`existing_index_matches`, `extend_existing_index` with the indexes the candidate replaces, `new_index_candidate`, `no_indexable_predicate`, `no_index_inventory`). The report prefers replacing an index (create, hide, check, drop) over adding one. Every slow-query finding also states where it runs: `Read preference: <modes> — ran on PRIMARY/SECONDARY (<source>)`, from parser 1.12 (`read_preferences`, `node_states`: replica-set state transitions in the log, or inferred from client writes / secondary-only reads).
+
 ### Timeline
 
 List only the eventsmaterial to the diagnosis, in timestamp order. Mark uncertain ordering or clock skew.
@@ -334,6 +338,8 @@ While a stage tool runs, ADK yields no event, so the `stream_query` response car
 | `MONGODB_LOG_DIAG_REPORT_MAX_TOKENS` | Max report output tokens | `16000` |
 | `MONGODB_LOG_DIAG_REPORT_MAX_INPUT_CHARS` | Max characters sent to the model per node report. Unset: `60000`, or `90000` when the node has metrics and the resource investigation runs | unset |
 | `MONGODB_LOG_DIAG_ADVISOR_APPENDIX_ENABLED` | Add the Performance Advisor appendix (APPENDIX 2) when the node has advisor data | `true` |
+| `MONGODB_LOG_DIAG_INDEX_REVIEW_ENABLED` | Supply the `index_review` document (existing indexes, usage, ESR candidate, replaceable indexes, read preference) for slow-query fixes | `true` |
+| `MONGODB_LOG_DIAG_INDEX_REVIEW_LOOKBACK_DAYS` | Days back to look for the node's index definitions / `$indexStats` when the log day has none | `7` |
 | `MONGODB_LOG_DIAG_TREND_GRAPHS_ENABLED` | Add the hourly trends appendix (APPENDIX 4, `skills/log-trend-graphs`): CPU and disk read/write of slow operations per trend bucket with the top 3 query hashes (extract parser >= 1.10), and connections created/closed per bucket with the peak open count (parser >= 1.11) | `true` |
 | `MONGODB_LOG_DIAG_TREND_INCREASE_PCT` | Cluster-summary trend section: flag a problem at or above this increase vs n-1 or n-8 | `200` |
 | `MONGODB_LOG_DIAG_TREND_MIN_ABS_INCREASE` | Trend section: minimum extra occurrences for an increase (new items are always listed) | `5` |

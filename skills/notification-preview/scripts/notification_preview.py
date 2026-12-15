@@ -37,7 +37,8 @@ MAX_DESCRIPTION_LINES = 40
 
 SLACK = {"bg": "#FFFFFF", "bar": "#3F0E40", "bar_text": "#FFFFFF", "text": "#1D1C1D", "muted": "#616061",
          "link": "#1264A3", "code": "#E01E5A", "code_bg": "#F6F6F6", "mention_bg": "#E8F5FA",
-         "rule": "#DDDDDD", "avatar": "#00684A", "badge_bg": "#E8E8E8"}
+         "rule": "#DDDDDD", "avatar": "#00684A", "badge_bg": "#E8E8E8", "dot_red": "#DD2E44",
+         "dot_orange": "#F4900C"}
 JIRA = {"bg": "#FFFFFF", "text": "#172B4D", "muted": "#5E6C84", "link": "#0052CC", "rule": "#DFE1E6",
         "panel": "#F4F5F7", "code": "#172B4D", "code_bg": "#F4F5F7", "bar": "#0052CC", "bar_text": "#FFFFFF"}
 PRIORITY_COLORS = {"highest": "#CD1317", "high": "#E9494A", "medium": "#E97F33", "low": "#2D8738",
@@ -58,7 +59,7 @@ def load_slack_messages(obj) -> list[dict]:
         data = data["messages"]
     if isinstance(data, dict):
         data = [data]
-    return [m for m in data or [] if isinstance(m, dict) and (m.get("blocks") or m.get("text"))]
+    return [m for m in data or [] if isinstance(m, dict) and (m.get("blocks") or m.get("attachments") or m.get("text"))]
 
 
 def load_jira_issues(obj) -> list[dict]:
@@ -79,7 +80,10 @@ def load_jira_issues(obj) -> list[dict]:
 
 
 # --------------------------------------------------------------------------- inline markup -> styled runs
-_SLACK_TOKEN = re.compile(r"(\*[^*\n]+\*|`[^`\n]+`|<[^>\n]+>|_[^_\n]+_)")
+# Emoji shortcodes drawn as a colored dot (the preview font has no emoji glyphs); matched before _italic_.
+SLACK_EMOJI_DOTS = {":red_circle:": ("●", "dot_red"), ":large_orange_circle:": ("●", "dot_orange")}
+_SLACK_TOKEN = re.compile("(" + "|".join(re.escape(k) for k in SLACK_EMOJI_DOTS)
+                          + r"|\*[^*\n]+\*|`[^`\n]+`|<[^>\n]+>|_[^_\n]+_)")
 _JIRA_TOKEN = re.compile(r"(\*[^*\n]+\*|\{\{[^}\n]+\}\}|\[[^\]\n|]+\|[^\]\n]+\]|_[^_\n]+_)")
 
 
@@ -97,12 +101,14 @@ def _slack_link(inner: str) -> tuple[str, str]:
 
 
 def slack_runs(text: str, base: str = "normal") -> list[tuple[str, str]]:
-    """Slack mrkdwn -> [(text, style)] with style in normal|bold|italic|code|link|mention."""
+    """Slack mrkdwn -> [(text, style)] with style in normal|bold|italic|code|link|mention|dot_red|dot_orange."""
     runs = []
     for part in _SLACK_TOKEN.split(text or ""):
         if not part:
             continue
-        if part.startswith("*") and part.endswith("*") and len(part) > 2:
+        if part in SLACK_EMOJI_DOTS:
+            runs.append(SLACK_EMOJI_DOTS[part])
+        elif part.startswith("*") and part.endswith("*") and len(part) > 2:
             runs += [(t, "bold") for t, _ in slack_runs(part[1:-1])]
         elif part.startswith("`") and part.endswith("`"):
             runs.append((html.unescape(part[1:-1]), "code"))
@@ -253,7 +259,8 @@ def _shrink(path: str, colors: int = 64) -> None:
     try:
         from PIL import Image  # installed with matplotlib
         with Image.open(path) as im:
-            small = im.convert("RGB").quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
+            # FASTOCTREE keeps small saturated areas (the red / orange priority bars) that MEDIANCUT merges
+            small = im.convert("RGB").quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
         small.save(path, "PNG", optimize=True)
     except Exception:  # keep the full-colour image
         pass
@@ -272,10 +279,36 @@ def _initials(name: str) -> str:
 
 
 # --------------------------------------------------------------------------- Slack
+def _slack_blocks(c, blocks, left, right, colors) -> None:
+    """Draw Slack header/section/context/divider blocks between left..right from c.y."""
+    t = c.theme
+    for block in blocks:
+        kind = block.get("type")
+        if kind == "header":
+            c.y += 2
+            c.flow([(block.get("text", {}).get("text", ""), "bold")], left, right, 15, t["text"])
+            c.y += 2
+        elif kind == "section":
+            for line in str((block.get("text") or {}).get("text", "")).split("\n"):
+                c.flow(slack_runs(line), left, right, 12.5, t["text"], colors=colors)
+            for f in block.get("fields") or []:
+                c.flow(slack_runs(str(f.get("text", ""))), left, right, 12.5, t["text"], colors=colors)
+            c.y += 6
+        elif kind == "context":
+            for el in block.get("elements") or []:
+                c.flow(slack_runs(str(el.get("text", ""))), left, right, 10.5, t["muted"], colors=colors)
+            c.y += 4
+        elif kind == "divider":
+            c.rule(left, right, c.y + 6, t["rule"])
+            c.y += 14
+
+
 def render_slack_preview(payload, png_path: str, *, channel: str | None = None,
                          bot_name: str = "MongoDB Log Diagnostic", timestamp: datetime | None = None,
                          mode_note: str | None = None) -> bool:
-    """Draw the Slack message (header/section/context/divider blocks). Returns False without matplotlib."""
+    """Draw the Slack message (header/section/context/divider blocks, then attachments with their color bar).
+
+    Returns False without matplotlib."""
     messages = load_slack_messages(payload)
     if not messages or not _matplotlib_ok():
         return False
@@ -299,27 +332,20 @@ def render_slack_preview(payload, png_path: str, *, channel: str | None = None,
     when = (timestamp or datetime.now(timezone.utc)).strftime("%H:%M UTC")
     c.text(bx + 38, c.y + 14, when, "normal", 10.5, t["muted"])
     c.y += 24
-    colors = {"link": t["link"], "mention": t["link"], "code": t["code"]}
-    blocks = msg.get("blocks") or [{"type": "section", "text": {"type": "mrkdwn", "text": msg.get("text", "")}}]
-    for block in blocks:
-        kind = block.get("type")
-        if kind == "header":
-            c.y += 2
-            c.flow([(block.get("text", {}).get("text", ""), "bold")], left, right, 15, t["text"])
-            c.y += 2
-        elif kind == "section":
-            for line in str((block.get("text") or {}).get("text", "")).split("\n"):
-                c.flow(slack_runs(line), left, right, 12.5, t["text"], colors=colors)
-            for f in block.get("fields") or []:
-                c.flow(slack_runs(str(f.get("text", ""))), left, right, 12.5, t["text"], colors=colors)
-            c.y += 6
-        elif kind == "context":
-            for el in block.get("elements") or []:
-                c.flow(slack_runs(str(el.get("text", ""))), left, right, 10.5, t["muted"], colors=colors)
-            c.y += 4
-        elif kind == "divider":
-            c.rule(left, right, c.y + 6, t["rule"])
-            c.y += 14
+    colors = {"link": t["link"], "mention": t["link"], "code": t["code"], "dot_red": t["dot_red"],
+              "dot_orange": t["dot_orange"]}
+    blocks = msg.get("blocks")
+    if not blocks and not msg.get("attachments"):
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": msg.get("text", "")}}]
+    _slack_blocks(c, blocks or [], left, right, colors)
+    for attachment in msg.get("attachments") or []:  # secondary content, after the blocks, with its color bar
+        top = c.y + 2
+        c.y += 2
+        _slack_blocks(c, attachment.get("blocks") or [], left + 12, right, colors)
+        if attachment.get("blocks"):
+            c.y -= 4  # no gap below the last block inside the bar
+            c.rect(left, top, 4, max(c.y - top, 4), attachment.get("color") or t["rule"], radius=1.5)
+            c.y += 8
     c.y += 10
     c.rule(0, WIDTH, c.y, t["rule"])
     c.text(pad, c.y + 18, "Preview rendered from the Slack payload — not a screenshot; the Slack client may wrap "

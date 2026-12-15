@@ -378,20 +378,20 @@ class SlackModesTest(unittest.TestCase):
         self.assertEqual(msg["channel"], "#mongo-alerts")
         self.assertEqual(logged_payload, msg)
         text = json.dumps(msg)
-        self.assertIn("Repeated authentication failures", text)
-        self.assertNotIn("COLLSCAN", text)  # P0 goes to Jira, not Slack, by default
+        self.assertIn("High: Warning(P1) - Repeated authentication failures", text)
+        self.assertIn("Critical(P0) - COLLSCAN", text)  # P0 titles are listed under Details (ticket in Jira)
         self.assertIn("<!subteam^S1>", text)
 
-    def test_json_payload_summarizes_unconfigured_priorities_without_details(self):
+    def test_json_payload_counts_every_priority_and_lists_only_p0_p1_titles(self):
         store = base_store()
         n.run(cfg(slack_mode="json"), DAY, store=store)
         msg = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])["messages"][0]
         text = json.dumps(msg)
-        self.assertIn("1 P0 issue", text)
-        self.assertIn("1 P2 issue", text)
-        self.assertIn("details omitted", text)
-        self.assertNotIn("COLLSCAN", text)
-        self.assertNotIn("TLS warnings", text)
+        self.assertIn("Highest: Critical(P0) - 1", text)
+        self.assertIn("Medium: Follow-up Required(P2) - 1", text)
+        self.assertIn("Low: Required to examine &amp; Prioritize (P3) - 0", text)
+        self.assertIn("Critical(P0) - COLLSCAN", text)
+        self.assertNotIn("TLS warnings", text)  # P2: counted, title not listed
 
     def test_preview_receives_the_count_only_slack_payload(self):
         from agent import notification_previews as previews
@@ -405,8 +405,8 @@ class SlackModesTest(unittest.TestCase):
                 mock.patch.object(previews, "apply", return_value=[]):
             n.run(cfg(slack_mode="json"), DAY, store=base_store())
         preview_text = json.dumps(preview_payloads["slack"])
-        self.assertIn("1 P0 issue", preview_text)
-        self.assertNotIn("COLLSCAN", preview_text)
+        self.assertIn("Highest: Critical(P0) - 1", preview_text)
+        self.assertNotIn("TLS warnings", preview_text)
 
     def test_send_mode_once_per_day_and_repeat_window(self):
         store, http = base_store(), FakeJira()

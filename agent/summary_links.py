@@ -14,7 +14,7 @@ import json
 import re
 import urllib.parse
 
-from .common import Layout, logger
+from .common import Layout, browser_links, logger
 
 RELATED_START = "<!-- mldiag:related-documents -->"
 RELATED_END = "<!-- /mldiag:related-documents -->"
@@ -302,6 +302,7 @@ def update_related_documents(store, layout: Layout, log_date: str, notifications
         new = body.rstrip() + "\n\n" + render_related(body, reports, notifications, files) + "\n"
         if previews:  # the notification previews stay the last section
             new = new.rstrip() + "\n\n" + previews.strip() + "\n"
+        new = browser_links(new)  # e.g. a ledger gs:// URI quoted in a "Slack not sent" note
         if new != text:
             store.put_text(key, new, "text/markdown; charset=utf-8")
             updated.append(name)

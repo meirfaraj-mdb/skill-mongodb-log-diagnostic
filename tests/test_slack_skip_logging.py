@@ -85,10 +85,11 @@ class CountsOnlyTest(unittest.TestCase):
         msg = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])["messages"][0]
         self.assertEqual(tagged(logs, "[SLACK_MESSAGE]"), [msg])
         self.assertFalse(tagged(logs, n.SLACK_SKIP_TAG))
-        self.assertIn("No P1 finding — Cluster0 — " + DAY, msg["text"])
+        self.assertEqual("[PRODUCTION] Cluster0 — " + DAY + ": P0 1, P1 0, P2 2, P3 0", msg["text"])
         text = json.dumps(msg, ensure_ascii=False)
-        self.assertIn("(3 in total): P0: *1* · P1: *0* · P2: *2* · P3: *0*", text)
-        self.assertNotIn("COLLSCAN", text)
+        for line in ("Highest: Critical(P0) - 1*", "High: Warning(P1) - 0*", "Medium: Follow-up Required(P2) - 2*",
+                     "Low: Required to examine &amp; Prioritize (P3) - 0*"):
+            self.assertIn(line, text)
         self.assertNotIn("subteam", text)  # nothing to act on: no mention
         self.assertTrue(result["slack"]["counts_only"])
         self.assertEqual(result["slack"]["counts"], {"P0": 1, "P1": 0, "P2": 2, "P3": 0})
@@ -109,14 +110,15 @@ class CountsOnlyTest(unittest.TestCase):
         store = Store({LAYOUT.cluster_report(DAY, "manifest.json"): json.dumps({"reports": []})})
         _, logs = run(cfg(slack_mode="json"), store)
         text = json.dumps(tagged(logs, "[SLACK_MESSAGE]")[0])
-        self.assertIn("(0 in total)", text)
+        self.assertIn("Highest: Critical(P0) - 0", text)
+        self.assertIn("No Critical(P0) or Warning(P1) finding.", text)
         self.assertIn("No cluster summary or node report with a findings table", text)
 
     def test_3_counts_message_is_posted_in_send_mode(self):
         http = FakeJira()
         result, _ = run(cfg(slack_mode="send"), base_store(NO_P1), http=http, secrets=WEBHOOK)
         self.assertTrue(result["slack"]["sent"])
-        self.assertIn("No P1 finding", http.slack["text"])
+        self.assertIn("P1 0", http.slack["text"])
 
 
 class AlreadySentTest(unittest.TestCase):

@@ -25,7 +25,7 @@ except ModuleNotFoundError:
     from ftdc_decoder import decode_ftdc_bytes, emit_source_debug
     from driver_compatibility import DriverCompatibilityAccumulator, extract_driver_compatibility
 
-VERSION = "1.11"
+VERSION = "1.12"
 
 
 def _select_fast_loads():
@@ -552,6 +552,47 @@ def _command_shape(attr: dict[str, Any]) -> dict[str, Any] | None:
     return shaped
 
 
+_READ_COMMANDS = frozenset({"find", "aggregate", "count", "distinct", "getmore", "mapreduce", "geonear"})
+_WRITE_COMMANDS = frozenset({"insert", "update", "delete", "findandmodify", "remove", "bulkwrite"})
+_READ_PREF_MODES = frozenset({"primary", "primaryPreferred", "secondary", "secondaryPreferred", "nearest"})
+REPL_STATE_TRANSITION_IDS = frozenset({21358})
+
+
+def read_preference(attr: dict[str, Any]) -> str | None:
+    """1.12: ``$readPreference.mode`` of the command (or of the originating command of a getMore).
+
+    ``not_sent`` when a read command carries no ``$readPreference`` (drivers omit it for mode primary on a
+    replica-set connection), ``write`` for write commands (always executed on the primary), None otherwise.
+    """
+    origin, command = attr.get("originatingCommand"), attr.get("command")
+    for source in (command, origin):
+        if isinstance(source, dict) and isinstance(source.get("$readPreference"), dict):
+            mode = source["$readPreference"].get("mode")
+            if isinstance(mode, str) and mode in _READ_PREF_MODES:
+                return mode
+            return "other"
+    source = origin if isinstance(origin, dict) else command
+    first = next((str(k) for k in source if str(k) not in _NOT_COMMAND_KEYS), "") if isinstance(source, dict) else ""
+    if first in _STATEMENT_KEYS:  # WRITE-component update/remove record: statement fields, the type names it
+        first = ""
+    name = str(attr.get("commandName") or first or attr.get("type") or "").lower()
+    if name in _WRITE_COMMANDS:
+        return "write"
+    if name in _READ_COMMANDS:
+        return "not_sent"
+    return None
+
+
+def repl_transition(obj: dict[str, Any], attr: dict[str, Any], msg: str) -> tuple[str, str] | None:
+    """1.12: (oldState, newState) of a "Replica set state transition" record (log id 21358)."""
+    if obj.get("id") not in REPL_STATE_TRANSITION_IDS and msg != "Replica set state transition":
+        return None
+    new, old = attr.get("newState"), attr.get("oldState")
+    if not isinstance(new, str):
+        return None
+    return (old if isinstance(old, str) else "UNKNOWN"), new
+
+
 _REDACT_STEPS = (
     (re.compile(r"mongodb(?:\+srv)?://\S+", re.I), "<redacted-uri>"),
     (re.compile(r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b", re.I), "<redacted-id>"),
@@ -904,6 +945,8 @@ def _full_event(obj: dict[str, Any], text: str, msg: str | None = None, info: tu
             "time_active_micros": scalar(attr.get("timeActiveMicros")) if txn else None,
             "time_inactive_micros": scalar(attr.get("timeInactiveMicros")) if txn else None,
             "query_shape": _command_shape(attr),
+            "read_preference": read_preference(attr),  # 1.12
+            "repl_transition": repl_transition(obj, attr, msg),  # 1.12
             # Raw-text pre-check: the key can only be present if "$changeStream" (or an escape) is in the line.
             "is_change_stream": ("$changeStream" in text or "\\u" in text) and (_contains_change_stream(attr.get("command")) or _contains_change_stream(attr.get("originatingCommand"))),
             "operation_name": scalar(attr.get("commandName") or attr.get("operation") or attr.get("op")) or (
@@ -1027,6 +1070,8 @@ def parse_record(line: str, slow_ms: float) -> tuple[dict[str, Any] | None, str 
         "operation_name": operation, "raw_line": text, "_driver_obj": obj, "event_id": obj.get("id"),
     }
     if "connectionCount" in attr: event["connection_count"] = scalar(attr.get("connectionCount"))  # 1.11
+    transition = repl_transition(obj, attr, msg)  # 1.12
+    if transition: event["repl_transition"] = transition
     return event, None, False, False
 
 
@@ -1360,7 +1405,14 @@ class StreamingSummary:
                             "write_conflicts_stat": {}, "first_conflict": None, "last_conflict": None}
         self.transactions = {"records": 0, "termination_causes": collections.Counter(), "abort_causes": collections.Counter(),
                              "prepared": 0, "stats": {}, "first_seen": None, "last_seen": None}
+        # 1.12: replica-set state transitions; segment i = time after the i-th transition (0 = before the first).
+        self.repl_transitions: list[dict[str, Any]] = []
+        self.repl_transitions_dropped = 0
+        self.repl_segment = 0
+        self.segment_writes = collections.Counter()           # slow client writes per segment (primary evidence)
+        self.segment_secondary_reads = collections.Counter()  # slow reads with a secondary* / nearest mode
 
+    MAX_REPL_TRANSITIONS = 200
     MAX_TIMELINE_MINUTES = 20160  # 14 days of UTC minutes
     MAX_TARGETS = 10000
     MAX_CONFLICT_QUERIES = 500           # distinct (namespace, query) pairs with write conflicts
@@ -1663,6 +1715,13 @@ class StreamingSummary:
                 if category: counts[category] += 1
                 conflicts = get("write_conflicts")
                 if conflicts: counts["write_conflicts"] += int(conflicts)
+        transition = get("repl_transition")  # 1.12
+        if transition:
+            self.repl_segment += 1
+            if len(self.repl_transitions) < self.MAX_REPL_TRANSITIONS:
+                self.repl_transitions.append({"timestamp": timestamp, "old_state": transition[0], "new_state": transition[1]})
+            else:
+                self.repl_transitions_dropped += 1
         change = connection_change(get("event_id"), get("message") or "")  # 1.11
         if change:
             self._bucket_connection(event, change)
@@ -1687,8 +1746,19 @@ class StreamingSummary:
         if state is None:
             if len(self.slow_groups) >= self.MAX_GROUPS: return
             state = self.slow_groups[key] = {"namespace": key[0], "plan_summary": key[1], "query_hash": key[2], "count": 0, "app_names": set(), "stats": {}, "first_seen": None, "last_seen": None, "sample_query_shape": event.get("query_shape"), "sample_message": _slow_message_after_plan_summary(event.get("message")), "collscan_count": 0, "sort_stage_count": 0, "ratio_max": 0.0, "occurrences": collections.defaultdict(list), "write_conflict_records": 0, "targets": collections.Counter(),
-                                                    "occ_kept": collections.Counter(), "occ_total": 0, "occ_cap": self.MAX_OCCURRENCES_PER_GROUP, "occ_minute_thinning": 0}
+                                                    "occ_kept": collections.Counter(), "occ_total": 0, "occ_cap": self.MAX_OCCURRENCES_PER_GROUP, "occ_minute_thinning": 0,
+                                                    "segments": collections.Counter(), "read_preferences": collections.Counter()}
         state["count"] += 1
+        segment = self.repl_segment  # 1.12: node state at execution time, resolved in finish()
+        state["segments"][segment] += 1
+        mode = event.get("read_preference")
+        if mode:
+            state["read_preferences"][mode] += 1
+            ns = str(event.get("namespace") or "")
+            if mode == "write" and not ns.startswith(("admin.", "config.", "local.")):
+                self.segment_writes[segment] += 1
+            elif mode in {"secondary", "secondaryPreferred", "nearest"}:
+                self.segment_secondary_reads[segment] += 1
         self._limited_set(state["app_names"], event.get("app_name"))
         for name, value in (("duration_ms", event.get("duration_ms")), ("cpuNanos", event.get("cpu_nanos")), ("keys_examined", event.get("keys_examined")), ("docs_examined", event.get("docs_examined")), ("n_returned", event.get("n_returned")), ): _add_stat(state["stats"], name, value)
         if event.get("write_conflicts"): _add_stat(state["stats"], "writeConflicts", event["write_conflicts"])  # non-zero only
@@ -1934,7 +2004,31 @@ class StreamingSummary:
             out["top_query_hashes_capped_ops"] = state["capped"]
         return out
 
+    def _segment_states(self) -> list[tuple[str, str]]:
+        """1.12: (state, source) of every segment between replica-set state transitions."""
+        states: list[tuple[str, str]] = []
+        transitions = self.repl_transitions
+        for segment in range(self.repl_segment + 1):
+            if segment == 0 and transitions:
+                old = transitions[0]["old_state"]
+                states.append((old, "log_transition") if old and old != "UNKNOWN" else ("UNKNOWN", "unknown"))
+            elif segment and segment - 1 < len(transitions):
+                states.append((transitions[segment - 1]["new_state"], "log_transition"))
+            elif self.segment_writes[segment]:
+                states.append(("PRIMARY", "inferred_client_writes"))
+            elif self.segment_secondary_reads[segment]:
+                states.append(("SECONDARY", "inferred_secondary_reads"))
+            else:
+                states.append(("UNKNOWN", "unknown"))
+        return states
+
+    def _replication_output(self, states: list[tuple[str, str]]) -> dict[str, Any]:
+        return {"transitions": self.repl_transitions, "transitions_dropped": self.repl_transitions_dropped,
+                "state_at_start": states[0][0], "state_at_end": states[-1][0],
+                "state_sources": sorted({source for _, source in states})}
+
     def finish(self) -> dict[str, Any]:
+        segment_states = self._segment_states()
         errors = [self._error_output(state) for state in self.error_groups.values()]
         errors.sort(key=lambda item: (-item["count"], item["fingerprint"]))
         repeated = [item for item in errors if item["count"] >= 2]
@@ -1959,6 +2053,15 @@ class StreamingSummary:
             for _, name in STORAGE_STAT_FIELDS:  # 1.9: present only when a record of the group read/wrote
                 if stats.get(name):
                     item[name] = stats[name]
+            # 1.12: read preference mode counts and the node state each operation ran in.
+            item["read_preferences"] = dict(state["read_preferences"].most_common())
+            node_states, sources = collections.Counter(), set()
+            for segment, count in state["segments"].items():
+                node_state, source = segment_states[segment] if segment < len(segment_states) else ("UNKNOWN", "unknown")
+                node_states[node_state] += count
+                sources.add(source)
+            item["node_states"] = dict(node_states.most_common())
+            item["node_state_sources"] = sorted(sources)
             if state["targets"]:
                 item["distinct_write_targets"] = len(state["targets"])
                 item["top_write_targets"] = [{"target_id": tid, "count": count} for tid, count in state["targets"].most_common(3)]
@@ -1981,7 +2084,7 @@ class StreamingSummary:
         global_stats = {"count": self.slow_global["count"], "collscan_count": self.slow_global["collscan_count"], "change_stream_count": self.slow_global["change_stream_count"]}
         for name, value in self.slow_global["stats"].items():
             global_stats[name] = _render_stat(value)  # 1.9: total and count are part of every statistic
-        return {"summary": {"severity_counts": dict(self.severity), "component_counts": dict(self.components), "category_counts": dict(self.categories), "top_message_fingerprints": [{"fingerprint": key, "count": count} for key, count in self.messages.most_common(20)], "repeated_error_groups": len(repeated), "repeated_error_events": sum(item["count"] for item in repeated)}, "error_scan": {"total_error_events": self.error_events, "unique_error_groups": len(errors), "repeated_error_groups": len(repeated), "groups": errors}, "repeated_errors": repeated, "slow": {"operations": slow_output, "global_stats": global_stats}, "slow_operations": slow_output, "concurrency": concurrency, "timeline": self._timeline_output(), "issue_candidates": candidates, "trends": [{"bucket_start": key, **dict(sorted(value.items())), **self._bucket_slow_output(key), **({"connections_open_max": self.bucket_open_connections[key]} if key in self.bucket_open_connections else {})} for key, value in sorted(self.buckets.items())]}
+        return {"summary": {"severity_counts": dict(self.severity), "component_counts": dict(self.components), "category_counts": dict(self.categories), "top_message_fingerprints": [{"fingerprint": key, "count": count} for key, count in self.messages.most_common(20)], "repeated_error_groups": len(repeated), "repeated_error_events": sum(item["count"] for item in repeated)}, "error_scan": {"total_error_events": self.error_events, "unique_error_groups": len(errors), "repeated_error_groups": len(repeated), "groups": errors}, "repeated_errors": repeated, "slow": {"operations": slow_output, "global_stats": global_stats}, "slow_operations": slow_output, "concurrency": concurrency, "replication": self._replication_output(segment_states), "timeline": self._timeline_output(), "issue_candidates": candidates, "trends": [{"bucket_start": key, **dict(sorted(value.items())), **self._bucket_slow_output(key), **({"connections_open_max": self.bucket_open_connections[key]} if key in self.bucket_open_connections else {})} for key, value in sorted(self.buckets.items())]}
 
 
 def summarize(stream: Iterable[dict[str, Any]], slow_ms: float, bucket_minutes: int) -> dict[str, Any]:

@@ -39,12 +39,13 @@ class HumanFormatTest(unittest.TestCase):
 
 
 class MetricsTextTest(unittest.TestCase):
-    def test_display_has_the_three_metrics(self):
+    def test_display_has_the_four_metrics(self):
         text = sm.display(sm.from_group(rich_slow()))
         self.assertEqual(text, "Query targeting: 1,250 docs examined per returned doc (keys 0/returned, max ratio "
                                "90,000); Storage: avg 1.0 MiB read/op, max 2.0 MiB, ~12 GiB est. total (50% of 2 "
                                "sampled ops read from disk, avg 6.0 ms reading); CPU: 1h 02m 03s total, avg 850 ms, "
-                               "max 4.2 s")
+                               "max 4.2 s; Read preference: no $readPreference in the sample query shape (primary "
+                               "default for reads) — node state not extracted (parser < 1.12: re-extract the day)")
         self.assertNotIn("|", text)
 
     def test_missing_metrics_are_explicit(self):
@@ -151,7 +152,8 @@ class DecisionAndAnnotationTest(unittest.TestCase):
         row = next(line for line in out.splitlines() if "ABCDEF12 |" in line)
         self.assertIn("| P1 |", row)
         self.assertIn("avg 150 ms; Query targeting: 1,250 docs examined per returned doc", row)
-        self.assertIn("CPU: 1h 02m 03s total, avg 850 ms, max 4.2 s [rule: slow_high_volume] |", row)
+        self.assertIn("CPU: 1h 02m 03s total, avg 850 ms, max 4.2 s; Read preference: ", row)
+        self.assertIn("(parser < 1.12: re-extract the day) [rule: slow_high_volume] |", row)
         self.assertEqual(row.count("|"), 7)
         row2 = next(line for line in out.splitlines() if "11112222" in line)
         self.assertIn("CPU: 21 min total", row2)  # metric already present: not duplicated
@@ -184,7 +186,7 @@ class DecisionAndAnnotationTest(unittest.TestCase):
 
     def test_prompt_mentions_metrics(self):
         text = pr.render_prompt(self.rules)
-        self.assertIn("'Query targeting: ...', 'Storage: ...' and 'CPU: ...'", text)
+        self.assertIn("'Query targeting: ...', 'Storage: ...', 'CPU: ...' and 'Read preference: ...'", text)
         self.assertIn("never quote raw cpuNanos values", text)
 
 
@@ -204,20 +206,18 @@ class NotificationTest(unittest.TestCase):
         self.assertLessEqual(len(text), 1500)
         self.assertTrue(text.endswith("CPU: 1h 02m 03s total, avg 850 ms, max 4.2 s"))
 
-    def test_slack_shows_metrics_for_slow_query_items(self):
+    def test_slack_lists_titles_only(self):
+        """The daily Slack message lists P0/P1 titles only; the metrics stay in the reports and Jira."""
         s = n.settings(cfg(slack_mode="send", slack_channel="#c"))
         slow_item = n._finding("P1", "COLLSCAN on shop.orders", "summary", None, key="collscan-abcdef12",
                                evidence=self.EVIDENCE, action="Add index")
         other = n._finding("P1", "Disk", "summary", None, evidence="Storage: disk queue 22")
         payload = n.slack_payload([slow_item, other], s, "2026-12-07", {})
-        texts = [b["text"]["text"] for b in payload["blocks"] if b.get("type") == "section"]
-        slow_text = next(t for t in texts if "COLLSCAN" in t)
-        self.assertIn("• Query targeting: 1,250 docs examined per returned doc", slow_text)
-        self.assertIn("• Storage: avg 1.0 MiB read/op", slow_text)
-        self.assertIn("• CPU: 1h 02m 03s total, avg 850 ms, max 4.2 s", slow_text)
-        disk_text = next(t for t in texts if "Disk" in t)
-        self.assertNotIn("• Storage:", disk_text)  # only slow-query items (Query targeting present)
-
+        text = "\n".join(b["text"]["text"] for b in n.slack_blocks(payload) if b.get("type") == "section")
+        self.assertIn("• High: Warning(P1) - COLLSCAN on shop.orders", text)
+        self.assertIn("• High: Warning(P1) - Disk", text)
+        self.assertNotIn("Query targeting", text)
+        self.assertNotIn("Add index", text)
 
 if __name__ == "__main__":
     unittest.main()

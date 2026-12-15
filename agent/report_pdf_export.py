@@ -46,6 +46,32 @@ def pdf_key(layout: Layout, log_date: str, filename: str) -> str:
     return layout.cluster_report(log_date, f"{PDF_DIR}/{filename}")
 
 
+def link_keys(config: dict, store, layout: Layout, log_date: str, md_paths: list[str]) -> dict[str, str]:
+    """Object key to link for each day-relative Markdown report path (e.g. in the Slack message).
+
+    The PDF when it already exists or when this run writes it (export enabled, renderer available and an
+    object store that supports the export: the PDFs are written last, after the notifications), else the
+    Markdown file itself. Never raises."""
+    day = layout.day(log_date)
+    out = {path: f"{day}/{path}" for path in md_paths}
+    if not md_paths or not enabled(config):
+        return out
+    try:
+        skill = _skill()
+        listable = callable(getattr(store, "list_keys", None))
+        day_paths = _day_paths(store, layout, log_date, f"cluster/reports/{PDF_DIR}", skill) if listable else []
+        names = skill.pdf_names(sorted(set(day_paths) | set(md_paths)))
+        will_write = skill.available() and all(callable(getattr(store, m, None))
+                                               for m in ("list_keys", "upload", "exists", "get_text"))
+        for path in md_paths:
+            key = pdf_key(layout, log_date, names[path]) if names.get(path) else None
+            if key and (will_write or store.exists(key)):
+                out[path] = key
+    except Exception as exc:
+        logger.warning("PDF link lookup failed, linking the Markdown reports error_type=%s", type(exc).__name__)
+    return out
+
+
 def _day_paths(store, layout: Layout, log_date: str, pdf_dir: str, skill) -> list[str]:
     day = layout.day(log_date) + "/"
     rel = [k[len(day):] for k in store.list_keys(day) if k.startswith(day)]

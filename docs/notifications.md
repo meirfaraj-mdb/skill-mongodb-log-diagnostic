@@ -43,6 +43,17 @@ machine-readable `## Prioritized findings` table with a stable `Key` column. The
 - The same ledger stops Slack from re-sending an item for the same day, or within `SLACK_REPEAT_AFTER_DAYS`.
 - Legacy: `JIRA_COMMENT_ON_EXISTING=true` comments every day.
 
+## One row per issue in the cluster summary
+The same issue reported on several nodes is always grouped into one item in both cluster summaries.
+- The prompt asks for one priority item and one `## Prioritized findings` row per issue, listing every affected node, with the per-node numbers in the evidence.
+- The report post-processing (`agent/finding_groups.py`) then merges any remaining duplicate rows. Rows are the same issue when they have the same issue identity as above (query shape hash, error code/name, index key, then `Key`/`Finding`), with node names removed from `Key` and `Finding`, so `high-cpu-shard-00-01` and `high-cpu-shard-00-02` are one row.
+- The merged row:
+  - keeps the highest priority and the wording of that row (the first on a tie);
+  - lists every node in table order, or `all nodes` if one row said so;
+  - keeps each distinct evidence prefixed by its node, e.g. `shard-00-00: 6,120 slow ops; shard-00-01: 610 slow ops`;
+  - keeps the node-report links of every row.
+- Each merge is logged as `Cluster summary grouped N rows of one issue`. Jira tickets and the Slack counts therefore match the summary rows one to one.
+
 ## Links in the cluster summary
 Both are cluster level only. The cluster summaries (`cluster-summary.md`, `cluster-summary.from-node-reports.md`)
 always end with `## Related documents`; node reports never get it. It lists the node reports, the numbered
@@ -111,14 +122,48 @@ changed.
 Every Slack message and Jira issue names the Atlas project, so alerts from several projects sharing one
 channel or Jira project can be told apart:
 
-- Slack: header `[PRODUCTION] 1 P1 finding(s) — <project> / <cluster> — <day>` plus a context line
-  `Atlas project (group): <name> (<group id>) · Cluster · Environment`.
+- Slack: a gray line `Atlas project (group): <name> (<group id>)` under the environment, and the
+  notification text `[PRODUCTION] <project> / <cluster> — <day>: P0 n, P1 n, P2 n, P3 n`.
 - Jira: an `Atlas project (group)` row in the description; `{group}` is available in `JIRA_SUMMARY_TEMPLATE`
   (the default summary is unchanged, and fingerprints/de-duplication do not depend on the project name).
 
 The name is `MONGODB_LOG_DIAG_GROUP_NAME` when set; otherwise it is read once from the Atlas API
 (`GET /groups/{GROUP_ID}`, `atlas_api` mode, best effort); otherwise the group id is shown. With neither
-(e.g. `existing_bucket` without `GROUP_ID`) the message keeps its previous format.
+(e.g. `existing_bucket` without `GROUP_ID`) the project line is omitted.
+
+## Slack message
+One message per environment, cluster and day (Block Kit). Slack cannot set a text color or font size: the
+large bold lines are `header` blocks, the gray lines are `context` blocks, and the P0 / P1 lines are each in
+an attachment whose bar runs along the whole line in red (`#E01E1E`) / orange (`#FF8C00`), with a red /
+orange circle emoji. Attachments are drawn after the top-level blocks, so the rest of the message is in a
+last attachment without color:
+
+```
+<cluster> — <day>                                   (header)
+[PRODUCTION]:                                       (header, MONGODB_LOG_DIAG_ENVIRONMENT upper-cased)
+┃ :red_circle: *Highest: Critical(P0) - 2*  **      (red bar; ** only in staging)
+┃ :large_orange_circle: *High: Warning(P1) - 1*     (orange bar)
+*Medium: Follow-up Required(P2) - 0*
+*Low: Required to examine & Prioritize (P3) - 3*
+** Blocker for Uploading Versions to prod           (gray, only in staging)
+Details :                                           (header)
+• Critical(P0) - <title> - <Jira ticket link>
+• High: Warning(P1) - <title>
+Cluster summary: <link> (PDF)
+Detailed analysis per node:
+• <node> · <log> (PDF)
+```
+
+- Counts cover every finding of the day (0 when none). Details list the titles only of the P0 and P1
+  findings (at most `SLACK_MAX_FINDINGS`, then `+N more in the cluster summary`); a P0 links to its Jira
+  ticket from the ledger (created or found by the Jira step, which runs first), else `no Jira ticket`.
+- Staging (`staging`, `stage`, `stg`): `**` after the P0 count and the gray note `** Blocker for Uploading
+  Versions to prod`.
+- Links: the PDF of the cluster summary and of each node report when the PDF export is enabled and can run
+  (the PDFs are written at the end of the same run) or the PDF already exists, else the Markdown file.
+  `gs://` locations are written as `https://storage.cloud.google.com/` links.
+- `SLACK_MENTIONS` are added at the top level, under the environment (a mention inside an attachment may
+  not notify), but not in the counts-only message.
 
 ## Slack delivery
 `SLACK_MODE=send` posts through, in this order:
@@ -154,10 +199,9 @@ Whenever findings are de-duplicated (also when the others are sent), `[SLACK_FIN
 lists them with `message_sent` true/false.
 
 ### No finding at a Slack priority: counts-only message
-When no finding has a Slack priority (P1 by default), a message is still sent (or exported), once per day:
-`[PRODUCTION] No P1 finding — <project> / <cluster> — <day>` with the finding count of each priority
-(`P0: 1 · P1: 0 · P2: 2 · P3: 0`), or a note that no findings table was found. It carries no mention and no
-finding details. The ledger entry `slack._counts_only` prevents sending it twice for the same day.
+When no finding has a Slack priority (P1 by default), a message is still sent (or exported), once per day,
+with the same layout (see [Slack message](#slack-message)) or, in addition, a gray note that no findings table
+was found. It carries no mention. The ledger entry `slack._counts_only` prevents sending it twice for the same day.
 
 ## Credentials
 Notification credentials live in a separate secret (`NOTIFICATION_SECRET_ID`, on AWS Secrets Manager or GCP

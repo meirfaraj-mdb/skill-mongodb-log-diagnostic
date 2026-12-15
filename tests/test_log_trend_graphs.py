@@ -55,7 +55,7 @@ class ExtractorTrendBuckets(unittest.TestCase):
         cls.buckets = {b["bucket_start"]: b for b in cls.payload["trends"]}
 
     def test_version(self):
-        self.assertEqual(self.payload["metadata"]["parser_version"], "1.11")
+        self.assertEqual(self.payload["metadata"]["parser_version"], "1.12")
 
     def test_totals_are_exact(self):
         b = self.buckets["2026-12-01T10:00:00Z"]
