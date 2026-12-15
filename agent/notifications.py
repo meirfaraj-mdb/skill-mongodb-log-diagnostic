@@ -113,7 +113,8 @@ INDEX_KEY_PREFIXES = ("redundant-index-", "unused-index-")
 TABLE_INSTRUCTIONS = (
     "NOTIFICATION TABLE: after the executive summary include the section `## Prioritized findings` with "
     "exactly one Markdown table with the columns | Priority | Key | Finding | Nodes | Evidence | Impact | "
-    "Recommended action | Confidence |. One row per independent issue, Priority is exactly P0, P1, P2 or "
+    "Recommended action | Confidence |. One row per independent issue across the cluster: the same issue on "
+    "several nodes is one row whose Nodes lists every affected node (never one row per node). Priority is exactly P0, P1, P2 or "
     "P3. Finding is the issue in at most 12 words and Recommended action the proposed action in at most 15 "
     "words, imperative; Evidence keeps only the key numbers, and for a slow-query finding always the "
     "'Query targeting: ...', 'Storage: ...' and 'CPU: ...' metrics (CPU time human readable) from "

@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from . import diffing, offline_cve, priority_rules, summary_links
+from . import diffing, finding_groups, offline_cve, priority_rules, summary_links
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
 from .skills import diagnostic_skill_dir
@@ -1057,6 +1057,12 @@ CLUSTER_PROMPT = (
     "Memory findings: keep the connection memory cost from the node reports (connections × about 1 MB each, "
     "outside the WiredTiger cache, and its share of RAM); never recommend more RAM or a larger tier for high "
     "memory without stating it. "
+    "GROUP ACROSS NODES: one issue is one item, however many nodes report it. The same query shape (query "
+    "hash), error code/type, resource alert, contention window, index or CVE seen on several nodes is ONE "
+    "priority item and ONE findings-table row whose Nodes lists every affected node, with the highest "
+    "priority among them and the per-node numbers in its evidence (e.g. 'node-a: 6,120; node-b: 4,310'); "
+    "never write one item or row per node for the same issue. Keep a finding attributed to its node only "
+    "when it is seen on that node alone. "
 "Use only supplied node reports and bounded query evidence; do not invent metrics or CVEs. "
     "CVEs: cite only CVE IDs that appear in the node reports, with the node report's wording. MongoDB "
     "server CVE matches go in one consolidated item: CVE, severity, the server version(s) and nodes "
@@ -1286,6 +1292,12 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
             logger.warning("Priority rule corrected cluster summary: %s", fix)
         for warning in res["warnings"]:
             logger.warning("Priority rule mismatch in cluster summary: %s", warning)
+    steps.mark("group_findings")
+    # One row per issue: the same finding seen on several nodes becomes one row listing all its nodes.
+    summary, grouped = finding_groups.group_rows(summary)
+    for group in grouped:
+        logger.info("Cluster summary grouped %d rows of one issue priority=%s nodes=%s identity=%s",
+                    group["rows"], group["priority"], ",".join(group["nodes"]), group["identity"])
     steps.mark("internal_filter", chars=len(summary))
     summary, removed_internal = _strip_internal_content(summary)
     if removed_internal:

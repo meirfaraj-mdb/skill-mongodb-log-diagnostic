@@ -43,6 +43,17 @@ machine-readable `## Prioritized findings` table with a stable `Key` column. The
 - The same ledger stops Slack from re-sending an item for the same day, or within `SLACK_REPEAT_AFTER_DAYS`.
 - Legacy: `JIRA_COMMENT_ON_EXISTING=true` comments every day.
 
+## One row per issue in the cluster summary
+The same issue reported on several nodes is always grouped into one item in both cluster summaries.
+- The prompt asks for one priority item and one `## Prioritized findings` row per issue, listing every affected node, with the per-node numbers in the evidence.
+- The report post-processing (`agent/finding_groups.py`) then merges any remaining duplicate rows. Rows are the same issue when they have the same issue identity as above (query shape hash, error code/name, index key, then `Key`/`Finding`), with node names removed from `Key` and `Finding`, so `high-cpu-shard-00-01` and `high-cpu-shard-00-02` are one row.
+- The merged row:
+  - keeps the highest priority and the wording of that row (the first on a tie);
+  - lists every node in table order, or `all nodes` if one row said so;
+  - keeps each distinct evidence prefixed by its node, e.g. `shard-00-00: 6,120 slow ops; shard-00-01: 610 slow ops`;
+  - keeps the node-report links of every row.
+- Each merge is logged as `Cluster summary grouped N rows of one issue`. Jira tickets and the Slack counts therefore match the summary rows one to one.
+
 ## Links in the cluster summary
 Both are cluster level only. The cluster summaries (`cluster-summary.md`, `cluster-summary.from-node-reports.md`)
 always end with `## Related documents`; node reports never get it. It lists the node reports, the numbered
