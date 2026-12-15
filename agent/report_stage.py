@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from . import diffing, offline_cve, priority_rules, summary_links
 from . import runtime_diagnostics as diag
-from .common import Layout, logger, shift
+from .common import Layout, browser_links, logger, shift
 from .skills import diagnostic_skill_dir
 
 BASELINES = (("n-1", -1, "yesterday"), ("n-8", -7, "one week ago"))
@@ -729,6 +729,7 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
     if removed_cves:
         logger.warning("Removed %d CVE ID(s) not in the offline matches node=%s: %s",
                        len(removed_cves), host_dir, ", ".join(removed_cves))
+    report_md = browser_links(report_md)  # gs:// links do not open: https://storage.cloud.google.com/
     steps.mark("upload", chars=len(report_md))
     uploads = {"report": store.put_text(layout.report(log_date, host_dir, log_name, "report.md"),
                                         report_md, "text/markdown; charset=utf-8")}
@@ -1323,6 +1324,7 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
+    summary = browser_links(summary)  # gs:// links do not open: https://storage.cloud.google.com/
     uri = store.put_text(layout.cluster_report(log_date, NODE_REPORTS_SUMMARY_FILE),
                          header + summary, "text/markdown; charset=utf-8")
     logger.info("Cluster summary (node_reports) nodes=%d chars=%d uri=%s", len(results), len(summary), uri)
@@ -1380,6 +1382,7 @@ def write_fallback_report(store, layout, log_date, host_dir, log_name, error, co
                                     extract=current)
     except Exception as exc:
         logger.warning("Fallback appendix failed node=%s error_type=%s", host_dir, type(exc).__name__)
+    report_md = browser_links(report_md)
     uri = store.put_text(layout.report(log_date, host_dir, log_name, "report.md"),
                          report_md, "text/markdown; charset=utf-8")
     logger.warning("Wrote partial fallback report node=%s uri=%s", host_dir, uri)
@@ -1558,6 +1561,7 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
                                       links=link_context[0], variant="extract",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
                                       steps=steps)
+    summary = browser_links(summary)  # gs:// links do not open: https://storage.cloud.google.com/
     cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                  summary, "text/markdown; charset=utf-8")
     _record_summary_inputs(store, layout, log_date, "cluster-summary.md", inputs)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import urllib.parse
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -14,6 +16,29 @@ logger.setLevel(logging.INFO)
 
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp"))
 EXTRACT_FILES = ("extractionOccurence.json", "extractionshort.json", "handoff.md")
+
+# A gs:// URI does not open from a markdown viewer, Slack or Jira: links written to the reports and the
+# notifications use the Cloud Storage browser URL of the same object (bucket/object path unchanged).
+GCS_BROWSER_URL = "https://storage.cloud.google.com/"
+_GS_URI = re.compile(r"(?<![\w.+-])gs:/{1,2}(?=[^\s/])")
+
+
+def browser_url(uri):
+    """``gs://bucket/key`` (or ``gs:/bucket/key``) -> ``https://storage.cloud.google.com/bucket/key``.
+
+    Any other value (``s3://``, ``file://``, ``https://``, ``None``...) is returned unchanged."""
+    if not isinstance(uri, str) or not uri.startswith("gs:/"):
+        return uri
+    path = uri[len("gs:/"):].lstrip("/")
+    return GCS_BROWSER_URL + urllib.parse.quote(path, safe="/:@!$&'()*+,;=-._~%")
+
+
+def browser_links(text):
+    """Rewrite every ``gs://`` (or ``gs:/``) URI of a markdown, Slack or Jira text as a
+    ``https://storage.cloud.google.com/`` URL; text without such a URI is returned unchanged."""
+    if not isinstance(text, str) or "gs:/" not in text:
+        return text
+    return _GS_URI.sub(GCS_BROWSER_URL, text)
 
 
 @dataclass(frozen=True)
