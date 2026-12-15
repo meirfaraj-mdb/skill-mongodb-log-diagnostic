@@ -148,8 +148,10 @@ def _draw(skill, channel, payload, png, s, out) -> tuple[bool, str]:
         badge = note or ("export file — not sent" if mode == "json" else "sent")
         ok = skill.render_slack_preview(payload, png, channel=s["slack"]["channel"] or None,
                                         timestamp=datetime.now(timezone.utc), mode_note=badge)
-        n = sum(1 for b in payload.get("blocks") or [] if b.get("type") == "section"
-                and str((b.get("text") or {}).get("text", "")).startswith("*P"))
+        from .notifications import SLACK_DETAIL_LABELS, slack_blocks
+        n = sum(1 for b in slack_blocks(payload) if b.get("type") == "section"
+                for line in str((b.get("text") or {}).get("text", "")).split("\n")
+                if line.startswith(tuple(f"• {label} - " for label in SLACK_DETAIL_LABELS.values())))
         where = s["slack"]["channel"] or ("the channel of the Slack secret" if out.get("channel_source")
                                           else "the webhook channel")
         how = ("exported to [slack-messages.json](slack-messages.json), not sent" if mode == "json"

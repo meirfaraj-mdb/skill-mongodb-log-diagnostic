@@ -54,8 +54,8 @@ class NotificationLinksTest(unittest.TestCase):
         self.assertNotIn("gs://", text)
 
     def test_slack_counts_message_links(self):
-        payload = n.slack_counts_payload(settings(), DAY, {"cluster reports": "gs://b/p/cluster/reports/"}, [], [])
-        self.assertIn("<https://storage.cloud.google.com/b/p/cluster/reports/|cluster reports>", str(payload))
+        payload = n.slack_counts_payload(settings(), DAY, {"cluster summary": GS}, [], [])
+        self.assertIn(f"<{WEB}|cluster summary> (Markdown)", str(payload))
 
     def test_slack_finding_text_gs_uri_rewritten(self):
         payload = n.slack_payload([item(evidence="Query targeting 1000 see gs://b/r.md")], settings(), DAY, {})
@@ -63,7 +63,7 @@ class NotificationLinksTest(unittest.TestCase):
 
     def test_slack_non_web_links_keep_code_format(self):
         payload = n.slack_payload([item()], settings(), DAY, {"cluster summary": "s3://b/p/cluster-summary.md"})
-        self.assertIn("cluster summary: `s3://b/p/cluster-summary.md`", str(payload))
+        self.assertIn("*Cluster summary:* `s3://b/p/cluster-summary.md`", str(payload))
 
     def test_jira_reports_are_storage_links(self):
         text = n._jira_description(item(evidence="see gs://b/node/report.md"), settings(), DAY,

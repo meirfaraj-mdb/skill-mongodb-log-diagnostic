@@ -146,7 +146,8 @@ class GroupNameTests(unittest.TestCase):
         store = base_store()
         n.run(cfg(slack_mode="json", jira_mode="json", group_name="Payments Prod"), DAY, store=store)
         slack = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])["messages"][0]
-        self.assertTrue(slack["text"].startswith("[PRODUCTION] 1 P1 finding(s) — Payments Prod / Cluster0"))
+        self.assertTrue(slack["text"].startswith("[PRODUCTION] Payments Prod / Cluster0 — " + DAY))
+        self.assertIn("Atlas project (group): *Payments Prod*", json.dumps(slack["blocks"]))
         jira = json.loads(store.items[LAYOUT.cluster_report(DAY, n.JIRA_EXPORT_FILE)])
         self.assertIn("*Atlas project (group):* Payments Prod", jira["issueUpdates"][0]["fields"]["description"])
 
@@ -156,11 +157,12 @@ class GroupNameTests(unittest.TestCase):
         slack = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])["messages"][0]
         self.assertIn("5f0000000000000000000002 / Cluster0", slack["text"])
 
-    def test_no_group_keeps_the_previous_title(self):
+    def test_no_group_no_project_line(self):
         store = base_store()
         n.run(cfg(slack_mode="json"), DAY, store=store)
         slack = json.loads(store.items[LAYOUT.cluster_report(DAY, n.SLACK_EXPORT_FILE)])["messages"][0]
-        self.assertEqual(slack["text"], f"[PRODUCTION] 1 P1 finding(s) — Cluster0 — {DAY}")
+        self.assertEqual(slack["text"], f"[PRODUCTION] Cluster0 — {DAY}: P0 1, P1 1, P2 1, P3 0")
+        self.assertNotIn("Atlas project", json.dumps(slack["blocks"]))
 
     def test_group_name_resolved_from_atlas_once(self):
         client = mock.MagicMock()

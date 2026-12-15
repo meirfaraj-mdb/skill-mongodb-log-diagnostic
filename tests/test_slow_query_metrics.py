@@ -206,20 +206,18 @@ class NotificationTest(unittest.TestCase):
         self.assertLessEqual(len(text), 1500)
         self.assertTrue(text.endswith("CPU: 1h 02m 03s total, avg 850 ms, max 4.2 s"))
 
-    def test_slack_shows_metrics_for_slow_query_items(self):
+    def test_slack_lists_titles_only(self):
+        """The daily Slack message lists P0/P1 titles only; the metrics stay in the reports and Jira."""
         s = n.settings(cfg(slack_mode="send", slack_channel="#c"))
         slow_item = n._finding("P1", "COLLSCAN on shop.orders", "summary", None, key="collscan-abcdef12",
                                evidence=self.EVIDENCE, action="Add index")
         other = n._finding("P1", "Disk", "summary", None, evidence="Storage: disk queue 22")
         payload = n.slack_payload([slow_item, other], s, "2026-12-07", {})
-        texts = [b["text"]["text"] for b in payload["blocks"] if b.get("type") == "section"]
-        slow_text = next(t for t in texts if "COLLSCAN" in t)
-        self.assertIn("• Query targeting: 1,250 docs examined per returned doc", slow_text)
-        self.assertIn("• Storage: avg 1.0 MiB read/op", slow_text)
-        self.assertIn("• CPU: 1h 02m 03s total, avg 850 ms, max 4.2 s", slow_text)
-        disk_text = next(t for t in texts if "Disk" in t)
-        self.assertNotIn("• Storage:", disk_text)  # only slow-query items (Query targeting present)
-
+        text = "\n".join(b["text"]["text"] for b in n.slack_blocks(payload) if b.get("type") == "section")
+        self.assertIn("• High: Warning(P1) - COLLSCAN on shop.orders", text)
+        self.assertIn("• High: Warning(P1) - Disk", text)
+        self.assertNotIn("Query targeting", text)
+        self.assertNotIn("Add index", text)
 
 if __name__ == "__main__":
     unittest.main()

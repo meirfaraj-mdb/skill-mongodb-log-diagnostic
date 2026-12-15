@@ -111,14 +111,48 @@ changed.
 Every Slack message and Jira issue names the Atlas project, so alerts from several projects sharing one
 channel or Jira project can be told apart:
 
-- Slack: header `[PRODUCTION] 1 P1 finding(s) — <project> / <cluster> — <day>` plus a context line
-  `Atlas project (group): <name> (<group id>) · Cluster · Environment`.
+- Slack: a gray line `Atlas project (group): <name> (<group id>)` under the environment, and the
+  notification text `[PRODUCTION] <project> / <cluster> — <day>: P0 n, P1 n, P2 n, P3 n`.
 - Jira: an `Atlas project (group)` row in the description; `{group}` is available in `JIRA_SUMMARY_TEMPLATE`
   (the default summary is unchanged, and fingerprints/de-duplication do not depend on the project name).
 
 The name is `MONGODB_LOG_DIAG_GROUP_NAME` when set; otherwise it is read once from the Atlas API
 (`GET /groups/{GROUP_ID}`, `atlas_api` mode, best effort); otherwise the group id is shown. With neither
-(e.g. `existing_bucket` without `GROUP_ID`) the message keeps its previous format.
+(e.g. `existing_bucket` without `GROUP_ID`) the project line is omitted.
+
+## Slack message
+One message per environment, cluster and day (Block Kit). Slack cannot set a text color or font size: the
+large bold lines are `header` blocks, the gray lines are `context` blocks, and the P0 / P1 lines are each in
+an attachment whose bar runs along the whole line in red (`#E01E1E`) / orange (`#FF8C00`), with a red /
+orange circle emoji. Attachments are drawn after the top-level blocks, so the rest of the message is in a
+last attachment without color:
+
+```
+<cluster> — <day>                                   (header)
+[PRODUCTION]:                                       (header, MONGODB_LOG_DIAG_ENVIRONMENT upper-cased)
+┃ :red_circle: *Highest: Critical(P0) - 2*  **      (red bar; ** only in staging)
+┃ :large_orange_circle: *High: Warning(P1) - 1*     (orange bar)
+*Medium: Follow-up Required(P2) - 0*
+*Low: Required to examine & Prioritize (P3) - 3*
+** Blocker for Uploading Versions to prod           (gray, only in staging)
+Details :                                           (header)
+• Critical(P0) - <title> - <Jira ticket link>
+• High: Warning(P1) - <title>
+Cluster summary: <link> (PDF)
+Detailed analysis per node:
+• <node> · <log> (PDF)
+```
+
+- Counts cover every finding of the day (0 when none). Details list the titles only of the P0 and P1
+  findings (at most `SLACK_MAX_FINDINGS`, then `+N more in the cluster summary`); a P0 links to its Jira
+  ticket from the ledger (created or found by the Jira step, which runs first), else `no Jira ticket`.
+- Staging (`staging`, `stage`, `stg`): `**` after the P0 count and the gray note `** Blocker for Uploading
+  Versions to prod`.
+- Links: the PDF of the cluster summary and of each node report when the PDF export is enabled and can run
+  (the PDFs are written at the end of the same run) or the PDF already exists, else the Markdown file.
+  `gs://` locations are written as `https://storage.cloud.google.com/` links.
+- `SLACK_MENTIONS` are added at the top level, under the environment (a mention inside an attachment may
+  not notify), but not in the counts-only message.
 
 ## Slack delivery
 `SLACK_MODE=send` posts through, in this order:
@@ -154,10 +188,9 @@ Whenever findings are de-duplicated (also when the others are sent), `[SLACK_FIN
 lists them with `message_sent` true/false.
 
 ### No finding at a Slack priority: counts-only message
-When no finding has a Slack priority (P1 by default), a message is still sent (or exported), once per day:
-`[PRODUCTION] No P1 finding — <project> / <cluster> — <day>` with the finding count of each priority
-(`P0: 1 · P1: 0 · P2: 2 · P3: 0`), or a note that no findings table was found. It carries no mention and no
-finding details. The ledger entry `slack._counts_only` prevents sending it twice for the same day.
+When no finding has a Slack priority (P1 by default), a message is still sent (or exported), once per day,
+with the same layout (see [Slack message](#slack-message)) or, in addition, a gray note that no findings table
+was found. It carries no mention. The ledger entry `slack._counts_only` prevents sending it twice for the same day.
 
 ## Credentials
 Notification credentials live in a separate secret (`NOTIFICATION_SECRET_ID`, on AWS Secrets Manager or GCP
