@@ -19,7 +19,7 @@ def _exe(path: Path, text: str) -> None:
 
 
 class RedeployEnvRecovery(unittest.TestCase):
-    def run_script(self, script, tmp, env_vars=None, secret_env=None, create_env=False, backup=None):
+    def run_script(self, script, tmp, env_vars=None, ref_names=None, create_env=False, backup=None):
         repo = tmp / "repo"
         if not repo.exists():
             shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", "__pycache__", "tests", "samples",
@@ -40,8 +40,8 @@ class RedeployEnvRecovery(unittest.TestCase):
             spec["deploymentSpec"]["agentGatewayConfig"] = {"x": 1}
         if env_vars is not None:
             spec["deploymentSpec"]["env"] = [{"name": k, "value": v} for k, v in env_vars.items()]
-        if secret_env:
-            spec["deploymentSpec"]["secretEnv"] = [{"name": n, "secretRef": {"secret": "s"}} for n in secret_env]
+        if ref_names:  # Secret Manager-backed variables: the script only counts the entries
+            spec["deploymentSpec"]["secretEnv"] = [{"name": n} for n in ref_names]
         (tmp / "engine.json").write_text(json.dumps({"spec": spec}))
         _exe(bin_dir / "curl", f"#!/bin/sh\ncat {tmp / 'engine.json'}\n")
         env_file = tmp / "deploy.env"
@@ -61,11 +61,12 @@ class RedeployEnvRecovery(unittest.TestCase):
                     script, tmp, env_vars={"MONGODB_LOG_DIAG_INPUT_MODE": "existing_bucket",
                                            "MONGODB_LOG_DIAG_JIRA_ASSIGNEE": "Meir O'Faraj",
                                            "GOOGLE_CLOUD_PROJECT": "p"},
-                    secret_env=["MONGODB_LOG_DIAG_ATLAS_SECRET"])
+                    ref_names=["MONGODB_LOG_DIAG_VAULT_REF"])
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("recovered 2 variable(s) from the deployed engine", proc.stdout)
                 self.assertNotIn("existing_bucket", proc.stdout + proc.stderr)  # names only, no values
-                self.assertIn("MONGODB_LOG_DIAG_ATLAS_SECRET", proc.stderr)
+                self.assertIn("1 Secret Manager variable(s)", proc.stderr)
+                self.assertNotIn("MONGODB_LOG_DIAG_VAULT_REF", proc.stdout + proc.stderr)  # count only
                 text = env_file.read_text()
                 self.assertIn("MONGODB_LOG_DIAG_INPUT_MODE='existing_bucket'", text)
                 self.assertIn('MONGODB_LOG_DIAG_JIRA_ASSIGNEE="Meir O\'Faraj"', text)
