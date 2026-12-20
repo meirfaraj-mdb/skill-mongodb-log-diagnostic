@@ -108,15 +108,19 @@ IGNORED_MARKER = "<!-- mldiag:jira-ignored -->"  # marks the one-sentence note i
 # Keys written by index_health (redundant/unused indexes aggregated across nodes, P2/P3).
 INDEX_KEY_PREFIXES = ("redundant-index-", "unused-index-")
 
-# Appended to the cluster-summary prompt only when a notification mode is enabled, so P0/P1 items
-# are machine-readable. The parser also accepts headings and bullets when the table is missing.
+# Part of the cluster-summary prompt (report_stage.CLUSTER_PROMPT): the findings table is the body of the
+# cluster summary and makes P0/P1 items machine-readable. The parser also accepts headings and bullets.
 TABLE_INSTRUCTIONS = (
-    "NOTIFICATION TABLE: after the executive summary include the section `## Prioritized findings` with "
-    "exactly one Markdown table with the columns | Priority | Key | Finding | Nodes | Evidence | Impact | "
-    "Recommended action | Confidence |. One row per independent issue across the cluster: the same issue on "
+    "FINDINGS TABLE: after the executive summary include the section `## Prioritized findings` with "
+    "exactly one Markdown table with the columns | Priority | Key | Finding | Nodes | Query hash | Evidence | "
+    "Impact | Recommended action | Confidence |. One row per independent issue across the cluster: the same issue on "
     "several nodes is one row whose Nodes lists every affected node (never one row per node). Priority is exactly P0, P1, P2 or "
     "P3. Finding is the issue in at most 12 words and Recommended action the proposed action in at most 15 "
-    "words, imperative; Evidence keeps only the key numbers, and for a slow-query finding always the "
+    "words, imperative. Query hash: for a query finding the log query hash(es) or Query Shape Insights "
+    "queryShapeHash it is about, exactly as in the node reports, each in backticks (at most 3); `-` when the "
+    "finding is not about a query; their redacted query shapes are appended by the pipeline in the last "
+    "appendix, so never write a query shape in the table. Evidence keeps only the key numbers (do not repeat "
+    "the query hash there), and for a slow-query finding always the "
     "'Query targeting: ...', 'Storage: ...' and 'CPU: ...' metrics (CPU time human readable) from "
     "priority_decisions evidence_metrics. Key is a short stable kebab-case identifier built only from the issue type and its identifiers "
     "(namespace, query hash, error code/name), for example `collscan-shop.orders-abcdef12` or "
@@ -149,6 +153,7 @@ _CATEGORIES = (
 _COLUMN_ALIASES = {
     "priority": ("priority", "prio", "severity"), "key": ("key", "issue key", "id"),
     "finding": ("finding", "issue", "title", "problem", "risk"), "nodes": ("nodes", "node", "scope", "hosts"),
+    "query_hash": ("query hash", "query hashes", "query shape hash", "queryhash", "hash"),
     "evidence": ("evidence",), "impact": ("impact", "customer impact"),
     "action": ("recommended action", "recommended resolution", "resolution", "action", "owner/action",
                "recommendation", "next step"),
@@ -533,6 +538,7 @@ def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[
                     if m and _plain(get("finding")):
                         rows.append(_finding(f"P{m.group(1)}", get("finding"), origin, node,
                                              key=get("key"), nodes=get("nodes"), evidence=get("evidence"),
+                                             query_hash=get("query_hash"),
                                              impact=get("impact"), action=get("action"),
                                              confidence=get("confidence"), lines=(j, j + 1)))
                     seen_rows.add(j)
@@ -601,8 +607,9 @@ def _evidence(evidence: str, limit: int = 1500) -> str:
 
 
 def _finding(priority, finding, origin, node, key="", nodes="", evidence="", impact="", action="", confidence="",
-             lines=None):
+             lines=None, query_hash=""):
     item = {"priority": priority, "finding": _plain(finding, 300), "key": _plain(key, 120),
+            "query_hash": ", ".join(_hashes(query_hash)).upper(),
             "nodes": _plain(nodes, 300) or (node or ""), "evidence": _evidence(evidence), "impact": _plain(impact),
             "action": _plain(action), "confidence": _plain(confidence, 40), "origin": origin}
     if lines is not None:
@@ -628,8 +635,9 @@ def issue_identity(item: dict) -> tuple[str, str]:
     """
     if str(item.get("key", "")).lower().startswith(INDEX_KEY_PREFIXES):
         return "index", item["key"]
-    for text, labelled_only in ((item.get("key", ""), False), (item.get("finding", ""), False),
-                                (item.get("evidence", ""), True)):
+    # The Query hash column comes after the Key, so tickets keyed on a hash in their Key keep their identity.
+    for text, labelled_only in ((item.get("key", ""), False), (item.get("query_hash", ""), False),
+                                (item.get("finding", ""), False), (item.get("evidence", ""), True)):
         if hashes := _hashes(text, labelled_only):
             return "query shape", ",".join(hashes)
     for field in ("key", "finding", "evidence"):
@@ -815,7 +823,7 @@ def _jira_description(item: dict, s: dict, log_date: str, links: dict) -> str:
     rows = [("Priority", item["priority"]), ("Environment", s["environment"]),
             ("Atlas project (group)", group_label(s, with_id=True)), ("Cluster", s["cluster"]),
             ("Log day (UTC)", log_date), ("Nodes", item["nodes"] or "see report"),
-            ("Evidence", item["evidence"]), ("Impact", item["impact"]),
+            ("Query hash", item.get("query_hash", "")), ("Evidence", item["evidence"]), ("Impact", item["impact"]),
             ("Recommended action", item["action"]), ("Confidence", item["confidence"])]
     text = "\n".join(f"*{k}:* {v}" for k, v in rows if v)
     from . import query_shapes

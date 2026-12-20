@@ -54,7 +54,8 @@ RULE_REDUNDANT, RULE_UNUSED = "[rule: redundant_index]", "[rule: unused_index]"
 KEY_PREFIXES = ("redundant-index-", "unused-index-")
 MODES = ("auto", "on", "off")
 EXCLUDED_DBS = ("admin", "local", "config")
-TABLE_HEADER = ["Priority", "Key", "Finding", "Nodes", "Evidence", "Impact", "Recommended action", "Confidence"]
+TABLE_HEADER = ["Priority", "Key", "Finding", "Nodes", "Query hash", "Evidence", "Impact", "Recommended action",
+                "Confidence"]
 
 # Appended to the cluster-summary prompt so the model does not prioritize index rows itself.
 PROMPT_INSTRUCTIONS = (
@@ -409,7 +410,7 @@ def _finding_fields(item: dict, s: dict) -> dict:
 def _summary_row(header: list[str], item: dict, s: dict) -> str:
     from .notifications import _column_map
     cols = _column_map(header)
-    values = {"priority": item["priority"], "key": item["key_id"], "nodes": ", ".join(item["nodes"]),
+    values = {"priority": item["priority"], "key": item["key_id"], "nodes": ", ".join(item["nodes"]), "query_hash": "-",
               **_finding_fields(item, s)}
     cells = [""] * len(header)
     for field, pos in cols.items():

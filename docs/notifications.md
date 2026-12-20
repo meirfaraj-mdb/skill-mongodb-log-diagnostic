@@ -19,8 +19,8 @@ The step reads `<prefix>/<day>/cluster/reports/`:
 - `trend-alerts.json`, which is linked from the notification.
 
 With `NOTIFY_SOURCE=auto`, the node `report.md` files (section 3, prioritized findings) are used only when the
-cluster summary contains no P0/P1 item. When any mode is enabled, the cluster-summary prompt also asks for a
-machine-readable `## Prioritized findings` table with a stable `Key` column. The parser also accepts
+cluster summary contains no P0/P1 item. The cluster-summary prompt always asks for a machine-readable
+`## Prioritized findings` table with a stable `Key` column (see [Cluster summary layout](#cluster-summary-layout)). The parser also accepts
 `### P0 — …` headings and `- **P1** …` bullets.
 
 ## "Only if not yet created"
@@ -138,14 +138,28 @@ its type, Markdown line, section and first words (report-pdf 1.2).
 - **Raw value:** set `MONGODB_LOG_DIAG_JIRA_ASSIGNEE_FIELD` (`accountId` | `name`) to send the value as is,
   without a lookup.
 
+## Cluster summary layout
+The model writes only `## Executive summary` and `## Prioritized findings` (the findings table with the columns
+Priority, Key, Finding, Nodes, Query hash, Evidence, Impact, Recommended action, Confidence). The table is
+always requested, whatever the notification modes. Every other section the model writes (software version
+compatibility, CVE review, resource and capacity review, ...) is removed and the dropped titles are logged
+(`Cluster summary variant=... kept only the executive summary and the findings table; dropped N section(s)`);
+CVE, version and capacity issues are rows of the table. If the answer has no findings table, nothing is
+removed (warning logged) so the P0-P3 headings or bullets still reach the notifications. The pipeline then
+adds its own sections: trend table, index health, Related documents, Notification previews and, last, the
+query-shape appendix.
+
 ## Query shapes in the cluster summary and the Jira issues
 The node reports resolve each cited query hash to a redacted form in APPENDIX 3 (every literal replaced by
 `?`, command options on one **Options** line). These forms are reused in two places:
-- **Cluster summary:** both variants get a `## Query shapes of the findings` section between
-  `<!-- mldiag:query-shapes -->` markers. It lists the hashes the summary cites, in order of first mention,
-  with namespace, nodes, options and form (max 25). It goes before the APPENDIX, Related documents and
-  notification-preview sections. Internal namespaces are excluded.
-- **Jira:** the description of a query finding (identity `query shape`) gets an `h3. Query shape` block with
+- **Cluster summary:** the findings table has a `Query hash` column (log `query_hash` or Query Shape
+  Insights `queryShapeHash`, `-` for findings that are not about a query). Both variants end with a
+  `## APPENDIX — Query shapes of the findings` section between `<!-- mldiag:query-shapes -->` markers. It
+  lists the hashes the summary cites, in order of first mention, with namespace, nodes, options and form
+  (max 25). It is always the last section, after Related documents and Notification previews (it is moved
+  back to the end whenever those sections are rewritten). Internal namespaces are excluded.
+- **Jira:** the description gets a `Query hash` line from the table column, and a query finding (identity
+  `query shape`; the column is read after the `Key` and before the Finding text) gets an `h3. Query shape` block with
   up to 3 hashes: hash, namespace, nodes, options and the form as `{code:json}`. Shapes are read from that
   summary section first, then from APPENDIX 3 of the node reports of the manifest. Findings that are not
   query findings get no block.

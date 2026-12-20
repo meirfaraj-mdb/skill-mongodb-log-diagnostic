@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, summary_links
+from . import notifications as _notifications
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
 from .skills import diagnostic_skill_dir
@@ -451,6 +452,37 @@ def _keep_windows(analysis, findings):
     return windows
 
 
+def _observability_analysis(store, layout, log_date, host_dir, config: dict) -> dict | None:
+    """Deterministic node observability analysis (index usage, top workload queries, storage growth).
+
+    None when disabled, when no table-producing artifact (index stats, advisor, query stats, coll stats)
+    exists for the node and day, or on any error: it must never block the node report.
+    """
+    if not config.get("observability_analysis_enabled", True):
+        return None
+    from . import observability_analysis as oa
+    try:
+        evidence, history, issues = oa.load_evidence(store, layout, log_date, host_dir,
+                                                     history_days=int(config.get("observability_history_days", 2)))
+        if not evidence:
+            return None
+        result = oa.build_analysis(evidence, history, issues)
+    except Exception as exc:  # noqa: BLE001 - optional evidence
+        logger.warning("Observability analysis node=%s failed error_type=%s error=%s; report written without it",
+                       host_dir, type(exc).__name__, str(exc)[:200])
+        return None
+    if not oa.has_tables(result):
+        logger.info("Observability analysis node=%s skipped: available=%s has no index/query/collection data",
+                    host_dir, result["available"])
+        return None
+    logger.info("Observability analysis node=%s available=%s indexes=%d top_queries=%d excluded_tooling=%d "
+                "collections=%d missing_index_candidates=%d history=%s issues=%d query_stats_scope=%s", host_dir,
+                result["available"], len(result["indexes"]), len(result["top_queries"]),
+                result["excluded_tooling_queries"], len(result["collections"]),
+                len(result["missing_index_candidates"]), sorted(history), len(issues), result["query_stats_scope"])
+    return result
+
+
 def report_node(store, layout, llm, system_prompt, log_date, host_dir, log_name, max_chars,
                 config: dict | None = None, rules: dict | None = None) -> dict:
     steps = diag.Steps("node_report", node=host_dir)
@@ -534,6 +566,11 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
                        type(exc).__name__, str(exc)[:200])
         review = None
     review_json = json.dumps(review, separators=(",", ":"), default=str) if review is not None else None
+    observability = _observability_analysis(store, layout, log_date, host_dir, config)
+    if observability is not None:
+        from . import observability_analysis as oa
+        observability_json = json.dumps(oa.prompt_view(observability), separators=(",", ":"), default=str)
+        observability_prompt = oa.NODE_PROMPT.strip()
 
     raw_docs = {"enabled": True}
 
@@ -558,6 +595,8 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
         if findings is not None:
             docs.append(_doc("concurrency_findings", {"node": host_dir},
                              json.dumps(findings, separators=(",", ":"), default=str)))
+        if observability is not None and raw_docs["enabled"]:
+            docs.append(_doc("observability_analysis", {"node": host_dir}, observability_json))
         for label, key in (("index_stats", layout.index_stats(log_date, host_dir)),
                            ("query_stats", layout.query_stats(log_date, host_dir))):
             if raw_docs["enabled"] and store.exists(key):
@@ -580,6 +619,8 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
             header += "\n\n" + RESOURCE_INSTRUCTIONS
         if findings is not None:
             header += "\n\n" + CONCURRENCY_INSTRUCTIONS
+        if observability is not None and raw_docs["enabled"]:
+            header += "\n\n" + observability_prompt
         return header + "\n\n" + "\n\n".join(docs)
 
     user = assemble(current, current_file, baselines)
@@ -621,8 +662,10 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
             baselines = []
             user = assemble(_compact(short or current), current_file, [])
     if len(user) > max_chars:
-        # Raw index/query stats are unbounded; APPENDIX 3 still maps hashes from the stored file.
-        logger.warning("Report input node=%s still %d chars (limit %d); dropping raw index_stats/query_stats",
+        # Raw index/query stats are unbounded; APPENDIX 3 still maps hashes from the stored file. The
+        # observability_analysis document goes too: its tables are appended to the report regardless.
+        logger.warning("Report input node=%s still %d chars (limit %d); dropping raw index_stats/query_stats "
+                       "and observability_analysis",
                        host_dir, len(user), max_chars)
         raw_docs["enabled"] = False
         current_file += ", raw index/query stats omitted"
@@ -660,7 +703,8 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
             "rules": rules, "current": current, "current_file": current_file, "max_chars": max_chars,
             "baselines": baselines, "diffs": diffs, "diff_doc": diff_doc, "decisions": decisions,
             "analysis": analysis, "findings": findings, "metrics_payload": metrics_payload,
-            "offline_cves": offline_cves, "offline_server_cves": offline_server_cves}
+            "offline_cves": offline_cves, "offline_server_cves": offline_server_cves,
+            "observability": observability}
 
 
 def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> dict:
@@ -694,6 +738,17 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
         from . import concurrency_findings
         logger.warning("Model omitted the write contention section node=%s; adding deterministic fallback", host_dir)
         report_md = report_md.rstrip() + "\n\n" + concurrency_findings.render_markdown(findings)
+    observability = ctx.get("observability")
+    steps.mark("observability_sections", enabled=observability is not None)
+    if observability is not None:
+        # Deterministic tables win: drop any model-written copy, then append (before the internal-content
+        # filter, which removes rows for system namespaces / internal tooling).
+        from . import observability_analysis as oa
+        report_md, removed_obs = oa.strip_sections(report_md)
+        if removed_obs:
+            logger.warning("Removed %d model-written observability section(s) node=%s; replaced by the "
+                           "deterministic tables", removed_obs, host_dir)
+        report_md = oa.append_sections(report_md, observability)
     steps.mark("reported_shapes")
     from .report_shape_mapping import append_reported_shapes
     stats_key = layout.query_stats(log_date, host_dir)
@@ -1031,20 +1086,29 @@ def _validate_customer_summary(text: str, allowed: set[str] | None = None) -> st
     return summary
 
 
+CLUSTER_LAYOUT = (
+    "LAYOUT: the cluster summary has exactly two sections: `## Executive summary` then `## Prioritized "
+    "findings` (the findings table). Write no other section: no software or driver version compatibility, "
+    "no CVE review, no resource and capacity review, no query/latency analysis, no action plan and no "
+    "appendix; the details stay in the node reports. Every finding (slow query, error, resource, CVE, "
+    "version or capacity issue) is one row of the findings table. The pipeline adds the trend, index-health, "
+    "related-documents, notification-preview and query-shape sections itself. "
+)
+
 CLUSTER_PROMPT = (
-    "Begin with a short ## Executive summary before the priority sections: "
+    "Begin with a short ## Executive summary before the findings table: "
     "three observed or plausible customer risks, the top immediate actions, "
     "and the main uncertainty or missing evidence. Do not assert unverified impact. "
+    + CLUSTER_LAYOUT +
     "Write a concise customer-facing Markdown cluster summary. Prioritize confirmed or plausible "
     "customer-facing availability, application query latency, query-shape regressions, and indexing "
     "candidates. Completely omit Atlas-internal or Atlas-managed components, services, agents, platform "
     "operations, their names, and their driver/CVE findings, even as exclusions or uncertain hypotheses. "
     "If logs show a customer-relevant symptom but its source is unknown, report only the symptom and say "
-    "the source is not identified; do not speculate about internal systems. Keep every priority item short "
-    "and clear: the issue in one sentence (at most about 20 words) and the proposed action in one imperative "
-    "sentence (at most about 20 words), then one compact line with the key evidence (node/namespace/query "
-    "hash/metric), impact, affected customer application if attributable (otherwise say application "
-    "attribution unknown) and confidence. The detailed analysis stays in the node reports: do not copy "
+    "the source is not identified; do not speculate about internal systems. Keep every table row short "
+    "and clear: the issue and the proposed action briefly, the key evidence (node/namespace/metric), impact, "
+    "affected customer application if attributable (otherwise say application attribution unknown) and "
+    "confidence. The detailed analysis stays in the node reports: do not copy "
     "their explanations. Query Shape Insights may use a recent lookback rather than the "
     "log day: don't claim same-day timing without timestamps. Rank customer query shapes by work, "
     "latency, volume and documents examined per returned document. For each slow-query item keep from the node "
@@ -1065,7 +1129,7 @@ CLUSTER_PROMPT = (
     "when it is seen on that node alone. "
 "Use only supplied node reports and bounded query evidence; do not invent metrics or CVEs. "
     "CVEs: cite only CVE IDs that appear in the node reports, with the node report's wording. MongoDB "
-    "server CVE matches go in one consolidated item: CVE, severity, the server version(s) and nodes "
+    "server CVE matches go in one consolidated table row: CVE, severity, the server version(s) and nodes "
     "matched, and the patch target to confirm (on Atlas: confirm the version and schedule the maintenance "
     "window); call them version-range matches, never proof of exploitation. Driver CVE matches: only as "
     "the node report states them, with application attribution only when the node report verifies it. "
@@ -1073,8 +1137,8 @@ CLUSTER_PROMPT = (
     "present. Do not fill a quota of actions. Never expose credentials, IPs or query literals. "
     "Query-shape evidence with status 'empty' is not proof of a healthy workload: state its reason/explanation "
     "in one sentence. An item with scope 'cluster' holds cluster-wide (mongos) shapes; use it for query-shape "
-    "conclusions without attributing those shapes to a specific shard node."
-)
+    "conclusions without attributing those shapes to a specific shard node. "
+) + _notifications.TABLE_INSTRUCTIONS
 
 TREND_INSTRUCTIONS = (
     "A `trend_alerts` document lists, deterministically, problems that are new versus BOTH n-1 and n-8 or "
@@ -1103,18 +1167,15 @@ NODE_REPORTS_ONLY_INSTRUCTIONS = (
 
 
 def _notification_instructions(config: dict, store=None) -> str:
-    """Ask for the machine-readable priority table only when a notification mode is enabled.
+    """Notification additions to the cluster prompt (the findings table itself is always in CLUSTER_PROMPT).
 
     With a store, issues whose Jira ticket was closed as Ignored are listed so the model keeps them to
     their table row (replaced by one sentence once the notification step has run).
     """
     from . import notifications
-    if not notifications.enabled(config):
+    if not notifications.enabled(config) or store is None:
         return ""
-    text = " " + notifications.TABLE_INSTRUCTIONS
-    if store is not None:
-        text += notifications.ignored_instructions(config, store)
-    return text
+    return notifications.ignored_instructions(config, store)
 
 
 def _run_notifications(config: dict, log_date: str, store) -> dict | None:
@@ -1243,6 +1304,39 @@ def normalize_executive_summary(text: str) -> tuple[str, str | None]:
     return text[:m.start()] + heading + text[m.end():], "normalized"
 
 
+# Model-written sections of the cluster summary (CLUSTER_LAYOUT); the pipeline adds its own sections later.
+_SUMMARY_KEEP_RE = re.compile(r"executive summary|prioritized findings|prioritised findings", re.I)
+
+
+def _keep_summary_sections(summary: str) -> tuple[str, list[str]]:
+    """Drop every model-written H2 section except the executive summary and the prioritized findings.
+
+    Kept unchanged when no ``Prioritized findings`` section holds a table: the notification parser then
+    needs the P0-P3 headings/bullets wherever the model wrote them. Returns (markdown, dropped titles)."""
+    lines = summary.splitlines()
+    heads = [(i, m.group(2).strip()) for i, line in enumerate(lines)
+             if (m := re.match(r"^(#{1,2})\s+(.*?)\s*#*\s*$", line)) and len(m.group(1)) == 2]
+    findings = [i for i, t in heads if re.search(r"prioriti[sz]ed findings", t, re.I)]
+    if not findings:
+        return summary, []
+    end_of = {i: (heads[k + 1][0] if k + 1 < len(heads) else len(lines)) for k, (i, _) in enumerate(heads)}
+    if not any("|" in ln for i in findings for ln in lines[i:end_of[i]]):
+        return summary, []
+    out, dropped, skip, fence = [], [], False, False
+    starts = dict(heads)
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        if not fence and i in starts:
+            skip = not _SUMMARY_KEEP_RE.search(starts[i])
+            if skip:
+                dropped.append(starts[i][:80])
+        if not skip:
+            out.append(line)
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).rstrip() + "\n"
+    return text, dropped
+
+
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
                             rules: dict | None = None, links=None, variant: str = "extract",
@@ -1281,6 +1375,13 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
     elif how == "normalized":
         logger.info("Cluster summary variant=%s executive summary heading normalized to '## Executive summary'",
                     variant)
+    summary, dropped = _keep_summary_sections(summary)
+    if dropped:
+        logger.info("Cluster summary variant=%s kept only the executive summary and the findings table; "
+                    "dropped %d section(s): %s", variant, len(dropped), "; ".join(dropped))
+    elif not re.search(r"(?im)^##\s+prioriti[sz]ed findings", summary):
+        logger.warning("Cluster summary variant=%s has no '## Prioritized findings' section: other sections kept",
+                       variant)
     if trend_md:
         steps.mark("trend_section")
         summary = trend_alerts.place_section(summary, trend_md)

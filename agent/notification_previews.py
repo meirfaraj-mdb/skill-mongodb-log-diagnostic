@@ -10,8 +10,8 @@ Outputs under ``<prefix>/<day>/cluster/reports/``:
 * ``slack-preview.png`` / ``jira-preview.png`` — the images (linked below each embedded image, for
   viewers that block ``data:`` URIs, e.g. GitHub);
 * ``notification-previews.json`` — base64 PNG + caption per channel, or the reason it is unavailable;
-* section ``## Notification previews`` (between markers), always the LAST section of the cluster
-  summaries, written whenever Jira or Slack is active — with a one-line reason when an image cannot be
+* section ``## Notification previews`` (between markers), after ``Related documents`` at the end of the cluster
+  summaries (only the query-shape appendix follows it), written whenever Jira or Slack is active — with a one-line reason when an image cannot be
   drawn (no finding for the channel, matplotlib missing, skill missing, rendering error).
 """
 from __future__ import annotations
@@ -170,7 +170,8 @@ def _draw(skill, channel, payload, png, s, out) -> tuple[bool, str]:
 
 
 def apply(store, layout: Layout, log_date: str) -> list[str]:
-    """(Re)write the preview section as the last section of the cluster summaries of the day."""
+    """(Re)write the preview section at the end of the cluster summaries of the day (before the query-shape
+    appendix, which stays last)."""
     text_section = section(store, layout, log_date)
     if not text_section:
         return []
@@ -180,7 +181,8 @@ def apply(store, layout: Layout, log_date: str) -> list[str]:
         if not store.exists(key):
             continue
         text = store.get_text(key)
-        new = browser_links(strip(text).rstrip() + "\n\n" + text_section.strip() + "\n")
+        from . import query_shapes
+        new = browser_links(query_shapes.move_last(strip(text).rstrip() + "\n\n" + text_section.strip() + "\n"))
         if new != text:
             store.put_text(key, new, "text/markdown; charset=utf-8")
             updated.append(name)

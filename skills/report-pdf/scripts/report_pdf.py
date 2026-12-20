@@ -33,7 +33,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-RENDERER_VERSION = "1.2"
+RENDERER_VERSION = "1.3"
 logger = logging.getLogger(__name__)
 PDF_DIR = "pdf"
 MANIFEST_FILE = "manifest.json"
@@ -442,8 +442,11 @@ def parse_blocks(markdown: str) -> list[dict]:
             while i < len(lines) and lines[i].strip() and "|" in lines[i]:
                 rows.append(_split_row(lines[i]))
                 i += 1
-            width = max([len(header)] + [len(r) for r in rows])
-            pad = lambda r: (r + [""] * width)[:width]  # noqa: E731
+            # A row with more cells than the header (an unescaped "|" in a cell) used to add headerless
+            # columns that took width from the real ones: its extra cells are joined into the last column.
+            width = len(header) if any(h.strip() for h in header) else max([len(header)] + [len(r) for r in rows])
+            pad = lambda r: (r[:width - 1] + [" | ".join(c for c in r[width - 1:] if c.strip())]  # noqa: E731
+                             if len(r) > width else r + [""] * (width - len(r)))
             blocks.append({"type": "table", "header": pad(header), "rows": [pad(r) for r in rows],
                            "aligns": (aligns + ["LEFT"] * width)[:width]})
             continue
@@ -867,39 +870,60 @@ class Renderer:
         return [KeepTogether(out), Spacer(1, 4)]
 
     # -- tables
+    _LINK = re.compile(r"!?\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)")
+    LONG_WORD_CHARS = 10  # a longer word (host name, kebab-case key, 64-hex hash) is split by ReportLab
+
+    @classmethod
+    def _plain_cell(cls, text):
+        return re.sub(r"[*_`]", "", cls._LINK.sub(r"\1", text or "")).replace("<br>", " ")
+
     def _col_widths(self, header, rows, font_size):
+        """Column widths that always fill the frame, shared in proportion to each column's text.
+
+        Row height is set by the column whose text needs the most lines, so a column gets width in
+        proportion to its average text length (``water-filling``): between a minimum (bold header words never
+        split, words up to LONG_WORD_CHARS) and the width of its longest cell on one line. Until 1.2 long
+        words set the minimum (up to 28 chars): with host names and keys the minimums alone filled the frame
+        and the widths were split in proportion to them, leaving Evidence ~16% of the width.
+        """
         n = len(header)
-        lengths, head_words = [], []
+        f = fonts()
+        pad = 8 + 1  # LEFT/RIGHTPADDING 4 + 4, and rounding
+        char_w = pdfmetrics.stringWidth("abcdefghijklmnopqrstuvwxyz0123456789", f["regular"], font_size) / 36
+
+        def word_w(word, bold=False):  # measured, so a bold header word never wraps mid-word
+            return pdfmetrics.stringWidth(word, f["bold" if bold else "regular"], font_size)
+
+        mins, caps, weights = [], [], []
         for c in range(n):
-            texts = [header[c]] + [r[c] for r in rows]
-            plain = [re.sub(r"\]\([^)]*\)|[*_`]", "", t) for t in texts]
-            longest_word = max((len(w) for t in plain[1:] for w in t.split()), default=1)
-            avg = sum(len(t) for t in plain) / max(1, len(plain))
-            lengths.append((max(avg, 3), min(longest_word, 28)))
-            head_words.append(max((len(w) for w in plain[0].split()), default=1))
-        char_w = font_size * 0.52
-        # Header words are bold and never split: their width is a hard minimum of the column.
-        mins = [max(w * char_w + 8, hw * font_size * 0.62 + 8, 26) for (_, w), hw in zip(lengths, head_words)]
-        weights = [a ** 0.8 for a, _ in lengths]
-        total_min = sum(mins)
-        if total_min >= self.width:
-            return [self.width * m / total_min for m in mins]
-        spare = self.width - total_min
-        widths = [m + spare * w / sum(weights) for m, w in zip(mins, weights)]
-        caps = [max(m, a * char_w * 1.15 + 10) for m, (a, _) in zip(mins, lengths)]
-        # Give space beyond a short column's need to the longer columns.
-        for _ in range(3):
-            extra = sum(max(0, w - c) for w, c in zip(widths, caps))
-            if extra < 1:
-                break
-            free = [i for i, (w, c) in enumerate(zip(widths, caps)) if w < c]
-            widths = [min(w, c) for w, c in zip(widths, caps)]
-            if not free:
-                widths = [w + extra / len(widths) for w in widths]
-                break
-            share = sum(weights[i] for i in free)
+            cells = [self._plain_cell(r[c]) for r in rows] or [""]
+            head_w = max((word_w(w, True) for w in self._plain_cell(header[c]).split()), default=0)
+            words = [w[:self.LONG_WORD_CHARS] for t in cells for w in t.split()]
+            body_w = max((word_w(w) for w in words), default=0)
+            longest = max(len(t) for t in cells)
+            mins.append(max(head_w + pad, body_w + pad, 24))
+            caps.append(max(mins[-1], longest * char_w + pad + 2))
+            weights.append(max(3.0, sum(len(t) for t in cells) / len(cells)))
+        if sum(mins) >= self.width:
+            return [self.width * m / sum(mins) for m in mins]
+        if sum(caps) <= self.width:  # everything fits on one line: share the spare width by text length
+            spare = self.width - sum(caps)
+            return [c + spare * w / sum(weights) for c, w in zip(caps, weights)]
+        widths = [None] * n
+        for _ in range(n + 1):
+            free = [i for i in range(n) if widths[i] is None]
+            room = self.width - sum(w for w in widths if w is not None)
+            share = room / sum(weights[i] for i in free)
+            changed = False
             for i in free:
-                widths[i] += extra * weights[i] / share
+                want = weights[i] * share
+                if want < mins[i] or want > caps[i]:
+                    widths[i], changed = (mins[i] if want < mins[i] else caps[i]), True
+            if not changed:
+                for i in free:
+                    widths[i] = weights[i] * share
+                break
+        widths = [w if w is not None else mins[i] for i, w in enumerate(widths)]
         scale = self.width / sum(widths)
         return [w * scale for w in widths]
 

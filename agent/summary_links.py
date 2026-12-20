@@ -14,6 +14,7 @@ import json
 import re
 import urllib.parse
 
+from . import query_shapes
 from .common import Layout, browser_links, logger
 
 RELATED_START = "<!-- mldiag:related-documents -->"
@@ -300,8 +301,9 @@ def update_related_documents(store, layout: Layout, log_date: str, notifications
         text = store.get_text(key)
         body = _strip_related(notification_previews.strip(text))
         new = body.rstrip() + "\n\n" + render_related(body, reports, notifications, files) + "\n"
-        if previews:  # the notification previews stay the last section
+        if previews:  # the notification previews follow Related documents
             new = new.rstrip() + "\n\n" + previews.strip() + "\n"
+        new = query_shapes.move_last(new)  # the query-shape appendix is always the last section
         new = browser_links(new)  # e.g. a ledger gs:// URI quoted in a "Slack not sent" note
         if new != text:
             store.put_text(key, new, "text/markdown; charset=utf-8")

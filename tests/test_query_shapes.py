@@ -56,12 +56,29 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(again, out)
         self.assertEqual(query_shapes.parse(out)["ABCDEF12"]["form"], shapes["ABCDEF12"]["form"])
 
-    def test_section_goes_before_related_documents(self):
+    def test_section_is_the_last_appendix(self):
         shapes = query_shapes.collect(REPORTS)
         summary = ("## Executive summary\n\n- hash ABCDEF12\n\n<!-- mldiag:related-documents -->\n"
-                   "## Related documents\n<!-- /mldiag:related-documents -->\n")
+                   "## Related documents\n<!-- /mldiag:related-documents -->\n\n<!-- mldiag:notification-previews -->\n"
+                   "## Notification previews\n<!-- /mldiag:notification-previews -->\n")
         out, _ = query_shapes.apply(summary, shapes)
-        self.assertLess(out.index(query_shapes.HEADING), out.index("## Related documents"))
+        self.assertLess(out.index("## Notification previews"), out.index(query_shapes.HEADING))
+        self.assertTrue(out.rstrip().endswith(query_shapes.END))
+
+    def test_move_last_after_rewritten_end_sections(self):
+        shapes = query_shapes.collect(REPORTS)
+        out, _ = query_shapes.apply("## Executive summary\n\n- hash ABCDEF12\n", shapes)
+        out += "\n## Related documents\n\nx\n"  # an end section written behind it
+        moved = query_shapes.move_last(out)
+        self.assertLess(moved.index("## Related documents"), moved.index(query_shapes.HEADING))
+        self.assertEqual(query_shapes.move_last(moved), moved)
+        self.assertEqual(query_shapes.move_last("# no section\n"), "# no section\n")
+        self.assertEqual(query_shapes.parse(moved)["ABCDEF12"]["form"], shapes["ABCDEF12"]["form"])
+
+    def test_query_hash_column_drives_item_shapes(self):
+        shapes = query_shapes.collect(REPORTS)
+        item = {"query_hash": "ABCDEF12", "finding": "Slow query", "evidence": "6,120 ops"}
+        self.assertEqual([e["hash"] for e in query_shapes.for_item(item, shapes)], ["ABCDEF12"])
 
     def test_no_cited_hash_no_section(self):
         out, listed = query_shapes.apply("## Executive summary\n\n- TLS warnings.\n", query_shapes.collect(REPORTS))

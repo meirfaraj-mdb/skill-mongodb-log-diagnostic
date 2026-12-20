@@ -146,7 +146,8 @@ class EndToEndTest(unittest.TestCase):
         system, user = llm.cluster_calls[0]
         self.assertIn("NODE REPORT LINKS", system)
         self.assertIn('<document label="node_report_sections"', user)
-        self.assertIn("Keep every priority item short", system)
+        self.assertIn("Keep every table row short", system)
+        self.assertIn("| Query hash |", system)
         summary = store.get_text(LAYOUT.cluster_report(DAY, "cluster-summary.md"))
         rows = [ln for ln in summary.splitlines() if ln.startswith("| P2")]
         self.assertIn("[¹](../../atlas-x-shard-00-00/reports/mongodb/report.md#p2--collscan", rows[0])
