@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from agent import download_stage
-from agent.providers import normalize_config
+from tests.config_support import make_config as normalize_config
 
 CFG = normalize_config({"atlas_public_key": "p", "atlas_private_key": "s",
     "group_id": "g", "cluster_name": "c", "timezone": "UTC", "api_version": "2025-03-12",
@@ -40,6 +40,9 @@ class S3:
         assert Path(filename).exists()
         self.uploads.append(key)
         self.objects[key] = Path(filename).read_bytes()
+    def put_object(self, Bucket, Key, Body, **extra):  # streaming upload (< 8 MiB part)
+        self.uploads.append(Key)
+        self.objects[Key] = Body
 
 from importlib.util import spec_from_file_location, module_from_spec
 source = Path(__file__).resolve().parents[1] / "skills/aws-storage/scripts/aws_storage.py"

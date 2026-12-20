@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent.llm import ClaudeCLILLM
-from agent.providers import get_llm, normalize_config
+from agent.providers import get_llm
+from tests.config_support import make_config as normalize_config
 
 
 def test_report_and_no_api_key():

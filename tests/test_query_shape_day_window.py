@@ -85,6 +85,9 @@ class QueryShapeWindowTest(unittest.TestCase):
                 self.puts.append(key)
                 return "mem://" + key
 
+            def exists(self, key):
+                return False
+
         class Collector:
             def collect(self, config, host, process_id, kind, source, log_date=None):
                 raise QueryShapeWindowUnavailable("too old")

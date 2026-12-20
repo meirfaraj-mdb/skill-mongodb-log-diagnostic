@@ -177,7 +177,8 @@ class DeployScriptsCheckEverySkill(unittest.TestCase):
             env_file = tmp / "deploy.env"
             env_file.write_text("MONGODB_LOG_DIAG_INPUT_MODE=existing_bucket\n")
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PROJECT": "p", "REGION": "r",
-                   "ENGINE_ID": "1", "GATEWAY": "g", "DISPLAY_NAME": "d", "ENV_FILE": str(env_file)}
+                   "ENGINE_ID": "1", "GATEWAY": "g", "DISPLAY_NAME": "d", "ENV_FILE": str(env_file),
+                   "ENV_BACKUP_DIR": str(tmp / "backup")}
             proc = subprocess.run(["sh", script], cwd=repo, env=env, capture_output=True, text=True, timeout=120)
             return proc, deployed.exists()
 

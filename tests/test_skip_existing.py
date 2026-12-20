@@ -1,5 +1,7 @@
 """Offline regression tests for per-log download/extraction resume semantics."""
+import gzip
 import io
+import json
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -24,7 +26,7 @@ class AtlasClient:
                             for i in range(2)]}
     def download_log(self, group, host, log, start, end):
         self.downloads.append(host)
-        return io.BytesIO(b"fake-gzip-data")
+        return io.BytesIO(gzip.compress(b"fake log line\n"))
 
 class TrackedStore(LocalStore):
     def __init__(self, root):
@@ -60,6 +62,11 @@ with tempfile.TemporaryDirectory() as tmp:
     store.put_text(partial_key, "partial", "text/plain")
     entries = extract_stage.discover_logs(store, layout, DATE)
     assert len(entries) == 2
+    # A completed extract also has its source manifest (same parser version and source files).
+    done = extract_stage.group_logs([entries[0]])[0]
+    store.put_text(layout.extract(DATE, "node-0", "mongodb", extract_stage.MANIFEST), json.dumps(
+        {"version": 1, "parser_version": extract_stage.extractor_version(Path(tmp)),
+         "source_keys": done["source_keys"]}), "application/json")
     with patch.object(extract_stage, "validate_skill_bundle", side_effect=AssertionError("should not validate")):
         skipped = extract_stage.extract_one(store, layout, DATE, entries[0], 1000, Path(tmp), True)
     assert skipped["status"] == "skipped_existing"
@@ -78,20 +85,28 @@ with tempfile.TemporaryDirectory() as tmp:
         for name in EXTRACT_FILES:
             (out / name).write_text("generated")
         return type("Result", (), {"returncode": 0, "stderr": ""})()
+    # The stubbed subprocess.run is the non-streaming path (streaming uses Popen).
     with patch.object(extract_stage.subprocess, "run", side_effect=run_extractor), \
-         patch.object(extract_stage, "diagnostic_skill_dir", return_value=skill):
+         patch.object(extract_stage, "diagnostic_skill_dir", return_value=skill), \
+         patch.dict(extract_stage.os.environ, {"MONGODB_LOG_DIAG_EXTRACT_STREAM": "0"}):
         result = extract_stage.run(CFG, DATE, store=store, shard_index=0, shard_count=1,
                                    logs=entries)
     assert [x["status"] for x in result["extracts"]] == ["skipped_existing", "extracted"]
     ops = store.operations
     assert [(typ, key.rsplit("/", 1)[-1]) for typ, key in ops if typ in ("download", "upload")] == [
-        ("download", "mongodb.gz"),
+        # node-0: its source manifest is read and matches -> skipped; node-1: the raw log is streamed
+        # (no download()), then the 3 extracts and its source manifest are uploaded.
+        ("download", "source-files.json"),
+        ("download", "source-files.json"),
         ("upload", "extractionOccurence.json"),
         ("upload", "extractionshort.json"),
         ("upload", "handoff.md"),
+        ("upload", "source-files.json"),
     ]
-    with patch.object(extract_stage, "validate_skill_bundle", side_effect=AssertionError("should not validate")):
+    with patch.object(extract_stage, "validate_skill_bundle", side_effect=AssertionError("should not validate")), \
+         patch.object(extract_stage, "diagnostic_skill_dir", return_value=skill):  # same extractor version
         repeat = extract_stage.run(CFG, DATE, store=store, logs=entries)
     assert all(x["status"] == "skipped_existing" for x in repeat["extracts"])
-    assert store.operations == ops
+    new_ops = store.operations[len(ops):]
+    assert all(typ == "download" and key.endswith("/source-files.json") for typ, key in new_ops), new_ops
 print("Download and extraction skip/resume tests passed")
