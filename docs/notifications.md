@@ -118,6 +118,25 @@ reports are two levels away:
 The PDFs are updated after Related documents and the notification previews, and only when their Markdown
 changed.
 
+If a report fails with `LayoutError`, one block was taller than an A4 page in all three layout modes. The
+`failed[]` entry of `pdf/manifest.json` and the `PDF export failed report=… block=…` log line name that block:
+its type, Markdown line, section and first words (report-pdf 1.2).
+
+## Query shapes in the cluster summary and the Jira issues
+The node reports resolve each cited query hash to a redacted form in APPENDIX 3 (every literal replaced by
+`?`, command options on one **Options** line). These forms are reused in two places:
+- **Cluster summary:** both variants get a `## Query shapes of the findings` section between
+  `<!-- mldiag:query-shapes -->` markers. It lists the hashes the summary cites, in order of first mention,
+  with namespace, nodes, options and form (max 25). It goes before the APPENDIX, Related documents and
+  notification-preview sections. Internal namespaces are excluded.
+- **Jira:** the description of a query finding (identity `query shape`) gets an `h3. Query shape` block with
+  up to 3 hashes: hash, namespace, nodes, options and the form as `{code:json}`. Shapes are read from that
+  summary section first, then from APPENDIX 3 of the node reports of the manifest. Findings that are not
+  query findings get no block.
+
+Log `query_hash` and Query Shape Insights `queryShapeHash` stay separate identifiers. No form is ever built
+from a raw log line.
+
 ## Atlas project (group) name
 Every Slack message and Jira issue names the Atlas project, so alerts from several projects sharing one
 channel or Jira project can be told apart:

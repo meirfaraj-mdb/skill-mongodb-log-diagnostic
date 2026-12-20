@@ -48,7 +48,9 @@ them. Headings also make up the PDF outline (bookmarks).
 ## Rendering
 - **First page:** a title block with the H1, the scope (cluster summary or node/log, plus cluster and day)
   and the generation time.
-- **Contents strip:** links to the H2 sections, shown when there are at least 3.
+- **Contents strip:** links to the H2 sections, shown when there are at least 3. It has 8 links per row and
+  splits between rows across pages. Each title is cut at 90 characters, and links beyond 120 become
+  "+N more sections". The banner title is cut at 240 characters.
 - **Every page:** a header with the report title and a footer with the source path and `Page N of M`.
 - **Tables:** dark header row that repeats on page breaks, zebra rows, and column widths sized to the
   content. Header words never split.
@@ -61,6 +63,11 @@ them. Headings also make up the PDF outline (bookmarks).
   - images (`data:` URIs, which is how the reports embed their graphs, or local files with the CLI);
   - `<br>`, `<sup>`, `<b>`, `<i>`, `<code>`, `<details>`/`<summary>`. HTML comments and the pipeline
     markers are dropped.
+- **Layout errors:** ReportLab raises `LayoutError` when one block (a table cell, boxed code chunk, image,
+  banner, …) is taller than an A4 page. The renderer retries with `simple_tables`, then `plain`. If all
+  three modes fail, the error and the `failed[].block` entry of `pdf/manifest.json` name the Markdown block:
+  its type, line, section and first words (e.g. `table at line 42 (3 cols x 9 rows) in section 'Findings'`).
+  The log line `PDF export failed report=… block=…` shows the same thing.
 - **Incremental rendering:** a PDF is re-rendered only when its Markdown, the set of exported reports
   (which changes link targets) or the renderer version changes. Tracked by the `sha256` in `manifest.json`.
 

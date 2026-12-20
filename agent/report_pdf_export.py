@@ -24,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 from .common import Layout, logger
+from .redaction import redact_text
 
 PDF_DIR = "pdf"
 MANIFEST = "manifest.json"
@@ -76,6 +77,18 @@ def _day_paths(store, layout: Layout, log_date: str, pdf_dir: str, skill) -> lis
     day = layout.day(log_date) + "/"
     rel = [k[len(day):] for k in store.list_keys(day) if k.startswith(day)]
     return skill.report_paths(rel, pdf_dir)
+
+
+def _failure(path: str, exc: Exception) -> dict:
+    """``failed`` entry of one report: the error text (ReportLab's LayoutError names the Markdown block, its
+    line and section since report-pdf 1.2) and, for a LayoutError, that block alone under ``block``."""
+    out = {"report": path, "error": redact_text(f"{type(exc).__name__}: {str(exc)[:900]}")}
+    block = getattr(exc, "md_source", None)
+    if block:
+        out["block"] = str(block)[:300]
+        out["hint"] = ("a single block is taller than an A4 page in every layout mode; shorten or split it in "
+                       "the Markdown (see 'block'), or report it with the renderer version")
+    return out
 
 
 def run(config: dict, log_date: str, store=None, force: bool = False) -> dict:
@@ -133,8 +146,12 @@ def run(config: dict, log_date: str, store=None, force: bool = False) -> dict:
                 files[path] = {"pdf": names[path], "sha256": digest, **info}
                 out["written"].append(names[path])
             except Exception as exc:  # one bad report never blocks the others
-                logger.warning("PDF export failed report=%s error_type=%s", path, type(exc).__name__)
-                out["failed"].append({"report": path, "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+                failure = _failure(path, exc)
+                # Only the block description (type, line, section, first words) is logged; the full text
+                # stays in manifest.json / the returned dict.
+                logger.warning("PDF export failed report=%s error_type=%s block=%s", path, type(exc).__name__,
+                               redact_text(failure.get("block", "-")))
+                out["failed"].append(failure)
     manifest = {"renderer_version": skill.RENDERER_VERSION, "log_date": log_date, "files": files,
                 "failed": out["failed"]}
     if out["written"] or out["failed"] or manifest.get("files") != previous.get("files"):

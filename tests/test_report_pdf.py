@@ -289,6 +289,38 @@ class ExportTest(unittest.TestCase):
         self.assertIn("nodes/n1/report.md", str(ctx.exception))
         self.assertIn("plain", str(ctx.exception))
         self.assertEqual(sum("PDF layout retry" in line for line in logs.output), 3)
+        # 1.2: the Markdown block (type and line) is named, not a ReportLab object dump.
+        self.assertIn("paragraph at line 3", str(ctx.exception))
+        self.assertEqual(ctx.exception.md_source, "paragraph at line 3: 'text'")
+
+    def test_many_h2_sections_contents_splits_across_pages(self):
+        # 1.1 put every H2 link in ONE table cell: ~65 finding headings made it taller than a page and
+        # every layout mode failed ("Table 505x850pt starting 'Paragraph: Contents ...'").
+        md = "# Node report\n\n" + "\n\ntext\n\n".join(
+            f"## P{i % 4} — Collection scan on `shop.orders_{i}` (query hash `ABCDEF{i:02X}`) on node-0{i % 3}"
+            for i in range(150))
+        info = self.render(md)
+        self.assertEqual((info["layout_mode"], info["layout_retries"]), ("normal", []))
+
+    def test_very_long_title_is_shortened(self):
+        info = self.render("# " + "Cluster summary " * 300 + "\n\nbody\n")
+        self.assertEqual(info["layout_mode"], "normal")
+
+    def test_blocks_keep_their_markdown_line(self):
+        blocks = rp.parse_blocks("# T\n\n<!--\nx\n-->\npara\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\nc\n```\n")
+        self.assertEqual([(b["type"], b["line"]) for b in blocks],
+                         [("heading", 1), ("paragraph", 6), ("table", 8), ("code", 12)])
+        self.assertIn("table at line 8 (2 cols x 1 rows) in section 'T'", rp.describe_block(blocks[2], "T"))
+
+    def test_export_failure_records_the_block(self):
+        err = rp.LayoutError("Flowable too large")
+        err.md_source = "table at line 42 (3 cols x 9 rows) in section 'Findings': 'Priority | Finding'"
+        with mock.patch.object(rp, "markdown_to_pdf", side_effect=err), self.assertLogs(level="WARNING") as logs:
+            result = report_pdf_export.run({"prefix": "atlas-logs"}, DAY, store=self.store, force=True)
+        failed = result["failed"][0]
+        self.assertEqual(failed["block"], err.md_source)
+        self.assertIn("hint", failed)
+        self.assertTrue(any("block=table at line 42" in line for line in logs.output))
 
 
 if __name__ == "__main__":
