@@ -6,9 +6,10 @@ Sources, in order:
    GET response): what the previous deploy actually set;
 2. the local copy saved by the last successful redeploy (``ENV_BACKUP``).
 
-The file is written with mode 600 and never overwrites an existing file. Only variable NAMES are printed,
-never values. ``secretEnv`` entries (Secret Manager references) cannot be written to an env file: they are
-listed so they can be re-added by hand.
+The file is written with mode 600 and never overwrites an existing file. Only the names of plain variables
+are printed, never values. ``secretEnv`` entries (Secret Manager references) cannot be written to an env
+file: only their COUNT is reported (no name, no reference) so they can be re-added from the engine's
+configuration.
 
 Usage: recover_deploy_env.py ENGINE_JSON ENV_FILE ENV_BACKUP
 Exit code 0 when ENV_FILE was written, 1 otherwise.
@@ -35,17 +36,18 @@ def _quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
 
 
-def from_engine(engine_json: Path) -> tuple[list[tuple[str, str]], list[str]]:
+def from_engine(engine_json: Path) -> tuple[list[tuple[str, str]], int]:
+    """Plain env variables of the engine, and the number of Secret Manager-backed ones (never their names)."""
     try:
         engine = json.loads(engine_json.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return [], []
+        return [], 0
     spec = (engine.get("spec") or {}).get("deploymentSpec") or {}
     env = [(str(e.get("name") or ""), str(e.get("value") if e.get("value") is not None else ""))
            for e in spec.get("env") or [] if isinstance(e, dict)]
     env = [(k, v) for k, v in env if _NAME.match(k) and k not in RESERVED]
-    secrets = [str(e.get("name")) for e in spec.get("secretEnv") or [] if isinstance(e, dict) and e.get("name")]
-    return env, secrets
+    managed_refs = sum(1 for e in spec.get("secretEnv") or [] if isinstance(e, dict))
+    return env, managed_refs
 
 
 def write_private(path: Path, text: str) -> None:
@@ -65,7 +67,7 @@ def main(argv: list[str]) -> int:
     if not env_file.parent.is_dir():
         print(f"ENV_FILE directory does not exist: {env_file.parent}", file=sys.stderr)
         return 1
-    env, secrets = from_engine(engine_json)
+    env, managed_refs = from_engine(engine_json)
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if env:
         lines = [f"# Recovered {stamp} from the deployed engine (spec.deploymentSpec.env) by redeploy.",
@@ -81,9 +83,10 @@ def main(argv: list[str]) -> int:
         print(f"ENV_FILE {env_file} not found, the deployed engine has no environment variables and there is "
               f"no saved copy ({backup}). Create it from env.example.", file=sys.stderr)
         return 1
-    if secrets:
-        print("Warning: the engine also has Secret Manager variables (secretEnv) that an env file cannot hold: "
-              + ", ".join(secrets), file=sys.stderr)
+    if managed_refs:
+        print(f"Warning: the engine also has {managed_refs} Secret Manager variable(s) (spec.deploymentSpec.secretEnv) "
+              "that an env file cannot hold; they are not in the recovered file. Re-add them from the engine's "
+              "configuration.", file=sys.stderr)
     return 0
 
 
