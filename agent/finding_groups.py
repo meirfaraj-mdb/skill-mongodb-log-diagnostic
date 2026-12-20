@@ -60,7 +60,7 @@ def _identity(row: dict, names: list[str]) -> str:
     cells = row["cells"]
     item = {"key": _without_nodes(cells.get("key", ""), names),
             "finding": _without_nodes(n._plain(_TOKEN.sub("", cells.get("finding", ""))), names),
-            "evidence": n._plain(cells.get("evidence", ""))}
+            "evidence": n._plain(cells.get("evidence", "")), "query_hash": n._plain(cells.get("query_hash", ""))}
     kind, value = n.issue_identity(item)
     return f"{kind}:{str(value).lower()}"
 
@@ -112,6 +112,11 @@ def _merge(group: list[dict], cols: dict[str, int], width: int) -> tuple[list[st
         cells[cols["nodes"]] = _merge_nodes(group)
     if "evidence" in cols:
         cells[cols["evidence"]] = _merge_evidence(group)
+    if "query_hash" in cols:  # same issue = same hash; keep every distinct hash cell once
+        cells[cols["query_hash"]] = ", ".join(dict.fromkeys(
+            r["raw"][cols["query_hash"]].strip() for r in group
+            if cols["query_hash"] < len(r["raw"]) and r["raw"][cols["query_hash"]].strip() not in ("", "-")
+        )) or cells[cols["query_hash"]]
     if "finding" in cols:
         cells[cols["finding"]] = _merge_tokens(cells[cols["finding"]], [r for r in group if r is not top])
     return cells, _nodes(cells[cols["nodes"]]) if "nodes" in cols else []

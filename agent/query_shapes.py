@@ -6,8 +6,10 @@ The node reports already resolve each cited hash to a literal-free form in APPEN
 **Options** line). This module never builds a form itself: it only copies those blocks.
 
 * ``collect(reports)`` parses APPENDIX 3 of each node report -> ``{HASH: entry}`` (nodes merged);
-* ``apply(summary_md, shapes)`` (re)writes the ``## Query shapes of the findings`` section of a cluster
-  summary between markers, for the hashes the summary cites, in order of first citation;
+* ``apply(summary_md, shapes)`` (re)writes the ``## APPENDIX — Query shapes of the findings`` section of a
+  cluster summary between markers, for the hashes the summary cites, in order of first citation; it is
+  always the LAST section (after ``Related documents`` and ``Notification previews``: ``move_last`` puts it
+  back there whenever an end section is rewritten);
 * ``for_item(item, shapes)`` returns the shapes of one notification finding (Jira description).
 
 A log ``query_hash`` (8 hex, or the 64-hex ``queryShapeHash`` MongoDB 8.0+ logs) and a Query Shape Insights
@@ -21,7 +23,7 @@ import re
 
 START = "<!-- mldiag:query-shapes -->"
 END = "<!-- /mldiag:query-shapes -->"
-HEADING = "## Query shapes of the findings"
+HEADING = "## APPENDIX — Query shapes of the findings"
 MAX_SHAPES = 25            # shapes listed in a cluster summary
 MAX_SHAPE_CHARS = 4000     # rendered form per shape (longer: replaced by a notice)
 MAX_ITEM_SHAPES = 3        # shapes per Jira issue
@@ -36,7 +38,7 @@ _SECTION = re.compile(re.escape(START) + r".*?" + re.escape(END) + r"\n?", re.S)
 
 
 def _strip_section(markdown: str) -> str:
-    return _SECTION.sub("", markdown or "")
+    return re.sub(r"\n{3,}", "\n\n", _SECTION.sub("", markdown or ""))
 
 
 def parse(markdown: str, node: str | None = None) -> dict[str, dict]:
@@ -152,24 +154,29 @@ def render(order: list[str], shapes: dict[str, dict]) -> str:
 def apply(summary_md: str, shapes: dict[str, dict], exclude=None) -> tuple[str, int]:
     """(Re)write the section for the hashes the summary cites; ``(markdown, shapes listed)``. Idempotent.
 
-    Placed before the ``## APPENDIX`` / Related documents / notification previews end sections when present,
-    else at the end. ``exclude(entry) -> bool`` drops entries (e.g. internal namespaces)."""
+    Always appended as the last section. ``exclude(entry) -> bool`` drops entries (e.g. internal namespaces)."""
     body = _strip_section(summary_md).rstrip() + "\n"
     usable = {h: e for h, e in (shapes or {}).items() if not (exclude and exclude(e))}
     order = cited(body, usable)
     if not order:
         return body, 0
-    section = render(order, usable)
-    m = re.search(r"(?m)^(?:## APPENDIX\b|<!-- mldiag:related-documents -->|<!-- mldiag:notification-previews -->)",
-                  body)
-    if m:
-        return body[:m.start()].rstrip() + "\n\n" + section + "\n" + body[m.start():], min(len(order), MAX_SHAPES)
-    return body + "\n" + section, min(len(order), MAX_SHAPES)
+    return body + "\n" + render(order, usable), min(len(order), MAX_SHAPES)
+
+
+def move_last(markdown: str) -> str:
+    """Put the existing section (if any) back at the end, e.g. after ``Related documents`` and
+    ``Notification previews`` were (re)written behind it. Unchanged text when there is no section."""
+    m = _SECTION.search(markdown or "")
+    if not m:
+        return markdown
+    section = m.group(0).rstrip() + "\n"
+    rest = _strip_section(markdown).rstrip() + "\n"
+    return rest + "\n" + section
 
 
 def for_item(item: dict, shapes: dict[str, dict]) -> list[dict]:
     """Shapes of the hashes cited in one finding (key, finding, evidence, identity), first first."""
-    text = " ".join(str(item.get(k) or "") for k in ("key", "finding", "evidence", "identity"))
+    text = " ".join(str(item.get(k) or "") for k in ("query_hash", "key", "finding", "evidence", "identity"))
     return [shapes[h] for h in cited(text, shapes)][:MAX_ITEM_SHAPES]
 
 

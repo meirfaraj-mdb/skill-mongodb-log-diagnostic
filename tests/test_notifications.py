@@ -361,7 +361,7 @@ class IgnoredPromptTest(unittest.TestCase):
         store.items[n.ledger_key(LAYOUT, n.settings(conf))] = json.dumps({"jira": {"abc123abc123": {
             "key": "OPS-7", "status": "ignored", "identity": "query shape abcdef12", "last_seen": "2026-10-30"}}})
         text = report_stage._notification_instructions(conf, store)
-        self.assertIn(n.TABLE_INSTRUCTIONS, text)
+        self.assertIn(n.TABLE_INSTRUCTIONS, report_stage.CLUSTER_PROMPT)  # always asked, notifications on or off
         self.assertIn("query shape abcdef12 (OPS-7)", text)
         self.assertEqual(report_stage._notification_instructions(cfg(), store), "")  # notifications off
 

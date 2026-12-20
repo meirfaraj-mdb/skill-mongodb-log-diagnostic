@@ -52,8 +52,15 @@ them. Headings also make up the PDF outline (bookmarks).
   splits between rows across pages. Each title is cut at 90 characters, and links beyond 120 become
   "+N more sections". The banner title is cut at 240 characters.
 - **Every page:** a header with the report title and a footer with the source path and `Page N of M`.
-- **Tables:** dark header row that repeats on page breaks, zebra rows, and column widths sized to the
-  content. Header words never split.
+- **Tables:** dark header row that repeats on page breaks, zebra rows, and column widths that always fill
+  the page width.
+  - Width follows each column's average text length (link targets not counted), between a minimum
+    (measured width of the widest bold header word, words up to 10 characters; longer words such as host
+    names or keys are split) and the width of its longest cell on one line. The long-text column (e.g.
+    Evidence) gets most of the width. Until 1.2 long words set the minimums, which could fill the page and
+    leave Evidence about 16% of the width.
+  - A row with more cells than the header (an unescaped `|` in a cell) has its extra cells joined into the
+    last column, instead of adding empty columns without a header.
   - Priority cells are colored: `P0` red, `P1` orange, `P2` yellow, `P3` grey.
   - If a single row is taller than a page, the tables of that report are rendered as one block per row.
 - **Supported Markdown:**

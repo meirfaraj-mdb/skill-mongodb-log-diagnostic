@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, summary_links
+from . import notifications as _notifications
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
 from .skills import diagnostic_skill_dir
@@ -1085,20 +1086,29 @@ def _validate_customer_summary(text: str, allowed: set[str] | None = None) -> st
     return summary
 
 
+CLUSTER_LAYOUT = (
+    "LAYOUT: the cluster summary has exactly two sections: `## Executive summary` then `## Prioritized "
+    "findings` (the findings table). Write no other section: no software or driver version compatibility, "
+    "no CVE review, no resource and capacity review, no query/latency analysis, no action plan and no "
+    "appendix; the details stay in the node reports. Every finding (slow query, error, resource, CVE, "
+    "version or capacity issue) is one row of the findings table. The pipeline adds the trend, index-health, "
+    "related-documents, notification-preview and query-shape sections itself. "
+)
+
 CLUSTER_PROMPT = (
-    "Begin with a short ## Executive summary before the priority sections: "
+    "Begin with a short ## Executive summary before the findings table: "
     "three observed or plausible customer risks, the top immediate actions, "
     "and the main uncertainty or missing evidence. Do not assert unverified impact. "
+    + CLUSTER_LAYOUT +
     "Write a concise customer-facing Markdown cluster summary. Prioritize confirmed or plausible "
     "customer-facing availability, application query latency, query-shape regressions, and indexing "
     "candidates. Completely omit Atlas-internal or Atlas-managed components, services, agents, platform "
     "operations, their names, and their driver/CVE findings, even as exclusions or uncertain hypotheses. "
     "If logs show a customer-relevant symptom but its source is unknown, report only the symptom and say "
-    "the source is not identified; do not speculate about internal systems. Keep every priority item short "
-    "and clear: the issue in one sentence (at most about 20 words) and the proposed action in one imperative "
-    "sentence (at most about 20 words), then one compact line with the key evidence (node/namespace/query "
-    "hash/metric), impact, affected customer application if attributable (otherwise say application "
-    "attribution unknown) and confidence. The detailed analysis stays in the node reports: do not copy "
+    "the source is not identified; do not speculate about internal systems. Keep every table row short "
+    "and clear: the issue and the proposed action briefly, the key evidence (node/namespace/metric), impact, "
+    "affected customer application if attributable (otherwise say application attribution unknown) and "
+    "confidence. The detailed analysis stays in the node reports: do not copy "
     "their explanations. Query Shape Insights may use a recent lookback rather than the "
     "log day: don't claim same-day timing without timestamps. Rank customer query shapes by work, "
     "latency, volume and documents examined per returned document. For each slow-query item keep from the node "
@@ -1119,7 +1129,7 @@ CLUSTER_PROMPT = (
     "when it is seen on that node alone. "
 "Use only supplied node reports and bounded query evidence; do not invent metrics or CVEs. "
     "CVEs: cite only CVE IDs that appear in the node reports, with the node report's wording. MongoDB "
-    "server CVE matches go in one consolidated item: CVE, severity, the server version(s) and nodes "
+    "server CVE matches go in one consolidated table row: CVE, severity, the server version(s) and nodes "
     "matched, and the patch target to confirm (on Atlas: confirm the version and schedule the maintenance "
     "window); call them version-range matches, never proof of exploitation. Driver CVE matches: only as "
     "the node report states them, with application attribution only when the node report verifies it. "
@@ -1127,8 +1137,8 @@ CLUSTER_PROMPT = (
     "present. Do not fill a quota of actions. Never expose credentials, IPs or query literals. "
     "Query-shape evidence with status 'empty' is not proof of a healthy workload: state its reason/explanation "
     "in one sentence. An item with scope 'cluster' holds cluster-wide (mongos) shapes; use it for query-shape "
-    "conclusions without attributing those shapes to a specific shard node."
-)
+    "conclusions without attributing those shapes to a specific shard node. "
+) + _notifications.TABLE_INSTRUCTIONS
 
 TREND_INSTRUCTIONS = (
     "A `trend_alerts` document lists, deterministically, problems that are new versus BOTH n-1 and n-8 or "
@@ -1157,18 +1167,15 @@ NODE_REPORTS_ONLY_INSTRUCTIONS = (
 
 
 def _notification_instructions(config: dict, store=None) -> str:
-    """Ask for the machine-readable priority table only when a notification mode is enabled.
+    """Notification additions to the cluster prompt (the findings table itself is always in CLUSTER_PROMPT).
 
     With a store, issues whose Jira ticket was closed as Ignored are listed so the model keeps them to
     their table row (replaced by one sentence once the notification step has run).
     """
     from . import notifications
-    if not notifications.enabled(config):
+    if not notifications.enabled(config) or store is None:
         return ""
-    text = " " + notifications.TABLE_INSTRUCTIONS
-    if store is not None:
-        text += notifications.ignored_instructions(config, store)
-    return text
+    return notifications.ignored_instructions(config, store)
 
 
 def _run_notifications(config: dict, log_date: str, store) -> dict | None:
@@ -1297,6 +1304,39 @@ def normalize_executive_summary(text: str) -> tuple[str, str | None]:
     return text[:m.start()] + heading + text[m.end():], "normalized"
 
 
+# Model-written sections of the cluster summary (CLUSTER_LAYOUT); the pipeline adds its own sections later.
+_SUMMARY_KEEP_RE = re.compile(r"executive summary|prioritized findings|prioritised findings", re.I)
+
+
+def _keep_summary_sections(summary: str) -> tuple[str, list[str]]:
+    """Drop every model-written H2 section except the executive summary and the prioritized findings.
+
+    Kept unchanged when no ``Prioritized findings`` section holds a table: the notification parser then
+    needs the P0-P3 headings/bullets wherever the model wrote them. Returns (markdown, dropped titles)."""
+    lines = summary.splitlines()
+    heads = [(i, m.group(2).strip()) for i, line in enumerate(lines)
+             if (m := re.match(r"^(#{1,2})\s+(.*?)\s*#*\s*$", line)) and len(m.group(1)) == 2]
+    findings = [i for i, t in heads if re.search(r"prioriti[sz]ed findings", t, re.I)]
+    if not findings:
+        return summary, []
+    end_of = {i: (heads[k + 1][0] if k + 1 < len(heads) else len(lines)) for k, (i, _) in enumerate(heads)}
+    if not any("|" in ln for i in findings for ln in lines[i:end_of[i]]):
+        return summary, []
+    out, dropped, skip, fence = [], [], False, False
+    starts = dict(heads)
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        if not fence and i in starts:
+            skip = not _SUMMARY_KEEP_RE.search(starts[i])
+            if skip:
+                dropped.append(starts[i][:80])
+        if not skip:
+            out.append(line)
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).rstrip() + "\n"
+    return text, dropped
+
+
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
                             rules: dict | None = None, links=None, variant: str = "extract",
@@ -1335,6 +1375,13 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
     elif how == "normalized":
         logger.info("Cluster summary variant=%s executive summary heading normalized to '## Executive summary'",
                     variant)
+    summary, dropped = _keep_summary_sections(summary)
+    if dropped:
+        logger.info("Cluster summary variant=%s kept only the executive summary and the findings table; "
+                    "dropped %d section(s): %s", variant, len(dropped), "; ".join(dropped))
+    elif not re.search(r"(?im)^##\s+prioriti[sz]ed findings", summary):
+        logger.warning("Cluster summary variant=%s has no '## Prioritized findings' section: other sections kept",
+                       variant)
     if trend_md:
         steps.mark("trend_section")
         summary = trend_alerts.place_section(summary, trend_md)
