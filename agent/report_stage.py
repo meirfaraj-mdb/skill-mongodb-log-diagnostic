@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from . import diffing, finding_groups, offline_cve, priority_rules, summary_links
+from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, summary_links
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
 from .skills import diagnostic_skill_dir
@@ -1246,7 +1246,7 @@ def normalize_executive_summary(text: str) -> tuple[str, str | None]:
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
                             rules: dict | None = None, links=None, variant: str = "extract",
-                            require_exec_summary: bool = False, steps=None) -> str:
+                            require_exec_summary: bool = False, steps=None, reports=None) -> str:
     """Shared generation, executive-summary retry and customer-safety validation.
 
     Without an executive summary after one retry, a placeholder section is added (logged as a warning)
@@ -1304,11 +1304,27 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
         logger.info("Removed %d internal-only content block(s) from cluster summary", removed_internal)
     steps.mark("cve_validate")
     summary = _validate_customer_summary(summary, allowed_cves)
+    if reports:
+        steps.mark("query_shapes")
+        summary = _add_query_shapes(summary, reports, variant)
     if links is not None:
         steps.mark("links")
         summary, linked = summary_links.add_links(summary, links)
         logger.info("Cluster summary node-report links=%d", linked)
     steps.mark("upload", chars=len(summary))
+    return summary
+
+
+def _add_query_shapes(summary: str, reports, variant: str) -> str:
+    """``## Query shapes of the findings``: the redacted forms (APPENDIX 3 of the node reports) of the query hashes
+    the summary cites. Never fails the summary."""
+    try:
+        shapes = query_shapes.collect(reports)
+        summary, listed = query_shapes.apply(
+            summary, shapes, exclude=lambda e: bool(_INTERNAL_REPORT_RE.search(" " + e.get("namespace", ""))))
+        logger.info("Cluster summary query shapes variant=%s listed=%d known=%d", variant, listed, len(shapes))
+    except Exception as exc:  # noqa: BLE001 - optional section
+        logger.warning("Cluster summary query shapes skipped variant=%s error_type=%s", variant, type(exc).__name__)
     return summary
 
 
@@ -1332,7 +1348,8 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
                                       + notify_text + rules_text + links_text, user + decisions_doc + links_doc,
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=links, variant="node_reports",
-                                      require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")))
+                                      require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
+                                      reports=results)
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
@@ -1572,7 +1589,7 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=link_context[0], variant="extract",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
-                                      steps=steps)
+                                      steps=steps, reports=results)
     summary = browser_links(summary)  # gs:// links do not open: https://storage.cloud.google.com/
     cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                  summary, "text/markdown; charset=utf-8")

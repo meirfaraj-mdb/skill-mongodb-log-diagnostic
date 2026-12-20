@@ -33,7 +33,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-RENDERER_VERSION = "1.1"
+RENDERER_VERSION = "1.2"
 logger = logging.getLogger(__name__)
 PDF_DIR = "pdf"
 MANIFEST_FILE = "manifest.json"
@@ -376,18 +376,27 @@ def _split_row(line: str) -> list[str]:
 
 def parse_blocks(markdown: str) -> list[dict]:
     """Markdown -> list of blocks: heading, paragraph, list, table, code, quote, hr, image."""
-    text = _COMMENT.sub("", (markdown or "").replace("\r\n", "\n").replace("\t", "    "))
+    # Comments become the same number of newlines so every block keeps its Markdown line number ("line"),
+    # used to name the block in a LayoutError.
+    text = _COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"),
+                        (markdown or "").replace("\r\n", "\n").replace("\t", "    "))
     lines = text.split("\n")
     blocks: list[dict] = []
     para: list[str] = []
+    para_start = 0
+    tagged = 0
     i = 0
 
     def flush():
         if para:
-            blocks.append({"type": "paragraph", "text": "\n".join(para)})
+            blocks.append({"type": "paragraph", "text": "\n".join(para), "line": para_start + 1})
             para.clear()
 
+    start = 0
     while i < len(lines):
+        for b in blocks[tagged:]:
+            b.setdefault("line", start + 1)
+        tagged, start = len(blocks), i
         line = lines[i]
         stripped = line.strip()
         fence = _FENCE.match(line)
@@ -485,9 +494,13 @@ def parse_blocks(markdown: str) -> list[dict]:
                 item["level"] = len(levels) - 1
             blocks.append({"type": "list", "items": items})
             continue
+        if not para:
+            para_start = i
         para.append(line)
         i += 1
     flush()
+    for b in blocks[tagged:]:
+        b.setdefault("line", start + 1)
     return blocks
 
 
@@ -544,6 +557,22 @@ if available():
             frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, id="body",
                           leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
             self.addPageTemplates([PageTemplate(id="page", frames=[frame], onPage=self._decorate)])
+
+        def handle_flowable(self, flowables):
+            """Name the Markdown block of a LayoutError (``_md_source`` of the flowable or of the last tagged one:
+            the parts of a split flowable are new objects without the tag)."""
+            source = getattr(flowables[0], "_md_source", None) if flowables else None
+            if source:
+                self.md_source = source
+            try:
+                return super().handle_flowable(flowables)
+            except LayoutError as exc:
+                if getattr(exc, "md_source", None):
+                    raise
+                where = getattr(self, "md_source", None) or "unknown block"
+                err = LayoutError(f"{exc} [markdown: {where}; page {self.page}]")
+                err.md_source, err.page = where, self.page
+                raise err from exc
 
         def afterFlowable(self, flowable):
             outline = getattr(flowable, "outline", None)
@@ -661,6 +690,27 @@ def _decode_image(src: str, image_loader=None) -> bytes | None:
     return None
 
 
+def describe_block(b: dict, section: str | None = None) -> str:
+    """Short human description of a parsed block: ``table at line 42 (3 cols x 18 rows) in section 'X': 'start'``."""
+    kind = b.get("type", "block")
+    size = ""
+    if kind == "table":
+        size = f" ({len(b.get('header') or [])} cols x {len(b.get('rows') or [])} rows)"
+    elif kind == "code":
+        size = f" ({len((b.get('text') or '').splitlines())} lines)"
+    elif kind == "list":
+        size = f" ({len(b.get('items') or [])} items)"
+    elif kind == "image":
+        size = f" ({(b.get('alt') or 'no alt')[:40]!r}, {len(b.get('src') or '') // 1024} KiB source)"
+    text = b.get("text") or (b.get("header") and " | ".join(b["header"])) or \
+        (b.get("items") and b["items"][0].get("text")) or ""
+    text = re.sub(r"data:[^)\s]+", "data:\u2026", str(text))
+    text = re.sub(r"\s+", " ", re.sub(r"\"[^\"]{12,}\"", '"\u2026"', text)).strip()  # long literals: not logged
+    where = f" at line {b['line']}" if b.get("line") else ""
+    return (f"{kind}{where}{size}" + (f" in section {section!r}" if section and kind != "heading" else "")
+            + (f": {text[:70]!r}" if text else ""))
+
+
 class Renderer:
     def __init__(self, width, height, resolver=None, image_loader=None, simple_tables=False, plain=False):
         self.width, self.height = width, height
@@ -682,7 +732,14 @@ class Renderer:
     def story(self, blocks: list[dict], first_title_used: bool = False) -> list:
         out = []
         for b in blocks:
-            out.extend(getattr(self, "_" + b["type"])(b))
+            if b["type"] == "heading":
+                self.section = re.sub(r"\s+", " ", b["text"]).strip()[:80]
+            made = getattr(self, "_" + b["type"])(b)
+            source = describe_block(b, getattr(self, "section", None))
+            for f in made:
+                if not isinstance(f, (Spacer, CondPageBreak)):
+                    f._md_source = source
+            out.extend(made)
         return out
 
     def _heading(self, b):
@@ -920,6 +977,8 @@ def markdown_to_pdf(markdown: str, pdf_path, *, title: str | None = None, subtit
     blocks = parse_blocks(markdown)
     doc_title, rest = _title_and_rest(blocks)
     title = title or doc_title or (source_name or "Report")
+    if len(title) > TITLE_MAX:  # the banner is one block: a title taller than the page raised LayoutError
+        title = title[:TITLE_MAX].rstrip() + "\u2026"
     pagesize = landscape(A4) if landscape_tables else A4
     margins = dict(leftMargin=16 * mm, rightMargin=16 * mm, topMargin=19 * mm, bottomMargin=17 * mm)
     width = pagesize[0] - margins["leftMargin"] - margins["rightMargin"]
@@ -935,14 +994,8 @@ def markdown_to_pdf(markdown: str, pdf_path, *, title: str | None = None, subtit
                         f"Generated {stamp}" + (f" from {source_name}" if source_name else "")), Spacer(1, 8)]
         h2 = [h for h in r.headings if h[0] == 2]
         if contents and len(h2) >= 3:
-            items = " \u00a0\u00b7\u00a0 ".join(
-                f'<a href="#{_attr(k)}" color="{BRAND}">{_esc(t)}</a>' for _, k, t in h2) if fonts()["unicode"] \
-                else " | ".join(f'<a href="#{_attr(k)}" color="{BRAND}">{_esc(t)}</a>' for _, k, t in h2)
-            box = Table([[Paragraph(f"<b>Contents</b>\u00a0\u00a0 {items}", r.s["toc"])]], colWidths=[width])
-            box.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(BRAND_LIGHT)),
-                                     ("LEFTPADDING", (0, 0), (-1, -1), 7), ("TOPPADDING", (0, 0), (-1, -1), 5),
-                                     ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
-            head += [box, Spacer(1, 8)]
+            head += [*_contents_strip(h2, width, r.s["toc"]), Spacer(1, 8)]
+        head[0]._md_source = f"title banner ({len(title)} chars): {plain_title[:70]!r}"
         doc = _Doc(target, pagesize=pagesize, title=plain_title, author="MongoDB log diagnostic agent",
                    subject=source_name or "", creator=f"report-pdf {RENDERER_VERSION}",
                    header_title=plain_title, footer_left=source_name or "", total_pages=total, **margins)
@@ -952,22 +1005,57 @@ def markdown_to_pdf(markdown: str, pdf_path, *, title: str | None = None, subtit
 
     # LayoutError = one flowable taller than the page frame. Retry with tables as lists, then without any boxed
     # block. Font metrics differ between platforms (DejaVu vs Helvetica), so a report can overflow on one only.
+    # The second build (with the page total in the footer) is retried too: it writes the real file.
     modes = ("normal", "simple_tables", "plain")
-    errors = []
+    errors, blocks_at_fault = [], []
     for mode in modes:
         try:
             pages, _ = build(io.BytesIO(), None, mode)
+            pages, r = build(str(pdf_path), pages, mode)
             break
         except LayoutError as exc:
             errors.append(f"{mode}: {_layout_error_summary(exc)}")
+            blocks_at_fault.append(getattr(exc, "md_source", None) or "unknown block")
             logger.warning("PDF layout retry source=%s mode=%s error=%s", source_name, mode, errors[-1])
     else:
-        raise LayoutError(f"{source_name or 'report'}: a block is taller than the page in every layout mode "
-                          f"({'; '.join(errors)})")
-    pages, r = build(str(pdf_path), pages, mode)
+        culprit = blocks_at_fault[-1]
+        per_mode = "; ".join(e.replace(f"{culprit} -> ", "") for e in errors)
+        err = LayoutError(f"{source_name or 'report'}: {culprit} does not fit on a page in any layout mode "
+                          f"({per_mode})")
+        err.md_source = culprit
+        raise err
     return {"pages": pages, "links": r.inline.links, "images": r.images,
             "fonts": fonts().get("family", "base14"), "simple_tables": mode != "normal", "layout_mode": mode,
             "layout_retries": errors}
+
+
+TITLE_MAX = 240          # characters of the banner title (one unsplittable block)
+CONTENTS_PER_ROW = 8     # H2 links per row of the contents strip (a row is the unit of a page split)
+CONTENTS_MAX = 120       # H2 links listed; more are summarised as "+N more sections"
+
+
+def _contents_strip(h2: list[tuple[int, str, str]], width: float, style) -> list:
+    """Links to the H2 sections in a shaded box that splits between rows across pages.
+
+    1.1 put every link in ONE table cell: a cell cannot split, so ~65 long H2 titles (one per finding) made
+    a box taller than the page and every layout mode failed with LayoutError."""
+    sep = " \u00a0\u00b7\u00a0 " if fonts()["unicode"] else " | "
+    ellipsis = "\u2026"
+    links = [f'<a href="#{_attr(k)}" color="{BRAND}">{_esc(t[:90] + (ellipsis if len(t) > 90 else ""))}</a>'
+             for _, k, t in h2[:CONTENTS_MAX]]
+    if len(h2) > CONTENTS_MAX:
+        links.append(f"<i>+{len(h2) - CONTENTS_MAX} more sections (see the PDF outline)</i>")
+    rows = []
+    for n in range(0, len(links), CONTENTS_PER_ROW):
+        text = sep.join(links[n:n + CONTENTS_PER_ROW])
+        rows.append([Paragraph(("<b>Contents</b>\u00a0\u00a0 " if n == 0 else "") + text, style)])
+    box = Table(rows, colWidths=[width], splitByRow=1)
+    box.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(BRAND_LIGHT)),
+                             ("LEFTPADDING", (0, 0), (-1, -1), 7), ("TOPPADDING", (0, 0), (-1, -1), 2),
+                             ("BOTTOMPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, 0), 5),
+                             ("BOTTOMPADDING", (0, -1), (-1, -1), 5)]))
+    box._md_source = f"contents strip ({len(h2)} H2 links)"
+    return [box]
 
 
 def _too_tall(flowable, width: float, limit: float) -> bool:
@@ -979,12 +1067,28 @@ def _too_tall(flowable, width: float, limit: float) -> bool:
 
 
 def _layout_error_summary(exc: Exception) -> str:
-    """Short LayoutError text: the flowable type, its size and the start of its content (no long dumps)."""
-    text = re.sub(r"<(\w+) at 0x[0-9a-fA-F]+>", r"\1: ", re.sub(r"\s+", " ", str(exc)))
-    kind = re.search(r"Flowable <(\w+)", text)
-    size = re.search(r"\(([\d.]+) x ([\d.]+)\)", text)
+    """Short LayoutError text: the Markdown block (type, line, section, start of its text), the ReportLab
+    flowable and its size against the frame, and the page (no long dumps).
+
+    1.1 took the start of the content from the first quote of ReportLab's message, which is often the NEXT
+    flowable (e.g. ``_Banner ... starting 'body'``): the Markdown block now comes from ``_md_source``."""
+    raw = re.sub(r"\s+", " ", str(exc).split(" [markdown: ")[0])
+    text = re.sub(r"<(\w+) at 0x[0-9a-fA-F]+>", r"\1: ", raw)
+    kind = re.search(r"Flowable <(?:[\w.]+\.)?(\w+)", text) or re.search(r"class '(?:[\w.]+\.)?(\w+)'", text) \
+        or re.search(r"\b(\w+): ", text)
+    size = re.search(r"\(([\d.]+) ?x ?([\d.]+)\)", text) or re.search(r"\(([\d.]+)x([\d.]+) points\)", text)
+    frame = re.search(r"too large for frame \(([\d.]+)x([\d.]+) points\)", text) or \
+        re.search(r"in frame '[^']*'\(([\d.]+) x ([\d.]+)\*?\)", text)
     detail = (kind.group(1) if kind else "flowable") + (
         f" {float(size.group(1)):.0f}x{float(size.group(2)):.0f}pt" if size else "")
+    if frame and frame.lastindex == 2:
+        detail += f" > frame {float(frame.group(1)):.0f}x{float(frame.group(2)):.0f}pt"
+    if "Splitting error" in text:
+        detail = "split part does not fit: " + detail
+    source = getattr(exc, "md_source", None)
+    page = getattr(exc, "page", None)
+    if source:
+        return f"{source} -> {detail}" + (f" on page {page}" if page else "")
     content = re.search(r"'([^']{0,80})", text)
     return detail + (f" starting {content.group(1)!r}" if content else "")
 
