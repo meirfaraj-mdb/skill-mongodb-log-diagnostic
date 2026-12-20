@@ -122,6 +122,22 @@ If a report fails with `LayoutError`, one block was taller than an A4 page in al
 `failed[]` entry of `pdf/manifest.json` and the `PDF export failed report=… block=…` log line name that block:
 its type, Markdown line, section and first words (report-pdf 1.2).
 
+## Jira assignee
+`MONGODB_LOG_DIAG_JIRA_ASSIGNEE` (or `jira_assignee` in `NOTIFY_ENV_OVERRIDES`) takes the name shown in Jira
+(for example `Meir Faraj`) or the user's email. A Cloud `accountId` or a Data Center username still works.
+- **Resolution:** the pipeline calls the Jira user search (the project's assignable users first, then all
+  users) and sends the Cloud `accountId` or the Data Center username. The match is exact and
+  case-insensitive on the display name or email, and only active human accounts count.
+- **No match or several matches:** the pipeline never guesses. The issue is created unassigned, and
+  `notifications.json` gets `jira.assignee.status = "unresolved"` with the reason, e.g. "2 users named
+  'Meir Faraj': …; use the email or the accountId".
+- **Credentials:** the lookup needs `JIRA_BASE_URL` and the Jira credentials of the notification secret.
+  The result is cached in the ledger (`jira_users`), so `json` runs reuse it. In `json` mode, the Jira
+  credentials are read only for this lookup, and only when a notification secret is configured.
+- **Preview:** the Jira preview image shows the display name.
+- **Raw value:** set `MONGODB_LOG_DIAG_JIRA_ASSIGNEE_FIELD` (`accountId` | `name`) to send the value as is,
+  without a lookup.
+
 ## Query shapes in the cluster summary and the Jira issues
 The node reports resolve each cited query hash to a redacted form in APPENDIX 3 (every literal replaced by
 `?`, command options on one **Options** line). These forms are reused in two places:

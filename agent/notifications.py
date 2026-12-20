@@ -344,6 +344,7 @@ def _validate(s: dict) -> None:
                              "for team-managed projects use JIRA_PARENT_KEY instead")
         if bad := [lb for lb in j["labels"] if re.search(r"\s", lb)]:
             raise ValueError(f"Jira labels cannot contain spaces: {bad}")
+        j["assignee_field_explicit"] = bool(j["assignee_field"])
         j["assignee_field"] = j["assignee_field"] or ("accountId" if j["deployment"] == "cloud" else "name")
         if j["assignee_field"] not in {"accountId", "name"}:
             raise ValueError("MONGODB_LOG_DIAG_JIRA_ASSIGNEE_FIELD must be accountId (Cloud) or name (Data Center)")
@@ -862,8 +863,8 @@ def jira_fields(item: dict, s: dict, log_date: str, links: dict) -> dict:
         fields = {"project": {"key": j["project_key"]}, **fields}
     if name := (j["priority_map"] or {}).get(item["priority"]):
         fields["priority"] = {"name": str(name)}
-    if j["assignee"]:
-        fields["assignee"] = {j["assignee_field"]: j["assignee"]}
+    if assignee := jira_assignee(j):
+        fields["assignee"] = assignee
     if j["components"]:
         fields["components"] = [{"name": c} for c in j["components"]]
     if j["parent_key"]:
@@ -873,6 +874,112 @@ def jira_fields(item: dict, s: dict, log_date: str, links: dict) -> dict:
     for key, value in j["extra_fields"].items():
         fields.setdefault(key, value)
     return fields
+
+
+# --------------------------------------------------------------------------- Jira assignee
+# Cloud accountId: legacy 24 hex, or "<number>:<uuid>" (e.g. 712020:1b2c...). Anything else in JIRA_ASSIGNEE
+# (the name Jira shows, an email) is looked up with the Jira user search API.
+_ACCOUNT_ID = re.compile(r"^(?:[0-9a-fA-F]{24}|\d+:[0-9a-fA-F-]{36})$")
+
+
+def assignee_needs_lookup(j: dict) -> bool:
+    """True when ``JIRA_ASSIGNEE`` is a display name / email to resolve (not an accountId / username)."""
+    value = j.get("assignee") or ""
+    if not value or j.get("assignee_field_explicit"):
+        return False  # JIRA_ASSIGNEE_FIELD set: the value is used as is (previous behaviour)
+    if j.get("deployment", "cloud") == "cloud":
+        return not _ACCOUNT_ID.match(value)
+    return bool(re.search(r"[\s@]", value))  # Data Center: a username has no space and no @
+
+
+def jira_assignee(j: dict) -> dict | None:
+    """``fields.assignee`` of the issues: the resolved user, or the configured id; None when unresolved."""
+    if not j.get("assignee"):
+        return None
+    if resolved := j.get("assignee_resolved"):
+        return {resolved["field"]: resolved["id"]}
+    if assignee_needs_lookup(j):
+        return None  # a display name is never sent as an id: Jira would reject the whole issue
+    return {j["assignee_field"]: j["assignee"]}
+
+
+def _pick_user(users: list, value: str, cloud: bool) -> tuple[dict | None, str]:
+    """Exact (case-insensitive) display name / email / username match among active users, else the only one."""
+    users = [u for u in users if isinstance(u, dict) and u.get("active", True)
+             and (u.get("accountId") if cloud else u.get("name"))
+             and u.get("accountType", "atlassian") in ("atlassian", None)]
+    want = value.strip().casefold()
+    exact = [u for u in users if want in {str(u.get(k) or "").strip().casefold()
+                                          for k in ("displayName", "emailAddress", "name")} - {""}]
+    if len(exact) == 1 or (len(exact) > 1 and len({u.get("accountId") or u.get("name") for u in exact}) == 1):
+        return exact[0], "exact"
+    if len(exact) > 1:
+        names = ", ".join(sorted({f"{u.get('displayName')} <{u.get('emailAddress') or u.get('name') or '?'}>"
+                                  for u in exact})[:5])
+        return None, f"{len(exact)} users named {value!r}: {names}; use the email or the accountId"
+    if len(users) == 1:
+        return users[0], "only match"
+    if users:
+        names = ", ".join(sorted({str(u.get("displayName")) for u in users})[:5])
+        return None, f"no exact match for {value!r} among {len(users)} users ({names}); use the exact name or email"
+    return None, f"no active Jira user matches {value!r}"
+
+
+_USER_CACHE: dict[tuple, dict] = {}
+
+
+def resolve_assignee(s: dict, secrets: dict, http=None, ledger: dict | None = None) -> dict:
+    """Resolve ``JIRA_ASSIGNEE`` given as the name shown in Jira (or an email) to the Cloud ``accountId`` /
+    Data Center username; sets ``s["jira"]["assignee_resolved"]``. Returns the ``assignee`` block of the
+    Jira result (``{"configured", "status", ...}``); never raises.
+
+    Order: process cache, ledger (``ledger.jira_users``, so ``json`` runs reuse a lookup of an earlier run),
+    then the user search API (needs the Jira credentials and ``JIRA_BASE_URL``). An unresolved name leaves the
+    issues unassigned (logged), it never blocks their creation."""
+    j = s["jira"]
+    value = j.get("assignee") or ""
+    if not assignee_needs_lookup(j):
+        return {"configured": value, "status": "id" if value else "none"}
+    key = (j.get("base_url") or "", j.get("deployment"), value.casefold())
+    field = "accountId" if j.get("deployment", "cloud") == "cloud" else "name"
+    users = ledger.setdefault("jira_users", {}) if ledger is not None else {}
+    cached = _USER_CACHE.get(key) or users.get(value.casefold())
+    if cached and cached.get("field") == field and cached.get("base_url", "") == (j.get("base_url") or ""):
+        j["assignee_resolved"] = cached
+        return {"configured": value, "status": "resolved", "display_name": cached.get("display_name"),
+                "source": "cache"}
+    has_creds = bool(secrets.get("jira_pat")) or bool(secrets.get("jira_email") and secrets.get("jira_api_token"))
+    if not (has_creds and (j.get("base_url") or "").startswith("https://")):
+        reason = ("JIRA_ASSIGNEE is a name: resolving it needs JIRA_BASE_URL and the Jira credentials of the "
+                  "notification secret (or a previous create run); issues are left unassigned")
+        logger.warning("Jira assignee not resolved assignee=%r reason=%s", value, reason)
+        return {"configured": value, "status": "unresolved", "reason": reason}
+    try:
+        found, how = JiraClient(s, secrets, http).find_user(value, j.get("project_key") or "")
+    except Exception as exc:  # noqa: BLE001 - assignee is optional
+        found, how = None, f"user search failed: {str(exc)[:200]}"
+    if not found:
+        logger.warning("Jira assignee not resolved assignee=%r reason=%s", value, how)
+        return {"configured": value, "status": "unresolved", "reason": how + "; issues are left unassigned"}
+    resolved = {"field": field, "id": found.get("accountId") if field == "accountId" else found.get("name"),
+                "display_name": str(found.get("displayName") or value), "base_url": j.get("base_url") or ""}
+    _USER_CACHE[key] = resolved
+    if ledger is not None:
+        users[value.casefold()] = resolved
+    j["assignee_resolved"] = resolved
+    logger.info("Jira assignee resolved assignee=%r display_name=%r field=%s match=%s", value,
+                resolved["display_name"], field, how)
+    return {"configured": value, "status": "resolved", "display_name": resolved["display_name"], "source": "jira"}
+
+
+def _preview_fields(fields: dict, j: dict) -> dict:
+    """Issue fields for the preview image: the assignee shown by name (first value read by the renderer)."""
+    resolved = j.get("assignee_resolved")
+    if not (resolved and fields.get("assignee")):
+        if j.get("assignee") and not fields.get("assignee"):
+            return {**fields, "assignee": {"displayName": f"{j['assignee']} (not resolved)"}}
+        return fields
+    return {**fields, "assignee": {"displayName": resolved["display_name"], **fields["assignee"]}}
 
 
 class JiraClient:
@@ -918,6 +1025,26 @@ class JiraClient:
             return {}
         return {i["key"]: i for i in self._search(f"key in ({', '.join(keys)})", len(keys))}
 
+    def find_user(self, value: str, project: str = "") -> tuple[dict | None, str]:
+        """User whose display name / email (Data Center: also username) is ``value``; ``(user, how)``.
+
+        Assignable users of the project first (only they can be assignees), then all users."""
+        api = "/rest/api/3" if self.cloud else "/rest/api/2"
+        term = {"query": value} if self.cloud else {"username": value}
+        paths = ([f"{api}/user/assignable/search?" + urllib.parse.urlencode({"project": project, **term,
+                                                                              "maxResults": 50})] if project else [])
+        paths.append(f"{api}/user/search?" + urllib.parse.urlencode({**term, "maxResults": 50}))
+        reason = f"no active Jira user matches {value!r}"
+        for path in paths:
+            status, body = self.http("GET", f"{self.base}{path}", self.headers, None, self.timeout)
+            if status != 200 or not isinstance(body, list):
+                reason = f"Jira user search failed status={status}"
+                continue
+            user, reason = _pick_user(body, value, self.cloud)
+            if user or "users named" in reason:
+                return user, reason
+        return None, reason
+
     def create(self, fields: dict) -> str:
         status, body = self.http("POST", f"{self.base}/rest/api/2/issue", self.headers, {"fields": fields}, self.timeout)
         if status not in (200, 201) or not isinstance(body, dict) or not body.get("key"):
@@ -961,6 +1088,8 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
            "existing": [], "ignored": [], "commented": [], "exported": [], "skipped": [], "errors": []}
     if mode == "off":
         return out
+    if j.get("assignee"):
+        out["assignee"] = resolve_assignee(s, secrets, http, ledger)
     if len(items) > j["max_issues"]:
         out["skipped"] += [{"fingerprint": i["fingerprint"], "reason": "max_issues"} for i in items[j["max_issues"]:]]
         items = items[:j["max_issues"]]
@@ -977,11 +1106,11 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
                 entry["last_seen"] = log_date
                 out["existing"].append({"fingerprint": item["fingerprint"], "key": entry.get("key"),
                                         "first_seen": entry.get("first_seen"), "source": "ledger"})
-                out.setdefault("_preview", []).append({"key": entry.get("key"), "fields": jira_fields(
-                    item, s, log_date, links), "status": "Open" if entry.get("key") else "Already exported"})
+                out.setdefault("_preview", []).append({"key": entry.get("key"), "fields": _preview_fields(jira_fields(
+                    item, s, log_date, links), j), "status": "Open" if entry.get("key") else "Already exported"})
                 continue
             updates.append({"fields": jira_fields(item, s, log_date, links)})
-            out.setdefault("_preview", []).append({"key": None, "fields": updates[-1]["fields"],
+            out.setdefault("_preview", []).append({"key": None, "fields": _preview_fields(updates[-1]["fields"], j),
                                                    "status": "Not created yet (import file)"})
             book[item["fingerprint"]] = {"key": None, "first_seen": log_date, "last_seen": log_date,
                                          "exported_at": today, "finding": item["finding"][:200]}
@@ -1016,7 +1145,8 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
                                         "source": "jira", "url": f"{j['base_url']}/browse/{found['key']}",
                                         "finding": item["finding"]})
                 out.setdefault("_preview", []).append({"key": found["key"], "status": found["status"] or "Open",
-                                                       "fields": jira_fields(item, s, log_date, links)})
+                                                       "fields": _preview_fields(jira_fields(item, s, log_date,
+                                                                                             links), j)})
                 if not found["done"]:
                     _still_present(client, item, entry, found, s, log_date, out)
                 continue
@@ -1026,7 +1156,7 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
         except Exception as exc:
             out["errors"].append({"fingerprint": fp, "error": str(exc)[:500]})
             continue
-        out.setdefault("_preview", []).append({"key": key, "fields": fields, "status": "To Do"})
+        out.setdefault("_preview", []).append({"key": key, "fields": _preview_fields(fields, j), "status": "To Do"})
         book[fp] = {"key": key, "first_seen": log_date, "last_seen": log_date, "created_at": today,
                     "status": "open", "finding": item["finding"][:200], "identity": item.get("identity", "")}
         out["created"].append({"fingerprint": fp, "key": key, "url": f"{j['base_url']}/browse/{key}",
@@ -1598,6 +1728,12 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
     s = settings(config)
     if secrets is None and ("create" == s["jira_mode"] or "send" == s["slack_mode"]):
         secrets = load_secrets(config, jira=s["jira_mode"] == "create", slack=s["slack_mode"] == "send")
+    if secrets is None and s["jira_mode"] == "json" and assignee_needs_lookup(s["jira"]) \
+            and _credential_source("jira") and s["jira"]["base_url"].startswith("https://"):
+        try:  # json mode sends nothing: the Jira credentials are read only to resolve JIRA_ASSIGNEE (a name)
+            secrets = load_secrets(config, jira=True, slack=False)
+        except Exception as exc:  # noqa: BLE001 - the export works without an assignee
+            logger.warning("Jira assignee lookup: notification secret unavailable error_type=%s", type(exc).__name__)
     secrets = secrets or {}
     _skip_without_credentials(s, secrets)
     # The channel of the Slack secret is read only in _deliver(), at POST time: copying it into the
