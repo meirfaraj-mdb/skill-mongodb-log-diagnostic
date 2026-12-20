@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 from agent import download_stage
 from agent.common import Layout
-from agent.providers import normalize_config, get_store
+from agent.providers import get_store
+from tests.config_support import make_config as normalize_config
 
 CFG = normalize_config({
     "atlas_public_key": "public", "atlas_private_key": "private",
@@ -29,6 +30,10 @@ class FakeS3:
         if key == self.fail_key:
             raise RuntimeError("AccessDenied: s3:PutObject")
         self.objects[(bucket, key)] = Path(filename).read_bytes()
+    def put_object(self, Bucket, Key, Body, **extra):  # streaming upload (< 8 MiB part)
+        if Key == self.fail_key:
+            raise RuntimeError("AccessDenied: s3:PutObject")
+        self.objects[(Bucket, Key)] = Body
 
 class FakeAtlasClient:
     def __init__(self): self.calls = []

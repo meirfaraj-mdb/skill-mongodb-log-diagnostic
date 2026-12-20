@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent.llm import AnthropicLLM
-from agent.providers import get_llm, normalize_config
+from agent.providers import get_llm
+from tests.config_support import make_config as normalize_config
 
 
 class FakeMessages:
@@ -28,7 +29,7 @@ def test_continuation_and_no_temperature():
     assert client.messages.calls[0] == {'model': 'claude-test', 'max_tokens': 100,
                                        'system': 'sys', 'messages': [{'role': 'user', 'content': 'payload'}]}
     assert client.messages.calls[1]['messages'][-1] == {
-        'role': 'user', 'content': 'Continue the report exactly where you stopped. Do not repeat content.'}
+        'role': 'user', 'content': 'Continue the report exactly where you stopped.\nDo not repeat content.'}
     assert all('temperature' not in call for call in client.messages.calls)
 
 

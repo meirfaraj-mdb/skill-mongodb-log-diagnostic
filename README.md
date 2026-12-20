@@ -62,6 +62,8 @@ Without the gateway, use the same deployment values and replace the last line wi
   sh ./redeploy_agent_no_gateway.sh
 ```
 
+`ENV_FILE` defaults to `$PWD/mongodb_log_diagnostic_deploy.env`. If that file is missing, both scripts recover the previous one before deploying: first from the environment variables of the deployed engine (`spec.deploymentSpec.env`), otherwise from the private copy saved after the last successful redeploy (`$ENV_BACKUP_DIR/<PROJECT>-<REGION>-<ENGINE_ID>.env`; default directory `~/.config/mongodb-log-diagnostic`, set `ENV_BACKUP_DIR=` to disable the copy). The recovered file is written with mode 600, only variable names are printed, and Secret Manager variables (`secretEnv`) are listed because an env file cannot hold them. An existing `ENV_FILE` is always used unchanged; with nothing to recover the deploy stops.
+
 Before deployment, confirm that the runtime identity can read only the required input objects/secrets and write only the intended report locations. The architecture guide is the source of truth for gateway settings and the complete deployment configuration.
 
 The repository also contains `deploy/gcp/deploy.sh` and `deploy/gcp/deploy-adk-agent-engine.sh`. The current Markdown does not clearly explain how those entry points relate to the top-level Agent Engine redeploy scripts. Treat them as separate deployment paths until their target and invocation are explicitly documented; do not combine their instructions by assumption.

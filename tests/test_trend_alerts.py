@@ -177,7 +177,7 @@ class ClusterSummaryTests(unittest.TestCase):
                 extra = "## New or sharply increasing issues\n\ninvented\n\n" if model_writes_section else ""
                 return "# Cluster\n\n## Executive summary\n\nNew COLLSCAN.\n\n" + extra + "## Priorities\n\n1. x\n"
             return "# Report\n"
-        manifest = self.rs.run({"prefix": "p", "cluster_name": "c", "jira_mode": "off", "slack_mode": "off"}, DAY, store=store,
+        manifest = self.rs.run({"prefix": "p", "cluster_name": "c", "jira_mode": "off", "slack_mode": "off", "cluster_summary_links": False}, DAY, store=store,
                                llm=types.SimpleNamespace(generate=generate))
         return manifest, store, seen
 
@@ -200,7 +200,10 @@ class ClusterSummaryTests(unittest.TestCase):
         md = store.items[self.L.cluster_report(DAY, "cluster-summary.md")]
         self.assertNotIn(ta.SECTION_HEADING, md)
         self.assertNotIn("trend_alerts", seen["user"])
-        self.assertEqual(seen["system"], self.rs.CLUSTER_PROMPT)
+        # No trend instructions. Priority-rule text may follow CLUSTER_PROMPT depending on the rules loaded
+        # (order-dependent when other modules imported the real agent package first).
+        self.assertTrue(seen["system"].startswith(self.rs.CLUSTER_PROMPT))
+        self.assertNotIn(self.rs.TREND_INSTRUCTIONS.split("{", 1)[0], seen["system"])
 
 
 if __name__ == "__main__":

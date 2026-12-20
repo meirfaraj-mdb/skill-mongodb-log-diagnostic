@@ -88,11 +88,13 @@ def main():
         namespace={'__file__':str(old_tests)}
         exec(compile(setup,str(old_tests),'exec'),namespace)
         stage=namespace['m']; Store=namespace['Store']
-        data={'a.part-1.gz':gzip.compress(b'partial'), 'a.part-2':b'record\n'}
+        # download_inputs (one local copy per original file) was replaced by streaming: the pieces of a
+        # split file are decompressed and concatenated in order, nothing inserted between them.
+        data={'a.part-1.gz':gzip.compress(b'partial '), 'a.part-2':b'record\n'}
         with tempfile.TemporaryDirectory() as tmp:
-            manifest=stage.download_inputs(Store(data),list(data),Path(tmp))
-            paths=[Path(p) for p in json.loads(manifest.read_text())]
-            self.assertEqual([p.read_bytes() for p in paths],list(data.values()))
-            self.assertFalse((Path(tmp)/'node-input.gz').exists())
+            blocks=b''.join(stage.iter_input_blocks(Store(data),list(data),Path(tmp)))
+            self.assertEqual(blocks,b'partial record\n')
+            target=stage.assemble_input(Store(data),list(data),Path(tmp))
+            self.assertEqual(gzip.decompress(target.read_bytes()),b'partial record\n')
 
 if __name__ == '__main__': unittest.main()

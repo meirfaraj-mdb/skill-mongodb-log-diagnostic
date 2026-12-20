@@ -8,15 +8,20 @@ set -eu
 : "${ENGINE_ID:?Set ENGINE_ID to the gateway-bound engine}"
 : "${GATEWAY:?Set GATEWAY to the bound egress gateway name}"
 : "${DISPLAY_NAME:?Set DISPLAY_NAME}"
-: "${ENV_FILE:?Set ENV_FILE to the non-secret runtime env file}"
+: "${ENV_FILE:=$PWD/mongodb_log_diagnostic_deploy.env}"
+# Copy of the env file saved after each successful redeploy (outside the repository). When ENV_FILE is
+# missing it is recreated from the deployed engine's variables, else from this copy.
+# ENV_BACKUP_DIR= (empty) disables the copy.
+: "${ENV_BACKUP_DIR=${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/mongodb-log-diagnostic}"
+ENV_BACKUP=${ENV_BACKUP_DIR:+$ENV_BACKUP_DIR/${PROJECT}-${REGION}-${ENGINE_ID}.env}
 : "${AGENT_DIR:=google_adk_agent}"
 : "${ADK_BIN:=adk}"
 for tool in "$ADK_BIN" python3 gcloud curl; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing command: $tool" >&2; exit 1; }
 done
-[ -f "$ENV_FILE" ] && [ -f "$AGENT_DIR/agent.py" ] \
-  && [ -f "$AGENT_DIR/requirements.txt" ] && [ -d agent ] && [ -d skills ] || {
-  echo 'Run from repository root with env file, ADK package (agent.py, requirements.txt), agent/, and skills/.' >&2
+[ -f "$AGENT_DIR/agent.py" ] && [ -f "$AGENT_DIR/requirements.txt" ] && [ -d agent ] && [ -d skills ] \
+  && [ -f scripts/recover_deploy_env.py ] || {
+  echo 'Run from repository root with ADK package (agent.py, requirements.txt), agent/, skills/ and scripts/.' >&2
   exit 1
 }
 # google-cloud-aiplatform 2.x broke the gateway engine (the run stopped after "Trend alerts" and the
@@ -47,6 +52,11 @@ with open(sys.argv[1]) as f:
 if not engine.get('spec', {}).get('deploymentSpec', {}).get('agentGatewayConfig'):
     raise SystemExit('Target engine has no gateway binding. Use redeploy_agent_no_gateway.sh for this engine ID.')
 CHECK_ENGINE
+
+# Missing ENV_FILE: recover the previous one (deployed engine variables, else the last saved copy).
+if [ ! -f "$ENV_FILE" ]; then
+  python3 scripts/recover_deploy_env.py "$TMP_ROOT/engine.json" "$ENV_FILE" "$ENV_BACKUP" || exit 1
+fi
 
 # One source package for ADK 1.x; staging avoids the agent.py/agent-directory collision and bundles
 # the shared pipeline (agent/) and skills/ that the tools import at run time.
@@ -107,4 +117,10 @@ STAGE_SOURCE
   "--env_file=$ENV_FILE" \
   "--requirements_file=$STAGED_AGENT/requirements.txt" \
   "$STAGED_AGENT"
+# Keep a private copy of the env file used, for the next redeploy if ENV_FILE goes missing.
+if [ -n "$ENV_BACKUP_DIR" ] && (umask 077 && mkdir -p "$ENV_BACKUP_DIR" && cp "$ENV_FILE" "$ENV_BACKUP"); then
+  echo "Saved a copy of the env file: $ENV_BACKUP"
+else
+  echo "Warning: could not save a copy of the env file to $ENV_BACKUP_DIR" >&2
+fi
 echo 'Redeployed the gateway engine. Invoke a minimal session and inspect runtime logs.'
