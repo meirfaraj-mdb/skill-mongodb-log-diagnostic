@@ -84,6 +84,8 @@ _ENV_FIELDS.update({
     "resource_investigation_enabled": "RESOURCE_INVESTIGATION_ENABLED",
     "resource_thresholds": "RESOURCE_THRESHOLDS",
     "concurrency_findings_enabled": "CONCURRENCY_FINDINGS_ENABLED",
+    "observability_analysis_enabled": "OBSERVABILITY_ANALYSIS_ENABLED",
+    "observability_history_days": "OBSERVABILITY_HISTORY_DAYS",
     "concurrency_graphs_enabled": "CONCURRENCY_GRAPHS_ENABLED",
     "concurrency_thresholds": "CONCURRENCY_THRESHOLDS",
     "advisor_appendix_enabled": "ADVISOR_APPENDIX_ENABLED",
@@ -123,7 +125,7 @@ _ENV_FIELDS.update({
 _BOOL_FIELDS = {"cluster_summary", "observability_enabled", "index_stats_enabled", "profiler_enabled",
                 "metrics_graphs_enabled", "resource_investigation_enabled", "advisor_appendix_enabled",
                 "trend_graphs_enabled", "index_review_enabled",
-                "concurrency_findings_enabled", "concurrency_graphs_enabled",
+                "concurrency_findings_enabled", "concurrency_graphs_enabled", "observability_analysis_enabled",
                 "query_stats_skip_existing", "metrics_skip_existing", "report_skip_existing", "query_shape_split_to_nodes", "notify_after_report",
                 "cluster_summary_links", "cluster_summary_require_exec_summary", "notify_preview_images", "pdf_export",
                 "jira_comment_on_existing", "anthropic_stream", "vertex_stream",
@@ -137,7 +139,8 @@ _INT_FIELDS = {"http_timeout_seconds", "max_retries", "slow_ms", "expected_node_
                "llm_batch_poll_seconds", "llm_batch_timeout_seconds",
                "local_llm_num_ctx", "local_llm_timeout_seconds", "local_llm_gpu_layers", "local_llm_threads"}
 _INT_FIELDS.update({"mongodb_timeout_ms", "mongodb_max_time_ms", "observability_max_rows",
-                    "index_stats_max_collections", "index_review_lookback_days", "query_shape_window_hours", "query_stats_max_summaries",
+                    "index_stats_max_collections", "index_review_lookback_days", "observability_history_days",
+                    "query_shape_window_hours", "query_stats_max_summaries",
                     "observability_api_max_pages", "trend_increase_pct", "trend_min_abs_increase",
                     "trend_ratio_threshold", "jira_max_issues", "jira_comment_every_days", "slack_repeat_after_days",
                     "slack_max_findings"})

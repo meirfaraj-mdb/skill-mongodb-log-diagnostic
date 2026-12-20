@@ -340,6 +340,8 @@ While a stage tool runs, ADK yields no event, so the `stream_query` response car
 | `MONGODB_LOG_DIAG_ADVISOR_APPENDIX_ENABLED` | Add the Performance Advisor appendix (APPENDIX 2) when the node has advisor data | `true` |
 | `MONGODB_LOG_DIAG_INDEX_REVIEW_ENABLED` | Supply the `index_review` document (existing indexes, usage, ESR candidate, replaceable indexes, read preference) for slow-query fixes | `true` |
 | `MONGODB_LOG_DIAG_INDEX_REVIEW_LOOKBACK_DAYS` | Days back to look for the node's index definitions / `$indexStats` when the log day has none | `7` |
+| `MONGODB_LOG_DIAG_OBSERVABILITY_ANALYSIS_ENABLED` | Node report: supply the `observability_analysis` document to the model and append the deterministic "Observability evidence and coverage", "Index analysis", "Top 10 workload queries by total execution time" and "Collection storage status and growth" sections (only when the node has index stats, advisor, query stats or collection stats; tables capped at 50 rows; model-written copies of these sections are replaced) | `true` |
+| `MONGODB_LOG_DIAG_OBSERVABILITY_HISTORY_DAYS` | Previous days of the node's observability files read (by exact key) for the ~24h deltas of index usage, query counters and storage growth | `2` |
 | `MONGODB_LOG_DIAG_TREND_GRAPHS_ENABLED` | Add the hourly trends appendix (APPENDIX 4, `skills/log-trend-graphs`): CPU and disk read/write of slow operations per trend bucket with the top 3 query hashes (extract parser >= 1.10), and connections created/closed per bucket with the peak open count (parser >= 1.11) | `true` |
 | `MONGODB_LOG_DIAG_TREND_INCREASE_PCT` | Cluster-summary trend section: flag a problem at or above this increase vs n-1 or n-8 | `200` |
 | `MONGODB_LOG_DIAG_TREND_MIN_ABS_INCREASE` | Trend section: minimum extra occurrences for an increase (new items are always listed) | `5` |
@@ -381,5 +383,5 @@ While a stage tool runs, ADK yields no event, so the `stream_query` response car
 
 ### 14.10 Current limitations
 
-* The optional observability settings (for example `observability_enabled`, `index_stats_enabled`, `query_shape_source`) are not yet read from environment variables. Setting `MONGODB_LOG_DIAG_OBSERVABILITY_*` has no effect until the config loader is extended.
+* The observability settings (for example `observability_enabled`, `index_stats_enabled`, `query_shape_source`) are read from `MONGODB_LOG_DIAG_*` environment variables (`agent/providers.py`).
 * `atlas_api` mode retrieves logs from Atlas. Ops Manager retrieval and direct per-node index, collection, and query statistics are not configured through these settings.
