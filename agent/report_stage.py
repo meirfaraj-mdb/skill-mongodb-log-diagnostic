@@ -92,6 +92,8 @@ def build_system_prompt(rules: dict | None = None) -> str:
         "=== references/analysis-prompt.offline-cve-overlay.md ===\n" + _read_skill_text("references/analysis-prompt.offline-cve-overlay.md"),
         *_optional_skill_texts("references/resource-investigation-rules.md"),
         *_query_optimizer_texts(),
+        # Node-report section order and titles (overrides the numbering of analysis-prompt.md).
+        *_optional_skill_texts("references/node-report-structure.md"),
         # Last block: overrides the generic "Prioritize P0, P1, and P2 findings" of analysis-prompt.md.
         priority_rules.render_prompt(rules),
     ])
@@ -723,6 +725,10 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
     metrics_payload, diffs, diff_doc = ctx["metrics_payload"], ctx["diffs"], ctx["diff_doc"]
     current_file, max_chars, baselines = ctx["current_file"], ctx["max_chars"], ctx["baselines"]
     report_md, rule_result = priority_rules.apply(report_md, decisions, rules)
+    # Section numbers are added back by report_order.apply at the end: the section checks below
+    # (SECTION_RE, CONTENTION_SECTION_RE) expect un-numbered titles.
+    from . import report_order
+    report_md = report_order.strip_numbers(report_md)
     if rule_result["removed"]:
         logger.info("Priority rules removed %d finding/action line(s) node=%s", rule_result["removed"], host_dir)
     for fix in rule_result["corrected"]:
@@ -785,6 +791,11 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
         logger.warning("Removed %d CVE ID(s) not in the offline matches node=%s: %s",
                        len(removed_cves), host_dir, ", ".join(removed_cves))
     report_md = browser_links(report_md)  # gs:// links do not open: https://storage.cloud.google.com/
+    steps.mark("report_order")
+    report_md, order_info = report_order.apply(report_md, findings, config)
+    logger.info("Node report sections ordered node=%s moved=%s dropped=%s write_conflicts=%s query_hash_rows=%d",
+                host_dir, order_info["moved"], order_info["dropped"], order_info["write_conflicts_total"],
+                order_info["query_hash_rows"])
     steps.mark("upload", chars=len(report_md))
     uploads = {"report": store.put_text(layout.report(log_date, host_dir, log_name, "report.md"),
                                         report_md, "text/markdown; charset=utf-8")}
