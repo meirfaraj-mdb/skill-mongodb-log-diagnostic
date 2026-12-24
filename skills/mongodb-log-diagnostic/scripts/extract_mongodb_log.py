@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+import gc
 import gzip
 import hashlib
 import io
@@ -20,10 +21,10 @@ from typing import Any, Iterable
 try:
     from ftdc_decoder import decode_ftdc_bytes, emit_source_debug
     from driver_compatibility import DriverCompatibilityAccumulator, extract_driver_compatibility
-    from query_shape_constants import mark_group_literals, track_group_literals, with_literals
+    from query_shape_constants import mark_group_literals, track_literals
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from query_shape_constants import mark_group_literals, track_group_literals, with_literals
+    from query_shape_constants import mark_group_literals, track_literals
     from ftdc_decoder import decode_ftdc_bytes, emit_source_debug
     from driver_compatibility import DriverCompatibilityAccumulator, extract_driver_compatibility
 
@@ -59,13 +60,43 @@ JSON_BACKEND, _FAST_LOADS = _select_fast_loads()
 _FAST_UNSAFE = re.compile(r"\\[uU][dD][89a-fA-F]|\d{19}|NaN|Infinity|[\x00-\x1f]|[eE][+-]?\d{3}")
 
 
+# _FAST_UNSAFE costs as much as json.loads itself and rejects every line with a 19-digit integer, such as the
+# $clusterTime signature keyId of nearly all commands. Numbers matter only outside strings, where they follow
+# ":", ",", "[" or a space; a 19-digit non-negative integer always fits 64 bits unsigned.
+# One pattern per leading character: a fixed first character makes the search several times faster.
+_NUMBER_COLON, _NUMBER_COMMA, _NUMBER_BRACKET, _NUMBER_SPACE = (
+    re.compile(lead + r"(?![0-9]{19}[,}\] ])-?[0-9](?:[0-9.]{18}|[0-9.]*[eE][+-]?[0-9]{3})").search
+    for lead in (":", ",", r"\[", " "))
+
+
+def _decodes_uint64(loads: Any) -> bool:
+    try:
+        value = loads("[7654512125343170566,9999999999999999999]")
+    except Exception:
+        return False
+    return value == [7654512125343170566, 9999999999999999999] and all(type(item) is int for item in value)
+
+
+_FAST_UINT64 = _FAST_LOADS is not None and _decodes_uint64(_FAST_LOADS)
+
+
+def _fast_safe(text: str) -> bool:
+    """True when a fast decoder must agree with json.loads (see :data:`_FAST_UNSAFE`)."""
+    if _FAST_UINT64 and text.isprintable() and "\\ud" not in text and "\\uD" not in text and "NaN" not in text \
+            and "Infinity" not in text and not (_NUMBER_COLON(text) or _NUMBER_COMMA(text) or _NUMBER_BRACKET(text) or _NUMBER_SPACE(text)):
+        return True
+    return not _FAST_UNSAFE.search(text)
+
+
 def _loads_line(text: str) -> Any:
-    if _FAST_LOADS is not None and not _FAST_UNSAFE.search(text):
+    if _FAST_LOADS is not None and _fast_safe(text):
         try:
             return _FAST_LOADS(text)
         except Exception:  # decoder-specific error type; the stdlib decides the final outcome
             pass
     return json.loads(text)
+
+
 LEGACY_RE = re.compile(
     r"^(?P<ts>\S+)\s+(?P<sev>[DIWFE])\s+(?P<component>\S+)(?:\s+(?P<id>\d+))?\s+(?:\[(?P<ctx>[^\]]+)\])?\s*(?P<msg>.*)$"
 )
@@ -539,23 +570,42 @@ def query_shape(value: Any, depth: int = 0, keep_options: bool = False) -> Any:
     return "?"
 
 
+def _command_source(attr: dict[str, Any]) -> dict[str, Any] | None:
+    """The command document a record's query shape describes: the originating command of a getMore, else the command."""
+    origin, command = attr.get("originatingCommand"), attr.get("command")
+    source = origin if isinstance(origin, dict) else command
+    return source if isinstance(source, dict) else None
+
+
 def _command_shape(attr: dict[str, Any]) -> dict[str, Any] | None:
     """Shape of the originating command (getMore) or the command, with option values kept.
 
     For a getMore, the getMore's own cursor options (``batchSize``, ``maxTimeMS``) are added under
     ``getMoreOptions`` because the originating find/aggregate carries the first-batch settings only.
     """
-    origin, command = attr.get("originatingCommand"), attr.get("command")
-    source = origin if isinstance(origin, dict) else command
-    if not isinstance(source, dict):
+    source, command = _command_source(attr), attr.get("command")
+    if source is None:
         return None
-    # 1.13: the shape remembers digests of its literals so constant values can be marked ?(S) per group.
-    shaped = with_literals(query_shape(source, keep_options=True), source, OPTION_VALUE_KEYS, SENSITIVE_QUERY_KEYS)
-    if source is origin and isinstance(command, dict) and "getMore" in command:
+    shaped = query_shape(source, keep_options=True)
+    if source is not command and isinstance(command, dict) and "getMore" in command:
         extra = {k: _option_value(command[k]) for k in ("batchSize", "maxTimeMS", "maxAwaitTimeMS") if k in command}
         if extra:
             shaped["getMoreOptions"] = extra
     return shaped
+
+
+def _event_source(event: dict[str, Any]) -> dict[str, Any] | None:
+    obj = event.get("_driver_obj")
+    attr = obj.get("attr") if obj is not None else None
+    return _command_source(attr) if isinstance(attr, dict) else None
+
+
+def event_shape(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The record's query shape, built on first use: most records of a slow group never need it."""
+    if "query_shape" not in event:
+        source = _event_source(event)
+        event["query_shape"] = None if source is None else _command_shape(event["_driver_obj"]["attr"])
+    return event["query_shape"]
 
 
 _READ_COMMANDS = frozenset({"find", "aggregate", "count", "distinct", "getmore", "mapreduce", "geonear"})
@@ -768,7 +818,7 @@ def sample_log(event: dict[str, Any]) -> dict[str, Any]:
         "query_hash": event.get("query_hash"),
         "plan_summary": event.get("plan_summary"),
         "app_name": event.get("app_name"),
-        "query_shape": event.get("query_shape"),
+        "query_shape": event_shape(event),
         "duration_ms": event.get("duration_ms"),
         "keys_examined": event.get("keys_examined"),
         "docs_examined": event.get("docs_examined"),
@@ -784,7 +834,9 @@ def parse_line(line: str) -> tuple[dict[str, Any] | None, str | None]:
         obj = _loads_line(text)
         if not isinstance(obj, dict):
             return None, "non_object_json"
-        return _full_event(obj, text), None
+        event = _full_event(obj, text)
+        event_shape(event)
+        return {**_EVENT_DEFAULTS, **event}, None
     except json.JSONDecodeError:
         return _legacy_event(text)
 
@@ -876,99 +928,100 @@ def _write_filter(attr: dict[str, Any], command: dict[str, Any]) -> tuple[str | 
     return None, None
 
 
+# attr fields copied to the event when they hold a scalar.
+_ATTR_FIELDS = {
+    "durationMillis": "duration_ms", "workingMillis": "working_millis", "cpuNanos": "cpu_nanos",
+    "waitForWriteConcernDurationMillis": "wait_for_write_concern_duration_millis", "reslen": "reslen", "numYields": "num_yields",
+    "totalOplogSlotDurationMicros": "total_oplog_slot_duration_micros", "ninserted": "ninserted", "keysInserted": "keys_inserted",
+    "nMatched": "n_matched", "nModified": "n_modified", "nUpserted": "n_upserted", "keysDeleted": "keys_deleted", "ordered": "ordered",
+    "keysExamined": "keys_examined", "docsExamined": "docs_examined", "nreturned": "n_returned", "nBatches": "n_batches",
+    "cursorid": "cursor_id", "planCacheShapeHash": "plan_cache_shape_hash", "planCacheKey": "plan_cache_key",
+    "queryFramework": "query_framework", "planSummary": "plan_summary", "appName": "app_name", "type": "op_type",
+    "connectionCount": "connection_count",  # 1.11
+    # 1.6 concurrency evidence
+    "writeConflicts": "write_conflicts", "temporarilyUnavailableErrors": "temporarily_unavailable_errors",
+    "prepareReadConflicts": "prepare_read_conflicts", "prepareConflictDurationMillis": "prepare_conflict_duration_millis",
+}
+# What parse_line() reports for a field the record does not have. Inside the extractor such keys are simply absent.
+_EVENT_DEFAULTS = {
+    **dict.fromkeys(_ATTR_FIELDS.values()), "duration_millis": None, "storage": None, "query_hash": None, "has_sort_stage": False,
+    "queue_time_us": None, "lock_wait_micros": None, "lock_wait_count": None, "flow_control_micros": None, "flow_control_wait_count": None,
+    "write_kind": None, "write_target": None, "termination_cause": None, "abort_cause": None, "was_prepared": None,
+    "time_active_micros": None, "time_inactive_micros": None, "query_shape": None, "repl_transition": None, "is_change_stream": False,
+    "error_code": None, "error_code_name": None, "index_name": None, "index_names": [],
+}
+
+
 def _full_event(obj: dict[str, Any], text: str, msg: str | None = None, info: tuple | None = None,
                 timestamp: tuple[str | None, bool] | None = None) -> dict[str, Any]:
-    """Every field of one structured record (used for error, slow and other non-routine lines)."""
-    if True:
-        attr = obj.get("attr") if isinstance(obj.get("attr"), dict) else {}
-        if msg is None: msg = str(obj.get("msg") or obj.get("message") or "")
-        if info is None: info = _message_info(msg)
-        if timestamp is None: timestamp = parse_time_checked(obj.get("t"))
-        inferred = info[1]
-        command = attr.get("command") if isinstance(attr.get("command"), dict) else {}
-        command_names = [str(key) for key in command if str(key) not in {"$db", "lsid", "$clusterTime"}]
-        index_entries = command.get("indexes") if isinstance(command.get("indexes"), list) else []
-        nested_error = attr.get("error") if isinstance(attr.get("error"), dict) else {}
-        lock_micros, lock_waits = _wait_totals(attr.get("locks"))
-        flow = attr.get("flowControl") if isinstance(attr.get("flowControl"), dict) else {}
-        write_kind, write_filter = _write_filter(attr, command)
-        txn = "terminationCause" in attr
-        event = {
-            "timestamp": timestamp[0],
-            "_ts_ok": timestamp[1],
-            "severity": normalize_severity(obj.get("s")),
-            "component": scalar(obj.get("c")),
-            "event_id": scalar(obj.get("id")),
-            "context": scalar(obj.get("ctx")),
-            "message": msg,
-            "fingerprint": info[0],
-            "namespace": scalar(attr.get("ns")) or inferred.get("namespace"),
-            "duration_ms": scalar(attr.get("durationMillis")),
-            "working_millis": scalar(attr.get("workingMillis")),
-            "duration_millis": scalar(attr.get("durationMillis")),
-            "cpu_nanos": scalar(attr.get("cpuNanos")),
-            "storage": attr.get("storage") if isinstance(attr.get("storage"), dict) and attr.get("storage") else None,
-            "wait_for_write_concern_duration_millis": scalar(attr.get("waitForWriteConcernDurationMillis")),
-            "reslen": scalar(attr.get("reslen")),
-            "num_yields": scalar(attr.get("numYields")),
-            "total_oplog_slot_duration_micros": scalar(attr.get("totalOplogSlotDurationMicros")),
-            "ninserted": scalar(attr.get("ninserted")),
-            "keys_inserted": scalar(attr.get("keysInserted")),
-            "n_matched": scalar(attr.get("nMatched")),
-            "n_modified": scalar(attr.get("nModified")),
-            "n_upserted": scalar(attr.get("nUpserted")),
-            "keys_deleted": scalar(attr.get("keysDeleted")),
-            "ordered": scalar(attr.get("ordered")),
-            "keys_examined": scalar(attr.get("keysExamined")),
-            "docs_examined": scalar(attr.get("docsExamined")),
-            "n_returned": scalar(attr.get("nreturned")),
-            "n_batches": scalar(attr.get("nBatches")),
-            "cursor_id": scalar(attr.get("cursorid")),
-            "plan_cache_shape_hash": scalar(attr.get("planCacheShapeHash")),
-            "plan_cache_key": scalar(attr.get("planCacheKey")),
-            "query_framework": scalar(attr.get("queryFramework")),
-            "plan_summary": scalar(attr.get("planSummary")),
-            "query_hash": scalar(attr.get("queryHash") or attr.get("queryShapeHash")),
-            "has_sort_stage": bool(attr.get("hasSortStage", False)),
-            "queue_time_us": scalar(attr.get("queues", {}).get("execution", {}).get("totalTimeQueuedMicros")) if isinstance(attr.get("queues"), dict) else None,
-            "app_name": scalar(attr.get("appName")),
-            "connection_count": scalar(attr.get("connectionCount")) if "connectionCount" in attr else None,  # 1.11
-            # 1.6 concurrency evidence (write conflicts, transaction outcome, lock/flow-control waits, write target).
-            "write_conflicts": scalar(attr["writeConflicts"]) if "writeConflicts" in attr else None,
-            "temporarily_unavailable_errors": scalar(attr["temporarilyUnavailableErrors"]) if "temporarilyUnavailableErrors" in attr else None,
-            "prepare_read_conflicts": scalar(attr["prepareReadConflicts"]) if "prepareReadConflicts" in attr else None,
-            "prepare_conflict_duration_millis": scalar(attr["prepareConflictDurationMillis"]) if "prepareConflictDurationMillis" in attr else None,
-            "lock_wait_micros": lock_micros,
-            "lock_wait_count": lock_waits,
-            "flow_control_micros": scalar(flow.get("timeAcquiringMicros")) if flow else None,
-            "flow_control_wait_count": scalar(flow.get("acquireWaitCount")) if flow else None,
-            "op_type": scalar(attr.get("type")),
-            "write_kind": write_kind,
-            "write_target": write_target(attr.get("ns"), write_filter) if write_kind else None,
-            "termination_cause": scalar(attr.get("terminationCause")) if txn else None,
-            "abort_cause": scalar(attr.get("abortCause")) if txn else None,
-            "was_prepared": attr.get("wasPrepared") if txn and isinstance(attr.get("wasPrepared"), bool) else None,
-            "time_active_micros": scalar(attr.get("timeActiveMicros")) if txn else None,
-            "time_inactive_micros": scalar(attr.get("timeInactiveMicros")) if txn else None,
-            "query_shape": _command_shape(attr),
-            "read_preference": read_preference(attr),  # 1.12
-            "repl_transition": repl_transition(obj, attr, msg),  # 1.12
-            # Raw-text pre-check: the key can only be present if "$changeStream" (or an escape) is in the line.
-            "is_change_stream": ("$changeStream" in text or "\\u" in text) and (_contains_change_stream(attr.get("command")) or _contains_change_stream(attr.get("originatingCommand"))),
-            "operation_name": scalar(attr.get("commandName") or attr.get("operation") or attr.get("op")) or (
-                # 1.7: a WRITE-component update/remove record logs the statement ({q, u, multi, ...}), not the
-                # command; its first key is a statement field, so use the record type instead of "q".
-                scalar(attr.get("type")) if command_names and command_names[0] in _STATEMENT_KEYS and attr.get("type")
-                else command_names[0] if command_names else inferred.get("operation_name")),
-            "error_code": scalar(attr.get("code")) or scalar(nested_error.get("code")) or scalar(attr.get("errCode")) or inferred.get("error_code"),
-            "error_code_name": scalar(attr.get("codeName")) or scalar(nested_error.get("codeName")) or scalar(attr.get("errName")) or inferred.get("error_code_name"),
-            "index_name": scalar(attr.get("indexName")) or inferred.get("index_name"),
-            "index_names": [str(item.get("name")) for item in index_entries if isinstance(item, dict) and item.get("name")][:20],
-            "duplicate_key_fields": list(inferred.get("duplicate_key_fields", [])),
-            "raw_line": text,
-            "_driver_obj": obj,
-        }
-        return event
+    """Every field of one structured record (used for error, slow and other non-routine lines).
+
+    Fields the record does not have are left out; ``query_shape`` is built by :func:`event_shape` on demand."""
+    attr = obj.get("attr")
+    if not isinstance(attr, dict): attr = {}
+    get = attr.get
+    if msg is None: msg = str(obj.get("msg") or obj.get("message") or "")
+    if info is None: info = _message_info(msg)
+    if timestamp is None: timestamp = parse_time_checked(obj.get("t"))
+    inferred = info[1]
+    event = {
+        "timestamp": timestamp[0], "_ts_ok": timestamp[1], "severity": normalize_severity(obj.get("s")), "component": scalar(obj.get("c")),
+        "event_id": scalar(obj.get("id")), "context": scalar(obj.get("ctx")), "message": msg, "fingerprint": info[0],
+        "namespace": scalar(get("ns")) or inferred.get("namespace"), "duplicate_key_fields": list(inferred.get("duplicate_key_fields", ())),
+        "raw_line": text, "_driver_obj": obj,
+    }
+    field = _ATTR_FIELDS.get
+    for key, value in attr.items():
+        name = field(key)
+        if name is not None and value is not None and value.__class__ is not dict and value.__class__ is not list:
+            event[name] = value
+    if "duration_ms" in event: event["duration_millis"] = event["duration_ms"]
+    storage = get("storage")
+    if storage and isinstance(storage, dict): event["storage"] = storage
+    query_hash = scalar(get("queryHash") or get("queryShapeHash"))
+    if query_hash is not None: event["query_hash"] = query_hash
+    if get("hasSortStage"): event["has_sort_stage"] = True
+    queues = get("queues")
+    if isinstance(queues, dict):
+        queued = scalar(queues.get("execution", {}).get("totalTimeQueuedMicros"))
+        if queued is not None: event["queue_time_us"] = queued
+    # 1.6 concurrency evidence (transaction outcome, lock/flow-control waits, write target).
+    lock_micros, lock_waits = _wait_totals(get("locks"))
+    if lock_micros is not None: event["lock_wait_micros"], event["lock_wait_count"] = lock_micros, lock_waits
+    flow = get("flowControl")
+    if flow and isinstance(flow, dict):
+        event["flow_control_micros"], event["flow_control_wait_count"] = scalar(flow.get("timeAcquiringMicros")), scalar(flow.get("acquireWaitCount"))
+    command = get("command")
+    if not isinstance(command, dict): command = {}
+    write_kind, write_filter = _write_filter(attr, command)
+    if write_kind: event["write_kind"], event["write_target"] = write_kind, write_target(get("ns"), write_filter)
+    if "terminationCause" in attr:
+        event.update(termination_cause=scalar(get("terminationCause")), abort_cause=scalar(get("abortCause")),
+                     was_prepared=get("wasPrepared") if isinstance(get("wasPrepared"), bool) else None,
+                     time_active_micros=scalar(get("timeActiveMicros")), time_inactive_micros=scalar(get("timeInactiveMicros")))
+    event["read_preference"] = read_preference(attr)  # 1.12
+    transition = repl_transition(obj, attr, msg)  # 1.12
+    if transition: event["repl_transition"] = transition
+    # Raw-text pre-check: the key can only be present if "$changeStream" (or an escape) is in the line.
+    if ("$changeStream" in text or "\\u" in text) and (_contains_change_stream(get("command")) or _contains_change_stream(get("originatingCommand"))):
+        event["is_change_stream"] = True
+    operation = scalar(get("commandName") or get("operation") or get("op"))
+    if not operation:
+        first = next((key for key in command if key not in _NOT_COMMAND_KEYS), None)
+        # 1.7: a WRITE-component update/remove record logs the statement ({q, u, multi, ...}), not the
+        # command; its first key is a statement field, so use the record type instead of "q".
+        operation = scalar(get("type")) if first in _STATEMENT_KEYS and get("type") else first if first is not None else inferred.get("operation_name")
+    event["operation_name"] = operation
+    nested_error = get("error")
+    if not isinstance(nested_error, dict): nested_error = {}
+    for name, value in (("error_code", scalar(get("code")) or scalar(nested_error.get("code")) or scalar(get("errCode")) or inferred.get("error_code")),
+                        ("error_code_name", scalar(get("codeName")) or scalar(nested_error.get("codeName")) or scalar(get("errName")) or inferred.get("error_code_name")),
+                        ("index_name", scalar(get("indexName")) or inferred.get("index_name"))):
+        if value is not None: event[name] = value
+    indexes = command.get("indexes")
+    if indexes and isinstance(indexes, list):
+        event["index_names"] = [str(item.get("name")) for item in indexes if isinstance(item, dict) and item.get("name")][:20]
+    return event
 
 
 def _legacy_event(text: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -1145,8 +1198,21 @@ def _conflict_error_name(event: dict[str, Any]) -> str | None:
     return None
 
 
+# Keys derived from "YYYY-MM-DDTHH:MM" are the same for every record of a minute.
+_MINUTE_KEYS: dict[str, tuple[str, str]] = {}
+_BUCKET_KEYS: dict[tuple[str, int], str] = {}
+
+
 def _minute_key(event: dict[str, Any]) -> tuple[str, str] | None:
-    compact = _compact_event(event)
+    timestamp = event.get("timestamp")
+    if timestamp and event.get("_ts_ok") and timestamp[:4] >= "1000":
+        prefix = timestamp[:16]
+        key = _MINUTE_KEYS.get(prefix)
+        if key is None:
+            if len(_MINUTE_KEYS) >= _CACHE_LIMIT: _MINUTE_KEYS.clear()
+            key = _MINUTE_KEYS[prefix] = (prefix[:4] + prefix[5:7] + prefix[8:10], prefix[11:13] + "H" + prefix[14:16])
+        return key
+    compact = _compact_timestamp(timestamp)
     return (compact[0], compact[1][:2] + "H" + compact[1][3:5]) if compact else None
 
 
@@ -1164,7 +1230,12 @@ def bucket(timestamp: str | None, minutes: int) -> str | None:
 def _bucket_event(event: dict[str, Any], minutes: int) -> str | None:
     timestamp = event.get("timestamp")
     if timestamp and event.get("_ts_ok"):
-        return f"{timestamp[:14]}{(int(timestamp[14:16]) // minutes) * minutes:02d}:00Z"
+        prefix = timestamp[:16], minutes
+        key = _BUCKET_KEYS.get(prefix)
+        if key is None:
+            if len(_BUCKET_KEYS) >= _CACHE_LIMIT: _BUCKET_KEYS.clear()
+            key = _BUCKET_KEYS[prefix] = f"{timestamp[:14]}{(int(timestamp[14:16]) // minutes) * minutes:02d}:00Z"
+        return key
     return bucket(timestamp, minutes)
 
 
@@ -1201,18 +1272,45 @@ def _bounded_add(values: list[Any], value: Any, limit: int = 2048) -> None:
 
 
 def _add_stat(state: dict[str, Any], name: str, value: Any) -> None:
-    if value is None or isinstance(value, bool):
-        return
-    try:
+    if value.__class__ is int and value < 9007199254740992:
         number = float(value)
-    except (TypeError, ValueError):
+    elif value is None or isinstance(value, bool):
         return
-    item = state.setdefault(name, {"values": [], "count": 0, "total": 0.0, "min": number, "max": number})
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return
+    item = state.get(name)
+    if item is None:
+        state[name] = {"values": [number], "count": 1, "total": 0.0 + number, "min": number, "max": number}
+        return
     item["count"] += 1
     item["total"] += number
-    item["min"] = min(item["min"], number)
-    item["max"] = max(item["max"], number)
-    _bounded_add(item["values"], number)
+    if number < item["min"]: item["min"] = number
+    if number > item["max"]: item["max"] = number
+    values = item["values"]
+    if len(values) < 2048: values.append(number)
+
+
+def _add_stats(state: dict[str, Any], metrics: list[tuple[str, Any]]) -> None:
+    """``_add_stat`` for each (name, value): same result, without a call per metric."""
+    get = state.get
+    for name, value in metrics:
+        if value.__class__ is not int or value > 9007199254740992:
+            _add_stat(state, name, value)
+            continue
+        item = get(name)
+        if item is None:
+            _add_stat(state, name, value)
+            continue
+        number = float(value)
+        item["count"] += 1
+        item["total"] += number
+        if number < item["min"]: item["min"] = number
+        elif number > item["max"]: item["max"] = number
+        values = item["values"]
+        if len(values) < 2048: values.append(number)
 
 
 def _render_stat(item: dict[str, Any] | None) -> dict[str, float] | None:
@@ -1306,24 +1404,26 @@ def _number(value: Any) -> float:
     return number if number > 0 else 0.0
 
 
-def _slow_occurrence(event: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
-    compact = _compact_event(event)
-    if not compact:
-        return None
-    fields = (
-        ("duration_ms", "duration_ms"), ("working_millis", "workingMillis"), ("duration_millis", "durationMillis"),
-        ("cpu_nanos", "cpuNanos"), ("storage", "storage"), ("wait_for_write_concern_duration_millis", "waitForWriteConcernDurationMillis"),
-        ("reslen", "reslen"), ("num_yields", "numYields"), ("total_oplog_slot_duration_micros", "totalOplogSlotDurationMicros"),
-        ("ninserted", "ninserted"), ("keys_inserted", "keysInserted"), ("n_matched", "nMatched"), ("n_modified", "nModified"),
-        ("n_upserted", "nUpserted"), ("keys_deleted", "keysDeleted"), ("ordered", "ordered"), ("docs_examined", "docs_examined"),
-        ("keys_examined", "keys_examined"), ("n_returned", "n_returned"), ("n_batches", "nBatches"), ("cursor_id", "cursorid"), ("plan_cache_shape_hash", "planCacheShapeHash"), ("plan_cache_key", "planCacheKey"), ("query_framework", "queryFramework"),
-        # 1.6 concurrency metrics
-        ("write_conflicts", "writeConflicts"), ("temporarily_unavailable_errors", "temporarilyUnavailableErrors"),
-        ("prepare_read_conflicts", "prepareReadConflicts"), ("prepare_conflict_duration_millis", "prepareConflictDurationMillis"),
-        ("lock_wait_micros", "lockWaitMicros"), ("lock_wait_count", "lockWaitCount"), ("flow_control_micros", "flowControlMicros"),
-        ("queue_time_us", "queueTimeMicros"), ("op_type", "opType"), ("termination_cause", "terminationCause"),
-    )
-    detail = {dest: event[src] for src, dest in fields if event.get(src) is not None}
+_OCCURRENCE_FIELDS = {
+    "duration_ms": "duration_ms", "working_millis": "workingMillis", "duration_millis": "durationMillis", "cpu_nanos": "cpuNanos",
+    "storage": "storage", "wait_for_write_concern_duration_millis": "waitForWriteConcernDurationMillis", "reslen": "reslen", "num_yields": "numYields",
+    "total_oplog_slot_duration_micros": "totalOplogSlotDurationMicros", "ninserted": "ninserted", "keys_inserted": "keysInserted", "n_matched": "nMatched",
+    "n_modified": "nModified", "n_upserted": "nUpserted", "keys_deleted": "keysDeleted", "ordered": "ordered",
+    "docs_examined": "docs_examined", "keys_examined": "keys_examined", "n_returned": "n_returned", "n_batches": "nBatches",
+    "cursor_id": "cursorid", "plan_cache_shape_hash": "planCacheShapeHash", "plan_cache_key": "planCacheKey", "query_framework": "queryFramework",
+    "write_conflicts": "writeConflicts", "temporarily_unavailable_errors": "temporarilyUnavailableErrors", "prepare_read_conflicts": "prepareReadConflicts", "prepare_conflict_duration_millis": "prepareConflictDurationMillis",
+    "lock_wait_micros": "lockWaitMicros", "lock_wait_count": "lockWaitCount", "flow_control_micros": "flowControlMicros", "queue_time_us": "queueTimeMicros",
+    "op_type": "opType", "termination_cause": "terminationCause",
+}
+
+
+def _occurrence_detail(event: dict[str, Any]) -> dict[str, Any]:
+    """The retained detail of one slow operation (built only for occurrences the sample keeps)."""
+    field = _OCCURRENCE_FIELDS.get
+    detail = {}
+    for src, value in event.items():
+        dest = field(src)
+        if dest is not None and value is not None: detail[dest] = value
     # Zero-valued wait/conflict counters carry no evidence; drop them to keep occurrences compact.
     for name in ("writeConflicts", "temporarilyUnavailableErrors", "prepareReadConflicts", "prepareConflictDurationMillis", "lockWaitMicros", "lockWaitCount", "flowControlMicros", "queueTimeMicros"):
         if detail.get(name) == 0:
@@ -1340,7 +1440,7 @@ def _slow_occurrence(event: dict[str, Any]) -> tuple[str, str, dict[str, Any]] |
     slow_message = _slow_message_after_plan_summary(event.get("message"))
     if slow_message:
         detail["slow_message"] = slow_message
-    return compact[0], compact[1], detail
+    return detail
 
 
 GROUP_LEVEL_OCCURRENCE_FIELDS = ("planCacheShapeHash", "planCacheKey", "queryFramework", "opType")
@@ -1352,6 +1452,10 @@ def _slow_group_occurrences(state: dict[str, Any]) -> tuple[dict[str, Any], dict
     A field moves to the group only when every retained occurrence carries the same value, and a
     per-occurrence slow_message is dropped only when it equals the group's sample_message, so
     every occurrence's original detail can be rebuilt from group + occurrence."""
+    for items in state["occurrences"].values():  # occurrences parsed by a worker process are still packed
+        for entry in items:
+            for key, detail in entry.items():
+                if detail.__class__ is tuple: entry[key] = dict(zip(*detail))
     details = [detail for items in state["occurrences"].values() for entry in items for detail in entry.values()]
     hoisted: dict[str, Any] = {}
     for field in GROUP_LEVEL_OCCURRENCE_FIELDS:
@@ -1372,6 +1476,12 @@ class StreamingSummary:
     """Bounded, one-pass summary state; raw events are never retained."""
     MAX_GROUPS = 10000
     MAX_OCCURRENCES_PER_GROUP = 2000
+    MAX_MESSAGES = 5000
+    MAX_BUCKET_HASHES = TREND_MAX_HASHES_PER_BUCKET
+    # Order-dependent steps are methods (_accumulate, _count_message, _count_group_target, _minute,
+    # _track_target, _keep_occurrence) so that parallel_extract.ChunkSummary can log them for an in-order
+    # replay while sharing the rest of add().
+    _set = set
 
     def __init__(self, slow_ms: float, bucket_minutes: int) -> None:
         self.slow_ms = slow_ms
@@ -1417,6 +1527,7 @@ class StreamingSummary:
         self.repl_segment = 0
         self.segment_writes = collections.Counter()           # slow client writes per segment (primary evidence)
         self.segment_secondary_reads = collections.Counter()  # slow reads with a secondary* / nearest mode
+        # Both are filled by finish() from the groups' "segment_modes".
 
     MAX_REPL_TRANSITIONS = 200
     MAX_TIMELINE_MINUTES = 20160  # 14 days of UTC minutes
@@ -1428,15 +1539,29 @@ class StreamingSummary:
     MAX_TARGET_CELLS = 200000  # global budget of (target, minute) cells across all tracked targets
     KEEP_MINUTES_FOR_TOP = 100
 
-    def _minute(self, event: dict[str, Any]) -> collections.Counter | None:
-        key = _minute_key(event)
+    @staticmethod
+    def _accumulate(store: dict[str, Any], name: str, value: float) -> None:
+        store[name] += value
+
+    def _count_message(self, fp: str) -> None:
+        messages = self.messages
+        messages[fp] += 1
+        if len(messages) > self.MAX_MESSAGES: self.messages = collections.Counter(dict(messages.most_common(2500)))
+
+    @staticmethod
+    def _count_group_target(state: dict[str, Any], target_id: str) -> None:
+        targets = state["targets"]
+        targets[target_id] += 1
+        if len(targets) > 2000: state["targets"] = collections.Counter(dict(targets.most_common(1000)))
+
+    def _minute(self, key: tuple[str, str] | None, records: int = 1) -> collections.Counter | None:
         if key is None:
             return None
         day = self.timeline[key[0]]
         counter = day.get(key[1])
         if counter is None:
             if sum(len(v) for v in self.timeline.values()) >= self.MAX_TIMELINE_MINUTES:
-                self.timeline_dropped += 1
+                self.timeline_dropped += records
                 return None
             counter = day[key[1]] = collections.Counter()
         return counter
@@ -1515,10 +1640,10 @@ class StreamingSummary:
         records with writeConflicts > 0 reach this point: a busy query without conflicts is never listed.
         """
         get = event.get
-        shape = get("query_shape")
+        shape = None
         if get("query_hash"):
             qkey = "qh:" + str(get("query_hash"))
-        elif shape is not None:
+        elif (shape := event_shape(event)) is not None:
             qkey = "shape:" + hashlib.blake2b(json.dumps(shape, sort_keys=True, default=str).encode(), digest_size=6).hexdigest()
         else:
             qkey = "op:" + str(get("operation_name") or get("op_type") or "unknown")
@@ -1529,15 +1654,15 @@ class StreamingSummary:
                 self.conflict_queries_dropped += 1
                 return qkey
             state = self.conflict_queries[key] = {"namespace": get("namespace"), "query_key": qkey, "query_hash": get("query_hash"),
-                                                  "operation_names": set(), "plan_summaries": set(), "app_names": set(),
+                                                  "operation_names": self._set(), "plan_summaries": self._set(), "app_names": self._set(),
                                                   "write_conflicts": 0.0, "records_with_write_conflicts": 0, "max_write_conflicts_per_record": 0.0,
                                                   "targets": collections.Counter(), "targets_overflow": False, "records_without_target": 0,
-                                                  "sample_query_shape": shape, "first_seen": None, "last_seen": None}
+                                                  "sample_query_shape": event_shape(event), "first_seen": None, "last_seen": None}
         state["write_conflicts"] += conflicts
         state["records_with_write_conflicts"] += 1
         state["max_write_conflicts_per_record"] = max(state["max_write_conflicts_per_record"], conflicts)
-        if state["sample_query_shape"] is None and shape is not None:
-            state["sample_query_shape"] = shape
+        if state["sample_query_shape"] is None:
+            state["sample_query_shape"] = event_shape(event)
         for field, value in (("operation_names", get("operation_name") or get("op_type")), ("plan_summaries", get("plan_summary")), ("app_names", get("app_name"))):
             if value is not None and len(state[field]) < 10: state[field].add(str(value))
         target = get("write_target")
@@ -1567,20 +1692,20 @@ class StreamingSummary:
         conflicts = get("write_conflicts")
         unavailable = get("temporarily_unavailable_errors")
         termination = get("termination_cause")
-        conflict_error = _conflict_error_name(event) if (error or get("error_code") is not None or get("severity") == "W" or _message_info(str(get("message") or ""))[3] == "concurrency_conflict") else None
+        conflict_error = _conflict_error_name(event) if (error or get("severity") == "W" or get("error_code") is not None or _message_info(str(get("message") or ""))[3] == "concurrency_conflict") else None
         if not (slow or conflict_error or termination or conflicts or unavailable):
             return
         lock_micros = get("lock_wait_micros")
         flow_micros = get("flow_control_micros")
         minute_key = _minute_key(event)
-        minute = self._minute(event)
+        minute = self._minute(minute_key)
         c = self.concurrency
         conflict_query = None
         if slow and minute is not None:
             minute["slow"] += 1
-            if get("cpu_nanos") is not None: minute["slowCpuMs"] += float(get("cpu_nanos")) / 1e6
-            if get("duration_ms") is not None: minute["slowDurationMs"] += float(get("duration_ms"))
-            if get("wait_for_write_concern_duration_millis") is not None: minute["writeConcernWaitMs"] += float(get("wait_for_write_concern_duration_millis"))
+            if get("cpu_nanos") is not None: self._accumulate(minute, "slowCpuMs", float(get("cpu_nanos")) / 1e6)
+            if get("duration_ms") is not None: self._accumulate(minute, "slowDurationMs", float(get("duration_ms")))
+            if get("wait_for_write_concern_duration_millis") is not None: self._accumulate(minute, "writeConcernWaitMs", float(get("wait_for_write_concern_duration_millis")))
         if conflicts:
             n = float(conflicts)
             c["records_with_write_conflicts"] += 1
@@ -1597,19 +1722,19 @@ class StreamingSummary:
                 minute["conflictRecords"] += 1
             conflict_query = self._track_conflict_query(event, n)
         if unavailable:
-            c["temporarily_unavailable_total"] += float(unavailable)
-            if minute is not None: minute["temporarilyUnavailable"] += float(unavailable)
+            self._accumulate(c, "temporarily_unavailable_total", float(unavailable))
+            if minute is not None: self._accumulate(minute, "temporarilyUnavailable", float(unavailable))
         if get("prepare_read_conflicts"):
-            c["prepare_read_conflicts_total"] += float(get("prepare_read_conflicts"))
+            self._accumulate(c, "prepare_read_conflicts_total", float(get("prepare_read_conflicts")))
         if lock_micros:
-            c["lock_wait_micros_total"] += float(lock_micros); c["lock_wait_records"] += 1
-            if minute is not None: minute["lockWaitMs"] += float(lock_micros) / 1000
+            self._accumulate(c, "lock_wait_micros_total", float(lock_micros)); c["lock_wait_records"] += 1
+            if minute is not None: self._accumulate(minute, "lockWaitMs", float(lock_micros) / 1000)
         if flow_micros:
-            c["flow_control_micros_total"] += float(flow_micros); c["flow_control_records"] += 1
-            if minute is not None: minute["flowControlMs"] += float(flow_micros) / 1000
+            self._accumulate(c, "flow_control_micros_total", float(flow_micros)); c["flow_control_records"] += 1
+            if minute is not None: self._accumulate(minute, "flowControlMs", float(flow_micros) / 1000)
         if get("queue_time_us"):
-            c["queue_time_micros_total"] += float(get("queue_time_us"))
-            if minute is not None: minute["queueMs"] += float(get("queue_time_us")) / 1000
+            self._accumulate(c, "queue_time_micros_total", float(get("queue_time_us")))
+            if minute is not None: self._accumulate(minute, "queueMs", float(get("queue_time_us")) / 1000)
         if conflict_error:
             c["conflict_errors"][conflict_error] += 1
             if minute is not None: minute["conflictErrors"] += 1
@@ -1642,7 +1767,7 @@ class StreamingSummary:
             if len(self.error_groups) >= self.MAX_GROUPS:
                 return None
             state = self.error_groups[key] = {
-                "fingerprint": key, "count": 0, "severities": set(), "components": set(), "event_ids": set(),
+                "fingerprint": key, "count": 0, "severities": self._set(), "components": self._set(), "event_ids": self._set(),
                 "message_samples": [], "sample_message": redact_message(str(event.get("message") or "")),
                 "sample_log": sample_log(event), "first_seen": None, "last_seen": None,
                 "occurrences": collections.defaultdict(collections.Counter), "operation": {},
@@ -1662,9 +1787,10 @@ class StreamingSummary:
         operation = state["operation"]
         for key, value in (("namespaces", event.get("namespace")), ("operations", event.get("operation_name")), ("query_hashes", event.get("query_hash")), ("error_codes", event.get("error_code")), ("error_code_names", event.get("error_code_name")), ("index_names", event.get("index_name")), ("plan_summaries", event.get("plan_summary")), ("app_names", event.get("app_name"))):
             if value is not None:
-                operation.setdefault(key, set())
+                operation.setdefault(key, self._set())
                 self._limited_set(operation[key], value)
-        for key, value in (("query_shapes", event.get("query_shape")), ("duplicate_key_fields", event.get("duplicate_key_fields"))):
+        full = len(operation.get("query_shapes", ())) >= 5  # no further shape would be kept
+        for key, value in (("query_shapes", None if full else event_shape(event)), ("duplicate_key_fields", event.get("duplicate_key_fields"))):
             if value is not None:
                 operation.setdefault(key, [])
                 if isinstance(value, list):
@@ -1688,9 +1814,7 @@ class StreamingSummary:
         if component: self.components[str(component)] += 1
         fp = get("fingerprint")
         if fp:
-            messages = self.messages
-            messages[str(fp)] += 1
-            if len(messages) > 5000: self.messages = collections.Counter(dict(messages.most_common(2500)))
+            self._count_message(str(fp))
         if error is None: error = is_error_event(event)
         if error:
             self.error_events += 1
@@ -1700,7 +1824,7 @@ class StreamingSummary:
             self.categories[category] += 1
             detail = self.category_details.get(category)
             if detail is None:
-                detail = self.category_details[category] = {"count": 0, "first_seen": None, "last_seen": None, "components": set(), "namespaces": set(), "fingerprints": collections.Counter()}
+                detail = self.category_details[category] = {"count": 0, "first_seen": None, "last_seen": None, "components": self._set(), "namespaces": self._set(), "fingerprints": collections.Counter()}
             detail["count"] += 1
             if timestamp:
                 if detail["first_seen"] is None or timestamp < detail["first_seen"]: detail["first_seen"] = timestamp
@@ -1736,58 +1860,64 @@ class StreamingSummary:
             self.find_events.append({"timestamp": timestamp, "message": get("message"), "severity": severity, "component": component})
         self._concurrency(event, bool(error), bool(slow))
         if not slow: return
-        self.slow_global["count"] += 1
-        if "COLLSCAN" in str(event.get("plan_summary") or "").upper(): self.slow_global["collscan_count"] += 1
-        if event.get("is_change_stream"): self.slow_global["change_stream_count"] += 1
-        _add_stat(self.slow_global["stats"], "duration_ms", event.get("duration_ms"))
-        _add_stat(self.slow_global["stats"], "cpuNanos", event.get("cpu_nanos"))
-        for name, value in (("keys_examined", event.get("keys_examined")), ("docs_examined", event.get("docs_examined")), ("n_returned", event.get("n_returned"))):
-            _add_stat(self.slow_global["stats"], name, value)
-        storage = _storage_stats(event.get("storage"))  # 1.9: non-zero storage read/write bytes and time
-        for name, value in storage: _add_stat(self.slow_global["stats"], name, value)
+        slow_global = self.slow_global
+        slow_global["count"] += 1
+        plan = get("plan_summary")
+        collscan = "COLLSCAN" in str(plan or "").upper()
+        if collscan: slow_global["collscan_count"] += 1
+        if get("is_change_stream"): slow_global["change_stream_count"] += 1
+        keys, docs, returned, conflicts = get("keys_examined"), get("docs_examined"), get("n_returned"), get("write_conflicts")
+        # The statistics of the whole log and of the group take the same values in the same order.
+        metrics = [("duration_ms", duration), ("cpuNanos", get("cpu_nanos")), ("keys_examined", keys), ("docs_examined", docs), ("n_returned", returned)]
+        storage = _storage_stats(get("storage"))  # 1.9: non-zero storage read/write bytes and time
+        if storage: metrics += storage
+        if conflicts: metrics.append(("writeConflicts", conflicts))  # non-zero only
+        _add_stats(slow_global["stats"], metrics)
         self._bucket_slow_cost(event, storage)  # 1.10
-        if event.get("write_conflicts"): _add_stat(self.slow_global["stats"], "writeConflicts", event["write_conflicts"])  # non-zero only
-        key = (event.get("namespace"), event.get("plan_summary"), event.get("query_hash"))
+        namespace = get("namespace")
+        query_hash = get("query_hash")
+        key = (namespace, plan, query_hash)
         state = self.slow_groups.get(key)
         if state is None:
             if len(self.slow_groups) >= self.MAX_GROUPS: return
-            state = self.slow_groups[key] = {"namespace": key[0], "plan_summary": key[1], "query_hash": key[2], "count": 0, "app_names": set(), "stats": {}, "first_seen": None, "last_seen": None, "sample_query_shape": event.get("query_shape"), "sample_message": _slow_message_after_plan_summary(event.get("message")), "collscan_count": 0, "sort_stage_count": 0, "ratio_max": 0.0, "occurrences": collections.defaultdict(list), "write_conflict_records": 0, "targets": collections.Counter(),
-                                                    "occ_kept": collections.Counter(), "occ_total": 0, "occ_cap": self.MAX_OCCURRENCES_PER_GROUP, "occ_minute_thinning": 0,
-                                                    "segments": collections.Counter(), "read_preferences": collections.Counter()}
+            state = self.slow_groups[key] = {"key": key, "namespace": namespace, "plan_summary": plan, "query_hash": query_hash, "count": 0, "app_names": self._set(), "stats": {}, "first_seen": None, "last_seen": None,
+                                             "sample_query_shape": event_shape(event), "sample_message": _slow_message_after_plan_summary(get("message")), "collscan_count": 0, "sort_stage_count": 0, "ratio_max": 0.0,
+                                             "occurrences": collections.defaultdict(list), "write_conflict_records": 0, "targets": collections.Counter(),
+                                             "occ_kept": collections.Counter(), "occ_total": 0, "occ_cap": self.MAX_OCCURRENCES_PER_GROUP, "occ_minute_thinning": 0,
+                                             "segments": collections.Counter(), "read_preferences": collections.Counter(), "segment_modes": collections.Counter()}
         state["count"] += 1
         segment = self.repl_segment  # 1.12: node state at execution time, resolved in finish()
-        track_group_literals(state, event.get("query_shape"))  # 1.13: same-value placeholders (?(S))
+        tracking = state.get("literal_tracking")  # 1.13: same-value placeholders (?(S))
+        if tracking is None or tracking[1]:  # nothing to compare once no position is constant any more
+            # A document has at most one leaf more than the line has commas.
+            track_literals(state, _event_source(event), OPTION_VALUE_KEYS, SENSITIVE_QUERY_KEYS, event["raw_line"].count(",") >= 256 if "raw_line" in event else True)
         state["segments"][segment] += 1
-        mode = event.get("read_preference")
+        mode = get("read_preference")
         if mode:
             state["read_preferences"][mode] += 1
-            ns = str(event.get("namespace") or "")
-            if mode == "write" and not ns.startswith(("admin.", "config.", "local.")):
-                self.segment_writes[segment] += 1
-            elif mode in {"secondary", "secondaryPreferred", "nearest"}:
-                self.segment_secondary_reads[segment] += 1
-        self._limited_set(state["app_names"], event.get("app_name"))
-        for name, value in (("duration_ms", event.get("duration_ms")), ("cpuNanos", event.get("cpu_nanos")), ("keys_examined", event.get("keys_examined")), ("docs_examined", event.get("docs_examined")), ("n_returned", event.get("n_returned")), ): _add_stat(state["stats"], name, value)
-        if event.get("write_conflicts"): _add_stat(state["stats"], "writeConflicts", event["write_conflicts"])  # non-zero only
-        if event.get("lock_wait_micros"): _add_stat(state["stats"], "lockWaitMicros", event["lock_wait_micros"])  # non-zero only
-        for name, value in storage: _add_stat(state["stats"], name, value)  # 1.9: non-zero only
-        if (event.get("write_conflicts") or 0) > 0: state["write_conflict_records"] += 1
-        if event.get("write_target"):
-            targets = state["targets"]
-            targets[event["write_target"]["id"]] += 1
-            if len(targets) > 2000: state["targets"] = collections.Counter(dict(targets.most_common(1000)))
-        if "COLLSCAN" in str(event.get("plan_summary") or "").upper(): state["collscan_count"] += 1
-        if event.get("has_sort_stage"): state["sort_stage_count"] += 1
-        examined = max(float(event.get("keys_examined") or 0), float(event.get("docs_examined") or 0))
-        returned = float(event.get("n_returned") or 0)
-        if returned or examined: state["ratio_max"] = max(state["ratio_max"], examined / max(returned, 1))
-        if timestamp and (state["first_seen"] is None or timestamp < state["first_seen"]): state["first_seen"] = timestamp
-        if timestamp and (state["last_seen"] is None or timestamp > state["last_seen"]): state["last_seen"] = timestamp
-        occurrence = _slow_occurrence(event)
-        if occurrence:
-            self._keep_occurrence(state, occurrence)
+            state["segment_modes"][segment, mode] += 1
+        self._limited_set(state["app_names"], get("app_name"))
+        lock_wait = get("lock_wait_micros")
+        if lock_wait: metrics.append(("lockWaitMicros", lock_wait))  # non-zero only
+        _add_stats(state["stats"], metrics)
+        if conflicts and conflicts > 0: state["write_conflict_records"] += 1
+        target = get("write_target")
+        if target: self._count_group_target(state, target["id"])
+        if collscan: state["collscan_count"] += 1
+        if get("has_sort_stage"): state["sort_stage_count"] += 1
+        examined = max(float(keys or 0), float(docs or 0))
+        returned = float(returned or 0)
+        if returned or examined:
+            ratio = examined / max(returned, 1)
+            if ratio > state["ratio_max"]: state["ratio_max"] = ratio
+        if timestamp:
+            if state["first_seen"] is None or timestamp < state["first_seen"]: state["first_seen"] = timestamp
+            if state["last_seen"] is None or timestamp > state["last_seen"]: state["last_seen"] = timestamp
+        compact = _compact_event(event)
+        if compact:
+            self._keep_occurrence(state, compact[0], compact[1], event)
 
-    def _keep_occurrence(self, state: dict[str, Any], occurrence: tuple) -> None:
+    def _keep_occurrence(self, state: dict[str, Any], day: str, clock: str, event: dict[str, Any]) -> None:
         """1.7 time-stratified occurrence sample (replaces "first 2,000 records").
 
         Every UTC minute may keep at most ``occ_cap`` occurrences. When the group exceeds
@@ -1795,11 +1925,11 @@ class StreamingSummary:
         a burst late in the day keeps samples instead of being invisible after an early-day cap.
         When the cap is already 1 and the group spans more minutes than the budget, every other
         retained minute is dropped (uniform thinning)."""
-        minute = occurrence[0] + occurrence[1][:5]
+        minute = day + clock[:5]
         kept = state["occ_kept"]
         if kept[minute] >= state["occ_cap"]:
             return
-        state["occurrences"][occurrence[0]].append({occurrence[1]: occurrence[2]})
+        state["occurrences"][day].append({clock: _occurrence_detail(event)})
         kept[minute] += 1
         state["occ_total"] += 1
         if state["occ_total"] > self.MAX_OCCURRENCES_PER_GROUP:
@@ -1970,7 +2100,7 @@ class StreamingSummary:
         key = (event.get("query_hash"), event.get("namespace"))
         item = state["hashes"].get(key)
         if item is None:
-            if len(state["hashes"]) >= TREND_MAX_HASHES_PER_BUCKET:
+            if len(state["hashes"]) >= self.MAX_BUCKET_HASHES:
                 state["capped"] += 1
                 return
             item = state["hashes"][key] = [0.0, 0.0, 0.0, 0]
@@ -2034,7 +2164,17 @@ class StreamingSummary:
                 "state_at_start": states[0][0], "state_at_end": states[-1][0],
                 "state_sources": sorted({source for _, source in states})}
 
+    def _count_segment_modes(self) -> None:
+        for state in self.slow_groups.values():
+            client = not str(state["namespace"] or "").startswith(("admin.", "config.", "local."))
+            for (segment, mode), count in state["segment_modes"].items():
+                if mode == "write":
+                    if client: self.segment_writes[segment] += count
+                elif mode in {"secondary", "secondaryPreferred", "nearest"}:
+                    self.segment_secondary_reads[segment] += count
+
     def finish(self) -> dict[str, Any]:
+        self._count_segment_modes()
         segment_states = self._segment_states()
         mark_group_literals(self.slow_groups.values())  # 1.13: "?" -> "?(S)" where the literal never changed
         errors = [self._error_output(state) for state in self.error_groups.values()]
@@ -2130,14 +2270,17 @@ def _formatted_extraction_json(payload: dict[str, Any]) -> str:
         raise TypeError(f"unsupported JSON value: {type(value).__name__}")
     compact: list[str] = []
     nonce = hashlib.sha1(str(time.perf_counter_ns()).encode()).hexdigest()[:12]
+    seen: dict[int, str] = {}  # slow.operations and slow_operations (and repeated errors) are the same objects
     def replace(value: Any, top_level: bool = False) -> Any:
         if isinstance(value, dict):
             result = {}
             for key in _ordered_keys(value, top_level):
                 child = value[key]
                 if key in {"occurrence_timestamps", "sample_query_shape"}:
-                    result[key] = f"__COMPACT_JSON_{nonce}_{len(compact)}__"
-                    compact.append(json.dumps(child, separators=(",", ":"), sort_keys=True, default=_json_default))
+                    if id(child) not in seen:
+                        seen[id(child)] = f"__COMPACT_JSON_{nonce}_{len(compact)}__"
+                        compact.append(json.dumps(child, separators=(",", ":"), sort_keys=True, default=_json_default))
+                    result[key] = seen[id(child)]
                 else: result[key] = replace(child)
             return result
         if isinstance(value, list): return [replace(child) for child in value]
@@ -2147,7 +2290,21 @@ def _formatted_extraction_json(payload: dict[str, Any]) -> str:
     return re.sub(f'"__COMPACT_JSON_{nonce}_([0-9]+)__"', lambda match: compact[int(match.group(1))], rendered)
 
 
+_READ_LINES = read_lines  # extract_mongodb_logs.py replaces read_lines; parallel_extract must notice
+
+
 def main() -> int:
+    # Records are acyclic, so reference counting frees them; the cyclic collector would only re-scan the
+    # retained summary state over and over.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        return _main()
+    finally:
+        if collecting: gc.enable()
+
+
+def _main() -> int:
     total_started = time.perf_counter()
     args = parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -2158,25 +2315,14 @@ def main() -> int:
     print(f"JSON reader: {JSON_BACKEND} (parser {VERSION})", file=sys.stderr)
     analyzer = StreamingSummary(args.slow_ms, args.bucket_minutes)
     from driver_compatibility import DriverCompatibilityAccumulator, server_info
+    from parallel_extract import consume_input
     driver = DriverCompatibilityAccumulator()
     quality = {"input_files": len(args.inputs), "lines_seen": 0, "parsed_records": 0, "skipped_records": 0, "skip_reasons": collections.Counter(), "notes": []}
     for path in args.inputs:
         step_started = time.perf_counter()
         source_name = input_names[path]
-        slow_ms = args.slow_ms
-        for line in read_lines(path):
-            quality["lines_seen"] += 1
-            event, reason, error, slow = parse_record(line, slow_ms)
-            if event:
-                event["source_file"] = source_name
-                quality["parsed_records"] += 1
-                # Consume this record immediately; never append it to a whole-log events list.
-                analyzer.add(event, error, slow)
-                if needs_driver_scan(event, bool(driver.mongodb_version)):
-                    driver.add(event)
-                del event
-            else:
-                quality["skipped_records"] += 1; quality["skip_reasons"][reason or "unknown"] += 1
+        consume_input(path, source_name, args.slow_ms, analyzer, driver, quality,
+                      None if read_lines is _READ_LINES else read_lines)
         print(f"Loading log {source_name}: {time.perf_counter() - step_started:.3f}s", file=sys.stderr)
     parsed_quality = dict(quality); parsed_quality["skip_reasons"] = dict(quality["skip_reasons"]); parsed_quality["skipped_ratio"] = round(quality["skipped_records"] / max(quality["lines_seen"], 1), 4)
     if not quality["parsed_records"]: parsed_quality["notes"].append("No supported records were parsed")
@@ -2199,6 +2345,21 @@ def main() -> int:
     (args.output / "handoff.md").write_text("\n".join(handoff) + "\n", encoding="utf-8")
     print(f"Writing output: {time.perf_counter() - step_started:.3f}s", file=sys.stderr); print(f"Total extraction: {time.perf_counter() - total_started:.3f}s", file=sys.stderr)
     print(str(occurrence_path)); print(str(short_path)); return 0
+
+
+def consume(lines: Iterable[str], source_name: str, slow_ms: float, analyzer: StreamingSummary, driver: Any, quality: dict[str, Any]) -> None:
+    """Fold ``lines`` into the run state, one record at a time (raw events are never kept)."""
+    for line in lines:
+        quality["lines_seen"] += 1
+        event, reason, error, slow = parse_record(line, slow_ms)
+        if event:
+            event["source_file"] = source_name
+            quality["parsed_records"] += 1
+            analyzer.add(event, error, slow)
+            if needs_driver_scan(event, bool(driver.mongodb_version)):
+                driver.add(event)
+        else:
+            quality["skipped_records"] += 1; quality["skip_reasons"][reason or "unknown"] += 1
 
 
 if __name__ == "__main__": raise SystemExit(main())

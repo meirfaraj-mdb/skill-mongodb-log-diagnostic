@@ -259,7 +259,7 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
         logger.info("Extractor %s for %s/%s: parser=%s input=%s %s", "finished", host_dir, log_name,
                     extractor_version(skill_dir), "stream" if _stream_enabled() else "file(gzip-1)",
                     " | ".join(line.strip() for line in timings.splitlines()
-                               if line.strip().startswith(("JSON reader", "Loading log", "Writing output", "Total extraction"))))
+                               if line.strip().startswith(("JSON reader", "Parallel extraction", "Loading log", "Writing output", "Total extraction"))))
         for name in targets:
             if (out_dir / (name + ".gz")).is_file():
                 targets[name] += ".gz"  # compressed extract (default since parser 1.13)
