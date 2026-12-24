@@ -16,6 +16,7 @@ import subprocess
 import threading
 import sys
 import tempfile
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -286,7 +287,9 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
                 logger.warning("Unreadable source manifest for %s; re-extracting", host_dir)
         validate_skill_bundle(skill_dir)
         out_dir = work / "out"
-        cmd = [sys.executable, str(skill_dir / "scripts" / "extract_mongodb_log.py"),
+        # Lower priority: the web worker of Agent Engine must still answer its health checks and keep-alives.
+        nice = [shutil.which("nice"), "-n", "5"] if shutil.which("nice") else []
+        cmd = [*nice, sys.executable, str(skill_dir / "scripts" / "extract_mongodb_log.py"),
                "--output", str(out_dir), "--slow-ms", str(slow_ms)]
         logger.info("Running one extractor for %s/%s (%s source files)", host_dir, log_name, len(keys))
         from .common import extract_compression_enabled
@@ -353,8 +356,30 @@ def _shard(items: list, index: int | None, count: int | None, offset: int = 0) -
     return items[(index - offset) % count::count]
 
 
+def _fargate_vcpus() -> float | None:
+    """vCPUs of the ECS task. Fargate sets no CPU quota in the container, so only the metadata endpoint knows."""
+    uri = os.environ.get("ECS_CONTAINER_METADATA_URI_V4")
+    if not uri:
+        return None
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # link-local: never through a proxy
+        with opener.open(uri + "/task", timeout=2) as response:
+            return float(json.load(response)["Limits"]["CPU"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _container() -> dict:
+    """Container accounting of agent/runtime_diagnostics.py (cgroup v1 or v2); empty when unknown."""
+    try:
+        from .runtime_diagnostics import cgroup_snapshot
+        return cgroup_snapshot()
+    except Exception:  # noqa: BLE001 - sizing hints only
+        return {}
+
+
 def _cpu_budget() -> int:
-    """Processes one container may keep busy: MONGODB_LOG_DIAG_EXTRACT_WORKERS, or its CPUs (at most 8)."""
+    """Worker processes per extractor: MONGODB_LOG_DIAG_EXTRACT_WORKERS, or the CPUs of the container (at most 8)."""
     setting = os.environ.get("MONGODB_LOG_DIAG_EXTRACT_WORKERS", "auto").strip().lower() or "auto"
     if setting != "auto":
         return max(1, int(setting))
@@ -362,25 +387,50 @@ def _cpu_budget() -> int:
         cpus = len(os.sched_getaffinity(0))
     except AttributeError:  # macOS, Windows
         cpus = os.cpu_count() or 1
-    try:  # container CPU quota (cgroup v2)
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
-        if quota != "max":
-            cpus = min(cpus, math.ceil(int(quota) / int(period)))
-    except (OSError, ValueError):
-        pass
+    for limit in (_container().get("cpu_limit"), _fargate_vcpus()):
+        if limit:
+            cpus = min(cpus, math.ceil(limit))
     return max(1, min(cpus, 8))
 
 
-MAX_AUTO_NODES = 4  # bounds memory: about 0.4 GB per node plus 0.1 GB per worker
+def _free_memory_mb() -> float | None:
+    """Memory the container (or machine) can still give, or None when unknown (macOS)."""
+    free = []
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                free.append(int(line.split()[1]) / 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    container = _container()
+    if container.get("mem_limit_mb") and container.get("mem_mb") is not None:
+        free.append(container["mem_limit_mb"] - container["mem_mb"])
+    return min(free) if free else None
+
+
+AUTO_NODES = 2  # one node can use every CPU; the second one fills the gaps (storage, merge, small logs)
+# Measured on 500 MB logs: 415 MB with 1 worker, 775 MB with 4, 1155 MB with 8. Rounded up.
+NODE_MB, WORKER_MB = 600, 110
 
 
 def _node_plan(nodes: int) -> tuple[int, int]:
-    """(nodes extracted at the same time, worker processes of each) for one container."""
-    budget = _cpu_budget()
+    """(nodes extracted at the same time, worker processes of each) for one container.
+
+    Every extractor may use all CPUs, so the last or largest node never runs on one core while others idle.
+    Automatic values shrink to 80% of the free memory: fewer nodes first, then fewer workers."""
+    workers = _cpu_budget()
     setting = os.environ.get("MONGODB_LOG_DIAG_EXTRACT_NODE_CONCURRENCY", "auto").strip().lower() or "auto"
-    parallel = min(budget, MAX_AUTO_NODES) if setting == "auto" else max(1, int(setting))
+    parallel = min(workers, AUTO_NODES) if setting == "auto" else max(1, int(setting))
     parallel = max(1, min(parallel, nodes))
-    return parallel, math.ceil(budget / parallel)
+    free = _free_memory_mb()
+    if free is not None:
+        usable = free * 0.8
+        if setting == "auto":
+            while parallel > 1 and parallel * (NODE_MB + workers * WORKER_MB) > usable:
+                parallel -= 1
+        if (os.environ.get("MONGODB_LOG_DIAG_EXTRACT_WORKERS", "auto").strip().lower() or "auto") == "auto":
+            workers = max(1, min(workers, int((usable / parallel - NODE_MB) // WORKER_MB)))
+    return parallel, workers
 
 
 def _select_nodes(store, layout: Layout, log_date: str, logs: list[dict] | None) -> list[dict]:
@@ -427,11 +477,9 @@ def run(config: dict, log_date: str, logs: list[dict] | None = None,
             if not hasattr(local, "store"):
                 local.store = get_store(config)
             node_store = local.store
-        return extract_one(node_store, layout, log_date, entry, slow_ms, skill_dir, skip_existing,
-                           **({"workers": workers} if parallel > 1 else {}))
+        return extract_one(node_store, layout, log_date, entry, slow_ms, skill_dir, skip_existing, workers=workers)
 
-    if parallel > 1:
-        logger.info("Extracting %d nodes, %d at a time with %d worker(s) each", len(nodes), parallel, workers)
+    logger.info("Extracting %d node(s): %d at a time, up to %d worker process(es) each", len(nodes), parallel, workers)
     with ThreadPoolExecutor(parallel, thread_name_prefix="extract-node") as pool:
         futures = [pool.submit(extract_node, entry) for entry in nodes]
         for entry, future in zip(nodes, futures):  # results keep the node order

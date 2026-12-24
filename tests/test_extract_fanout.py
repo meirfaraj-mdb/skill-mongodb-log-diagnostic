@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -80,10 +81,37 @@ class FanoutTest(unittest.TestCase):
         order, _, failed = self.run_nodes("3")
         self.assertEqual((order, [f["host_dir"] for f in failed]), (["n1", "n3"], ["n2"]))
 
-    def test_worker_budget_is_shared(self):
-        for budget, nodes, plan in (("1", 9, (1, 1)), ("2", 9, (2, 1)), ("8", 1, (1, 8)), ("8", 3, (3, 3)), ("8", 9, (4, 2))):
-            with mock.patch.dict(os.environ, {"MONGODB_LOG_DIAG_EXTRACT_WORKERS": budget}):
-                self.assertEqual(extract_stage._node_plan(nodes), plan)
+    def test_plan_fits_cpus_and_memory(self):
+        for cpus, free_mb, nodes, plan in ((1, 9000, 9, (1, 1)), (4, None, 9, (2, 4)), (8, 30000, 1, (1, 8)), (4, 3500, 9, (2, 4)),
+                                           (4, 2000, 9, (1, 4)), (4, 1000, 9, (1, 1)), (8, 100, 9, (1, 1))):
+            with mock.patch.object(extract_stage, "_cpu_budget", return_value=cpus), \
+                    mock.patch.object(extract_stage, "_free_memory_mb", return_value=free_mb):
+                self.assertEqual(extract_stage._node_plan(nodes), plan, (cpus, free_mb))
+
+    def test_explicit_settings_win(self):
+        env = {"MONGODB_LOG_DIAG_EXTRACT_WORKERS": "6", "MONGODB_LOG_DIAG_EXTRACT_NODE_CONCURRENCY": "3"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(extract_stage, "_free_memory_mb", return_value=100):
+            self.assertEqual(extract_stage._node_plan(9), (3, 6))
+
+    def test_fargate_task_size_limits_the_workers(self):
+        class Metadata(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.path == "/v4/task" else 404)
+                self.end_headers()
+                self.wfile.write(b'{"Limits": {"CPU": 2, "Memory": 8192}}')
+
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Metadata)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.dict(os.environ, {"ECS_CONTAINER_METADATA_URI_V4": f"http://127.0.0.1:{server.server_port}/v4"}), \
+                mock.patch.object(extract_stage, "_container", return_value={}), \
+                mock.patch.object(extract_stage.os, "sched_getaffinity", return_value=set(range(16)), create=True):
+            self.assertEqual(extract_stage._cpu_budget(), 2)
+        with mock.patch.dict(os.environ, {"ECS_CONTAINER_METADATA_URI_V4": "http://127.0.0.1:9/v4"}):
+            self.assertIsNone(extract_stage._fargate_vcpus())
 
 
 class ReadAheadTest(unittest.TestCase):
