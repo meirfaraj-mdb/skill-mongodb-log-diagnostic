@@ -60,6 +60,60 @@ db.orders.find({{status: "A"}}).explain("executionStats")
 """
 
 
+def render(markdown, resolver=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "x.pdf"
+        info = rp.markdown_to_pdf(markdown, out, source_name="x.md", link_resolver=resolver)
+        return info, internal_pages(out) if pypdf else None
+
+
+def internal_pages(pdf_path):
+    """Page index opened by each link inside the PDF."""
+    reader = pypdf.PdfReader(str(pdf_path))
+    ids = {p.indirect_reference.idnum: i for i, p in enumerate(reader.pages)}
+    pages = []
+    for page in reader.pages:
+        for a in page.get("/Annots") or []:
+            dest = a.get_object().get("/Dest")
+            if dest is not None:
+                pages.append(ids[list.__getitem__(dest.get_object(), 0).idnum])
+    return pages
+
+
+class NodeReportLinks(unittest.TestCase):
+    """Links of the node reports that used to raise inside the renderer: the report then had no PDF."""
+
+    def test_code_span_as_link_label(self):
+        info, _ = render("# T\n\n## A\n\n[`1234ABCD`](#a) `x` [**b** `c` d](#a), `y`\n")
+        self.assertEqual(info["links"], 2)
+        markup = rp.Inline()("`x` [`1234ABCD`](#a) `y`")
+        self.assertEqual([markup.count(v) for v in ("x</font>", "1234ABCD</font></a>", "y</font>")], [1, 1, 1])
+
+    def test_query_hash_column_of_report_order(self):
+        from agent import report_order
+        filler = "\n\n".join(["text"] * 120)
+        md, info = report_order.apply(
+            "# Node\n\n## Prioritized findings\n\n| Priority | Finding | Evidence |\n|---|---|---|\n"
+            f"| P1 | slow | `1234ABCD` |\n\n{filler}\n\n## APPENDIX\n\n### APPENDIX 3 - Query forms\n\n"
+            "#### Log query hash `1234ABCD` \u2014 `shop.order_items`\n\nx\n")
+        self.assertEqual(info["query_hash_rows"], 1)
+        pdf, pages = render(md)
+        if pages is not None:
+            self.assertEqual(pages, [pdf["pages"] - 1])  # the namespace has "_": same anchor in both modules
+
+    def test_missing_anchor_keeps_the_pdf(self):
+        filler = "\n\n".join(["text"] * 120)
+        body = f"# T\n\n[a](#3-limitations) [b](#nowhere) [c](#t)\n\n{filler}\n\n## 2. Limitations\n\nx\n"
+        pdf, pages = render(body)
+        if pages is not None:  # same title with another number, else the first page
+            self.assertEqual(pages, [pdf["pages"] - 1, 0, 0])
+
+    def test_anchors_are_those_of_summary_links(self):
+        from agent import summary_links
+        for title in ("Log query hash `AB12CD34` \u2014 `shop.order_items`", "2. Index_usage ~5% <b>x</b>", "[a_b](#c) *d*"):
+            self.assertEqual(rp.slugify(title), summary_links.slugify(title))
+
+
 def link_targets(pdf_path):
     out = []
     for page in pypdf.PdfReader(str(pdf_path)).pages:

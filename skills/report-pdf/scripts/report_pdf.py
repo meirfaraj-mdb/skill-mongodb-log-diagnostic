@@ -33,7 +33,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-RENDERER_VERSION = "1.3"
+RENDERER_VERSION = "1.4"
 logger = logging.getLogger(__name__)
 PDF_DIR = "pdf"
 MANIFEST_FILE = "manifest.json"
@@ -173,7 +173,7 @@ def clean_text(text: str) -> str:
 def slugify(title: str, used: dict[str, int] | None = None) -> str:
     """GitHub-style heading anchor; identical to agent.summary_links.slugify."""
     text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", title)
-    text = re.sub(r"[`*_~]", "", text).strip().lower()
+    text = re.sub(r"<[^>]+>", "", text).replace("`", "").replace("*", "").strip().lower()
     slug = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE).replace(" ", "-")
     if used is not None:
         count = used.get(slug, 0)
@@ -273,8 +273,11 @@ class Inline:
         self.links = 0
 
     def __call__(self, text: str) -> str:
-        text = clean_text(text)
-        slots: list[str] = []
+        return self._render(re.sub("[\x00-\x02]", "", clean_text(text)), [])  # \x00-\x02 mark the slots below
+
+    def _render(self, text: str, slots: list[str]) -> str:
+        """``slots`` holds the markup already made; a link label shares it, because its code spans are already
+        slots (until 1.3 a label like [`HASH`](#x) raised IndexError and the report had no PDF)."""
 
         def keep(markup: str) -> str:
             slots.append(markup)
@@ -284,9 +287,9 @@ class Inline:
         text = _CODE_SPAN.sub(lambda m: keep(f'<font face="{mono}" backColor="{CODE_BG}">'
                                              f'{_esc(m.group(2).strip())}</font>'), text)
         text = _IMAGE.sub(lambda m: keep(_esc(f"[image: {m.group(1)}]" if m.group(1) else "[image]")), text)
-        text = _LINK.sub(lambda m: keep(self._link(m.group(1), m.group(2))), text)
-        text = _AUTOLINK.sub(lambda m: keep(self._link(m.group(1), m.group(1), plain=True)), text)
-        text = _BARE_URL.sub(lambda m: keep(self._link(m.group(1), m.group(1), plain=True)), text)
+        text = _LINK.sub(lambda m: keep(self._link(m.group(1), m.group(2), slots)), text)
+        text = _AUTOLINK.sub(lambda m: keep(self._link(m.group(1), m.group(1))), text)
+        text = _BARE_URL.sub(lambda m: keep(self._link(m.group(1), m.group(1))), text)
 
         def html(m):
             tag = (m.group(1) + m.group(2)).lower()
@@ -306,8 +309,8 @@ class Inline:
             "\x00/CODE\x00", "</font>")
         return _balance(text)
 
-    def _link(self, label: str, href: str, plain: bool = False) -> str:
-        inner = _esc(clean_text(label)) if plain else self(label)
+    def _link(self, label: str, href: str, slots: list[str] | None = None) -> str:
+        inner = _esc(label) if slots is None else self._render(label, slots)
         target = self.resolver(href)
         if not target:
             return inner
@@ -513,12 +516,42 @@ class _Canvas(rl_canvas.Canvas if available() else object):
     which publishes every heading anchor in the document name tree (``/Names /Dests``) so that the other
     PDFs (and ``file.pdf#anchor`` URLs in viewers) can reach them by name."""
 
+    def _bind_missing_destinations(self):
+        """A link to an anchor that does not exist goes to the same title under another section number (sections
+        are renumbered after the model wrote its links), else to the first page. ReportLab raises ValueError for
+        an unbound destination, which lost the whole PDF."""
+        from reportlab.pdfbase.pdfdoc import PDFDestinationXYZ
+        def unnumbered(name):
+            return re.sub(r"^\d+-", "", urllib.parse.unquote(str(name)))
+        bound = {}
+        for name, d in self._destinations.items():
+            if d.fmt is not None and d.page is not None:
+                bound.setdefault(unnumbered(name), d)
+        missing = [(name, d) for name, d in self._destinations.items() if d.fmt is None or d.page is None]
+        for name, d in missing:
+            target = bound.get(unnumbered(name))
+            if target is not None:
+                d.fmt = PDFDestinationXYZ(None, target.fmt.left, target.fmt.top, target.fmt.zoom) \
+                    if isinstance(target.fmt, PDFDestinationXYZ) else target.fmt
+                d.page = target.page
+            else:
+                d.xyz(0, self._pagesize[1], 0)
+                d.setPage(self._first_page)
+        if missing:
+            logger.info("PDF links to a missing anchor: %d (%s)", len(missing), ", ".join(str(n)[:60] for n, _ in missing[:5]))
+
+    def showPage(self):
+        if getattr(self, "_first_page", None) is None:
+            self._first_page = self._doc.thisPageRef()
+        super().showPage()
+
     def save(self):
         if len(self._code):
             self.showPage()
         from reportlab.pdfbase.pdfdoc import PDFArray, PDFDictionary, PDFString
         bound = sorted((name, d) for name, d in self._destinations.items()
                        if d.fmt is not None and d.page is not None)
+        self._bind_missing_destinations()  # after ``bound``: only real headings are published by name
         if bound:
             pairs = []
             for name, dest in bound:
