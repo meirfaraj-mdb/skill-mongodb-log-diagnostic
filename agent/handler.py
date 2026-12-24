@@ -104,9 +104,12 @@ def run_all_clusters(event: dict, config: dict) -> dict:
         out["skipped_shared_clusters"] = {s["name"]: s.get("tier") for s in skipped
                                           if s.get("status") == "skipped_shared_tier"}
     all_logs, failures = [], []
+    offsets = _shard_offsets(config, clusters, log_date, by_cluster) if stage == "extract" else {}
     for name in clusters:
         cfg = cluster_config(config, name)
         cluster_event = {**event, "log_date": log_date}
+        if offsets.get(name):
+            cluster_event["extract_shard_offset"] = offsets[name]
         if by_cluster is not None:
             cluster_event["logs"] = by_cluster.get(name, [])
         if stage not in ("all", "download", "observability") and not _has_day_data(cfg, log_date):
@@ -136,6 +139,22 @@ def run_all_clusters(event: dict, config: dict) -> dict:
         # Flat list (each entry tagged with its cluster) for the per-log extract fan-out.
         out["download"] = {"log_date": log_date, "logs": all_logs}
     return out
+
+
+def _shard_offsets(config: dict, clusters: list, log_date: str, by_cluster: dict | None) -> dict:
+    """Nodes of all previous clusters, per cluster: spreads the nodes of the whole project over the Cloud Run
+    tasks. Every task computes the same numbers from the same stored logs. A listing error fails the task
+    (and is retried) because a wrong offset would leave nodes to no task."""
+    if int(os.environ.get("CLOUD_RUN_TASK_COUNT", 1)) < 2:
+        return {}
+    offsets, total = {}, 0
+    for name in sorted(clusters):  # whatever order Atlas lists them in
+        offsets[name] = total
+        total += extract_stage.node_count(cluster_config(config, name), log_date,
+                                          None if by_cluster is None else by_cluster.get(name, []))
+    logger.info("Extract sharding: %d node(s) of %d cluster(s) over %s tasks", total, len(clusters),
+                os.environ["CLOUD_RUN_TASK_COUNT"])
+    return offsets
 
 
 def _has_day_data(config: dict, log_date: str) -> bool:
@@ -171,7 +190,8 @@ def run_pipeline(event: dict, config: dict | None = None) -> dict:
     if stage in ("all", "extract"):
         out["extract"] = extract_stage.run(
             config, log_date, logs=logs,
-            skip_existing=not event.get("force_reextract", False))
+            skip_existing=not event.get("force_reextract", False),
+            **({"shard_offset": event["extract_shard_offset"]} if event.get("extract_shard_offset") else {}))
     if stage in ("all", "observability"):
         if config.get("input_mode") == "existing_bucket":
             out["observability"] = {"status": "skipped_existing_bucket", "log_date": log_date}
