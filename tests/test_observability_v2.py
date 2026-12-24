@@ -162,6 +162,7 @@ class Tests(unittest.TestCase):
 
     def test_changed_report_integration_with_stub_model(self):
         from agent import report_stage
+        from agent.report_order import strip_numbers  # sections are numbered: '## 2. Title'
         layout=Layout('p'); store=Store({
             layout.extract('2026-10-12','node','mongodb','extractionOccurence.json'):{'slow':{'operations':[]}},
             layout.query_stats('2026-10-12','node'):{'data':[{'queryShapeHash':'abc','namespace':'db.c','metrics':{'execCount':2,'totalExecMicros':{'sum':2000}}}]}
@@ -171,7 +172,7 @@ class Tests(unittest.TestCase):
              patch.object(report_stage.offline_cve, 'check', return_value={'matches': []}, create=True), \
              patch.object(report_stage.offline_cve, 'check_server', return_value={"matches": [], "match_count": 0, "status": "no_match_in_snapshot"}, create=True):
             result=report_stage.report_node(store,layout,llm,'system','2026-10-12','node','mongodb',600000)
-        self.assertIn('## Top 10 workload queries',result['report_md'])
+        self.assertIn('## Top 10 workload queries',strip_numbers(result['report_md']))
         self.assertIn('observability_analysis',llm.generate.call_args.args[1])
         self.assertEqual(llm.generate.call_count,1)
 

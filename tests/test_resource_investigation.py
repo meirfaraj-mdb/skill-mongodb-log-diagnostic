@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 
 from agent import resource_investigation as ri  # noqa: E402
 from agent.common import Layout  # noqa: E402
+from agent.report_order import strip_numbers  # noqa: E402
 from tests.test_metrics_graphs import Store, measurement  # noqa: E402
 
 T0 = datetime(2026, 10, 27, 0, 0, tzinfo=timezone.utc)
@@ -138,7 +139,7 @@ class ReportIntegrationTests(unittest.TestCase):
         self.assertIn("High resource usage investigation", user)  # instructions sent to the model
         self.assertIn("occurrence_timestamps", user)
         self.assertNotIn("SHORT", user)
-        md = out["report_md"]
+        md = strip_numbers(out["report_md"])  # sections are numbered: "## 2. Title"
         self.assertIn(ri.SECTION_HEADING, md)  # deterministic fallback (model omitted it)
         self.assertLess(md.index(ri.SECTION_HEADING), md.index("## APPENDIX"))
         self.assertIn("data:image/png;base64,", md)

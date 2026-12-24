@@ -1,5 +1,6 @@
 """Slow-query index review (agent/index_review.py), read preference / node state (parser 1.12) and the vendored
 mongodb-query-optimizer skill in the node-report prompt."""
+import gzip
 import json
 import subprocess
 import sys
@@ -38,7 +39,7 @@ def extract(lines):
         log.write_text("\n".join(lines) + "\n")
         subprocess.run([sys.executable, str(EXTRACTOR), str(log), "--output", str(Path(tmp) / "out")],
                        check=True, capture_output=True)
-        return json.loads((Path(tmp) / "out/extractionOccurence.json").read_text())
+        return json.loads(gzip.decompress((Path(tmp) / "out/extractionOccurence.json.gz").read_bytes()))
 
 
 class ExtractorReadPreference(unittest.TestCase):
@@ -57,7 +58,7 @@ class ExtractorReadPreference(unittest.TestCase):
         cls.ops = {op["plan_summary"]: op for op in cls.payload["slow"]["operations"]}
 
     def test_version_and_replication(self):
-        self.assertEqual(self.payload["metadata"]["parser_version"], "1.12")
+        self.assertEqual(self.payload["metadata"]["parser_version"], "1.13")
         rep = self.payload["replication"]
         self.assertEqual((rep["state_at_start"], rep["state_at_end"]), ("SECONDARY", "PRIMARY"))
         self.assertEqual(rep["transitions"][0]["new_state"], "PRIMARY")

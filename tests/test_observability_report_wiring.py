@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from agent import observability_analysis as oa
 from agent import report_stage, skills
 from agent.common import Layout
+from agent.report_order import strip_numbers
 
 ROOT = Path(__file__).resolve().parents[1]
 DAY = "2026-10-12"
@@ -125,7 +126,7 @@ class NodeReportWiring(unittest.TestCase):
         store = Store(items_for(layout, query_stats=QUERY_STATS, index_stats=index_stats(["a_1"])))
         answer = "# Report\n\n## Top 10 workload queries by total execution time\n\ninvented\n\n## Index review\n\nok\n"
         result, prompt = run_report(store, layout, answer)
-        md = result["report_md"]
+        md = strip_numbers(result["report_md"])  # sections are numbered: "## 2. Title"
         self.assertIn('label="observability_analysis"', prompt)
         self.assertIn("Index review", prompt)  # NODE_PROMPT instructions
         self.assertEqual(md.count("## Top 10 workload queries by total execution time"), 1)
@@ -163,7 +164,7 @@ class NodeReportWiring(unittest.TestCase):
         store = Store(items_for(layout, query_stats=QUERY_STATS, index_stats=big))
         result, prompt = run_report(store, layout, max_chars=12000)
         self.assertNotIn('label="observability_analysis"', prompt)
-        self.assertIn("## Top 10 workload queries by total execution time", result["report_md"])
+        self.assertIn("## Top 10 workload queries by total execution time", strip_numbers(result["report_md"]))
         self.assertIn("350 more index(es) not shown", result["report_md"])
 
 

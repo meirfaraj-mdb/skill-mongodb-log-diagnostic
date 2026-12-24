@@ -4,10 +4,10 @@ These are standalone scripts for customers who can't give the agent credentials.
 
 | Script | Runs where | Collects | Needs |
 |---|---|---|---|
-| `mongodb_collect_observability.js` | `mongosh`, on **each node** | `$queryStats`; for every non-system db/collection: indexes, `$indexStats`, `$collStats` (storage, latency, queryExecStats, count) | mongosh 2.x; MongoDB 8.0+ for `$queryStats` (7.0.12+ on Atlas) |
 | `atlas_collect_observability.py` | any host with HTTPS to Atlas | process + disk metrics (same 77 measurements the agent requests), Performance Advisor per process, Query Shape Insights for 24 h, cluster drop-index/schema advice | Python 3.9+, standard library only |
-| `opsmanager_collect_observability.py` | any host with HTTPS to Ops Manager | host metrics (all measurements) + disk partitions (+ per-db metrics if requested), Performance Advisor (+ optional redacted slow logs) | Python 3.9+, standard library only |
-| `run_mongosh_all_nodes.sh` | jump host | runs the JS on every `host:port` in a file | mongosh |
+| [`curl/01`–`06`](curl/README.md) | any host with HTTPS to Atlas | one feature per folder: processes, logs, metrics, Performance Advisor, Query Shape Insights, cluster advisor | bash or Windows `cmd`, curl |
+| [`curl/07`, `08`, `11`](curl/README.md) | jump host with access to each node | `$queryStats`; `$indexStats` and index definitions; `$collStats` | mongosh 2.x; MongoDB 8.0+ for `$queryStats` (7.0.12+ on Atlas) |
+| [`curl/09`, `10`](curl/README.md) | any host with HTTPS to Ops Manager | host and disk metrics; Performance Advisor | bash or Windows `cmd`, curl |
 
 The output goes in the same per-node layout the agent reads in `existing_bucket` mode, so the customer can upload the folder into the bucket prefix as is:
 
@@ -16,7 +16,7 @@ The output goes in the same per-node layout the agent reads in `existing_bucket`
 <out>/<YYYY-MM-DD>/cluster/manifests/*.json        # run receipts: status, windows, errors, file list
 ```
 
-`<host_dir>` is the sanitized hostname, the same name the log downloader uses. If the folder names have to match your log folders, set `MDIAG_HOST_DIR` (JS) or `--host-dir-format` (Ops Manager).
+`<host_dir>` is the sanitized hostname, the same name the log downloader uses. If the folder names have to match your log folders, add the folder name as the last column (`host_dir`) of the hosts file used by the `curl/` scripts.
 
 ## 1. MongoDB (mongosh, per node)
 
@@ -30,15 +30,19 @@ db.getSiblingDB("admin").createUser({ user: "diag_reader", pwd: passwordPrompt()
 ```
 (`clusterMonitor` also works. For HMAC-transformed query stats, add `queryStatsReadTransformed`.)
 
+One script per feature. Each one runs on every `host:port` in `hosts.txt`:
+
 ```bash
-export MDIAG_OUT_DIR=./observability-manual MDIAG_TIMEZONE=Asia/Jerusalem
-mongosh "mongodb://node1:27017/?directConnection=true&tls=true" -u diag_reader --file mongodb_collect_observability.js
-# or for all nodes:
-MDIAG_USER=diag_reader ./run_mongosh_all_nodes.sh hosts.txt
+cd curl
+export MDIAG_USER=diag_reader HOSTS_FILE=./hosts.txt MDIAG_OUT=./observability-manual
+./07_mongosh_query_stats/run.sh     # $queryStats
+./08_mongosh_index_stats/run.sh     # $indexStats + index definitions
+./11_mongosh_coll_stats/run.sh      # $collStats
 ```
-- Connect **directly** to each data-bearing node. `$indexStats` and `$collStats` are node-local. `secondaryPreferred` is set so secondaries work.
-- Sharded clusters: also run it on each `mongos`, because routed queries appear in `$queryStats` on the mongos. Set `MDIAG_SKIP=index_definitions,index_stats,coll_stats` there.
-- Useful settings: `MDIAG_INCLUDE_DBS` / `MDIAG_EXCLUDE_DBS`, `MDIAG_MAX_COLLECTIONS` (5000), `MDIAG_MAX_QUERY_STATS` (1000, sorted by total exec time — same cap as the agent), `MDIAG_QUERYSTATS_HMAC_KEY` (hashes field and collection names), `MDIAG_WT_DETAILS=true` (full WiredTiger blobs; off by default, only reusable-space bytes are kept).
+- The scripts connect **directly** to each node. `$indexStats` and `$collStats` are node-local.
+- Sharded clusters: list each `mongos` too, with type `SHARD_MONGOS`, because routed queries appear in `$queryStats` on the mongos. `08` and `11` skip those lines.
+- `07` keeps the top 1000 shapes by total exec time and skips nodes that already have shapes (`MDIAG_REFRESH=1` to collect again). `MDIAG_WT_DETAILS=1` makes `11` keep the full WiredTiger blobs.
+- To run one `.js` file on one node without `run.sh`, see [`curl/README.md`](curl/README.md).
 
 ## 2. Atlas API
 
@@ -56,21 +60,24 @@ python3 atlas_collect_observability.py --group-id <projectId> --cluster-name <cl
 ## 3. Ops Manager / Cloud Manager API
 
 ```bash
-export OM_PUBLIC_KEY=... OM_PRIVATE_KEY=...
-python3 opsmanager_collect_observability.py --base-url https://opsmanager:8443 --group-id <projectId> --cluster-name <name> --list
-python3 opsmanager_collect_observability.py --base-url https://opsmanager:8443 --group-id <projectId> \
-        --cluster-name <name> --timezone Asia/Jerusalem --ca-file corp-ca.pem --out ./observability-manual
+cd curl
+export OM_BASE_URL=https://opsmanager:8443 OM_GROUP_ID=<projectId> OM_PUBLIC_KEY=... OM_PRIVATE_KEY=...
+export OM_CA_FILE=corp-ca.pem       # only for a private CA
+./09_opsmanager_metrics/run.sh --list   # saves the hosts and their hostIds
+# write "hostId hostname:port" lines in hosts.txt, then:
+./09_opsmanager_metrics/run.sh
+./10_opsmanager_advisor/run.sh
 ```
-- `--list` shows the clusters and the matched hosts (with host IDs) before anything is collected.
-- The Ops Manager API has no query statistics. Run the mongosh script for `$queryStats`.
-- Disk partition metrics need hardware monitoring on the host. If they're missing, the run still succeeds and records them in `disk_errors`.
-- The receipt includes `agent_config_hint` (`OBSERVABILITY_HOSTS`, `OPS_MANAGER_HOST_IDS`) in case you later switch to the agent's live mode.
-- `--slow-query-logs N` is opt-in. Structured log lines are parsed and reduced to query shapes, and unstructured lines are removed.
+- The Ops Manager API has no query statistics. Run `07_mongosh_query_stats` for `$queryStats`.
+- Disk partition metrics need hardware monitoring on the host. If they're missing, the host metrics are still written.
 
-## Security behaviour (all scripts)
+## Security behaviour of `atlas_collect_observability.py`
+
+The `curl/` scripts are read-only too and keep secrets off the command line, but they **don't redact**: the answers are saved as is and can contain literal values. See the security notes in [`curl/README.md`](curl/README.md).
+
 - Read-only: no writes, no profiler or parameter changes, no document reads.
 - Secrets are never written: keys come from env vars or a prompt. Output and receipts never contain keys, tokens or connection strings.
-- Redaction (on by default, `--no-redact` / `MDIAG_REDACT=false` to disable) uses the same rules as the agent. Query literals in filters, pipelines, predicates and partial filters become `?`. Client IPs, `remote`, `comment`, raw examples and credential-bearing URIs are dropped. Only the application name of the client is kept.
+- Redaction (on by default, `--no-redact` to disable) uses the same rules as the agent. Query literals in filters, pipelines, predicates and partial filters become `?`. Client IPs, `remote`, `comment`, raw examples and credential-bearing URIs are dropped. Only the application name of the client is kept.
 - HTTPS only, the API host only (pagination can't follow links to another host), and retries with backoff on 429/5xx.
 - Each item fails on its own: the error is recorded in the file or receipt, and the exit code is `2` (partial). Data is never made up to fill a gap.
 - Review the folder before sharing. `jq` or `grep` on `?` and on your own sensitive field names is a quick check.
