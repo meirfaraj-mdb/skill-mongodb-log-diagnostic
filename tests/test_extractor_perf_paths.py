@@ -31,7 +31,9 @@ ROUTINE = '{"t":{"$date":"2026-10-30T00:02:00.000Z"},"s":"I","c":"NETWORK","id":
 def run_extractor(text: str, *extra: str, env=None, stdin=False) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "out"
-        cmd = [sys.executable, str(SCRIPTS / "extract_mongodb_log.py"), "--output", str(out), "--slow-ms", "100", *extra]
+        # Content tests read the plain JSON; compression has its own tests (test_extraction_compression.py).
+        cmd = [sys.executable, str(SCRIPTS / "extract_mongodb_log.py"), "--output", str(out), "--slow-ms", "100",
+               "--no-compress", *extra]
         if stdin:
             subprocess.run(cmd + ["--input-name", "node-input.gz", "-"], input=text.encode(), check=True,
                            capture_output=True, env=env)

@@ -160,11 +160,12 @@ def _compact(payload: dict, max_groups: int = 60) -> dict:
 
 
 def _load_extract(store, layout: Layout, date: str, host_dir: str, log_name: str, name: str):
-    key = layout.extract(date, host_dir, log_name, name)
+    from .common import extract_key, read_extract_text
+    key = extract_key(store, layout.extract(date, host_dir, log_name, name))  # <name>.gz first, else plain
     if not store.exists(key):
         return None, key
     started = time.monotonic()
-    text = store.get_text(key)
+    text = read_extract_text(store, key)
     fetched = time.monotonic()
     doc = json.loads(text)  # one C call holding the GIL: ~0.6 s for 40 MB
     if len(text) > 5_000_000:
@@ -179,7 +180,8 @@ def discover_nodes(store, layout: Layout, log_date: str) -> list[tuple[str, str]
     nodes = set()
     for key in store.list_keys(day):
         parts = key[len(day):].split("/")
-        if len(parts) == 4 and parts[1] == "extracts" and parts[3] == "extractionOccurence.json":
+        if len(parts) == 4 and parts[1] == "extracts" and parts[3] in ("extractionOccurence.json",
+                                                                       "extractionOccurence.json.gz"):
             nodes.add((parts[0], parts[2]))
     return sorted(nodes)
 

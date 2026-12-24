@@ -223,7 +223,9 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="extract-", dir=WORK_DIR))
     try:
-        if skip_existing and all(store.exists(key) for key in targets.values()) and store.exists(manifest_key):
+        # An extract is complete in either form: compressed (<name>.gz, default) or plain.
+        if skip_existing and all(store.exists(key) or store.exists(key + ".gz") for key in targets.values()) \
+                and store.exists(manifest_key):
             try:
                 saved = work / MANIFEST
                 store.download(manifest_key, saved)
@@ -237,6 +239,9 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
         cmd = [sys.executable, str(skill_dir / "scripts" / "extract_mongodb_log.py"),
                "--output", str(out_dir), "--slow-ms", str(slow_ms)]
         logger.info("Running one extractor for %s/%s (%s source files)", host_dir, log_name, len(keys))
+        from .common import extract_compression_enabled
+        if not extract_compression_enabled():
+            cmd.append("--no-compress")  # plain .json extracts (MONGODB_LOG_DIAG_EXTRACT_COMPRESS=false)
         if _stream_enabled():
             # Decompressed bytes go straight to the extractor: no node-input.gz re-compression.
             # --input-name keeps the recorded input file name identical to the file path below.
@@ -256,14 +261,16 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
                     " | ".join(line.strip() for line in timings.splitlines()
                                if line.strip().startswith(("JSON reader", "Loading log", "Writing output", "Total extraction"))))
         for name in targets:
-            if not (out_dir / name).is_file():
+            if (out_dir / (name + ".gz")).is_file():
+                targets[name] += ".gz"  # compressed extract (default since parser 1.13)
+            elif not (out_dir / name).is_file():
                 raise RuntimeError(f"Extractor did not produce {name}")
         uploaded = {}
         metadata = {"host": entry.get("host", host_dir), "log-name": log_name,
                     "log-date": log_date, "source-file-count": str(len(keys)), "slow-ms": slow_ms}
         for name, key in targets.items():
-            path = out_dir / name
-            uploaded[name] = store.upload(path, key, CONTENT_TYPES[path.suffix], metadata)
+            path = out_dir / key.rsplit("/", 1)[-1]
+            uploaded[name] = store.upload(path, key, CONTENT_TYPES.get(path.suffix, "application/gzip"), metadata)
         saved = work / MANIFEST
         saved.write_text(json.dumps(expected, indent=2), encoding="utf-8")
         store.upload(saved, manifest_key, "application/json", metadata)

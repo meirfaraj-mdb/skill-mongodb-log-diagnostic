@@ -20,12 +20,14 @@ from typing import Any, Iterable
 try:
     from ftdc_decoder import decode_ftdc_bytes, emit_source_debug
     from driver_compatibility import DriverCompatibilityAccumulator, extract_driver_compatibility
+    from query_shape_constants import mark_group_literals, track_group_literals, with_literals
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from query_shape_constants import mark_group_literals, track_group_literals, with_literals
     from ftdc_decoder import decode_ftdc_bytes, emit_source_debug
     from driver_compatibility import DriverCompatibilityAccumulator, extract_driver_compatibility
 
-VERSION = "1.12"
+VERSION = "1.13"
 
 
 def _select_fast_loads():
@@ -351,6 +353,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ftdc-window-minutes", type=int, default=5, help="Correlation window around find issues")
     p.add_argument("--debug-ftdc-json", action="store_true", help="Print the loaded FTDC source JSON or decoded source records to stderr")
     p.add_argument("--input-name", help="File name recorded for input '-' (decompressed log streamed on stdin)")
+    p.add_argument("--no-compress", action="store_true",
+                   help="Write plain extractionOccurence.json / extractionshort.json (default: .json.gz, gzip; "
+                        "also MONGODB_LOG_DIAG_EXTRACT_COMPRESS=false)")
     return p.parse_args()
 
 
@@ -544,7 +549,8 @@ def _command_shape(attr: dict[str, Any]) -> dict[str, Any] | None:
     source = origin if isinstance(origin, dict) else command
     if not isinstance(source, dict):
         return None
-    shaped = query_shape(source, keep_options=True)
+    # 1.13: the shape remembers digests of its literals so constant values can be marked ?(S) per group.
+    shaped = with_literals(query_shape(source, keep_options=True), source, OPTION_VALUE_KEYS, SENSITIVE_QUERY_KEYS)
     if source is origin and isinstance(command, dict) and "getMore" in command:
         extra = {k: _option_value(command[k]) for k in ("batchSize", "maxTimeMS", "maxAwaitTimeMS") if k in command}
         if extra:
@@ -1750,6 +1756,7 @@ class StreamingSummary:
                                                     "segments": collections.Counter(), "read_preferences": collections.Counter()}
         state["count"] += 1
         segment = self.repl_segment  # 1.12: node state at execution time, resolved in finish()
+        track_group_literals(state, event.get("query_shape"))  # 1.13: same-value placeholders (?(S))
         state["segments"][segment] += 1
         mode = event.get("read_preference")
         if mode:
@@ -2029,6 +2036,7 @@ class StreamingSummary:
 
     def finish(self) -> dict[str, Any]:
         segment_states = self._segment_states()
+        mark_group_literals(self.slow_groups.values())  # 1.13: "?" -> "?(S)" where the literal never changed
         errors = [self._error_output(state) for state in self.error_groups.values()]
         errors.sort(key=lambda item: (-item["count"], item["fingerprint"]))
         repeated = [item for item in errors if item["count"] >= 2]
@@ -2183,8 +2191,10 @@ def main() -> int:
     step_started = time.perf_counter(); extracted = analyzer.finish(); print(f"Summarizing records: {time.perf_counter() - step_started:.3f}s", file=sys.stderr)
     extracted["ftdc"] = ftdc
     payload = {"schema_version": VERSION, "metadata": {"parser_version": VERSION, "slow_threshold_ms": args.slow_ms, "bucket_minutes": args.bucket_minutes, "time_range": {"first": analyzer.first_timestamp, "last": analyzer.last_timestamp}, "input_files": [input_names[p] for p in args.inputs]}, "mongodbServer": server_info(driver), "driverCompatibility": driver_compatibility, "quality": parsed_quality, **extracted}
-    occurrence_path = args.output / "extractionOccurence.json"; short_path = args.output / "extractionshort.json"
-    occurrence_path.write_text(_formatted_extraction_json(payload), encoding="utf-8"); short_path.write_text(_formatted_extraction_json(_without_occurrence_details(payload)), encoding="utf-8")
+    # 1.13: gzip by default (extractionOccurence.json.gz / extractionshort.json.gz); --no-compress keeps plain JSON.
+    from extraction_output import compression_enabled, output_paths, write_text as write_extraction
+    occurrence_path, short_path = output_paths(args.output, compression_enabled(getattr(args, "no_compress", False)))
+    write_extraction(occurrence_path, _formatted_extraction_json(payload)); write_extraction(short_path, _formatted_extraction_json(_without_occurrence_details(payload)))
     handoff = ["# MongoDB Log Extraction Handoff", "", f"Records parsed: {quality['parsed_records']}", f"Records skipped: {quality['skipped_records']}", f"MongoDB server version: {driver.mongodb_full_version or driver.mongodb_version or 'unknown'}", f"Driver log records: {driver_compatibility['count']}", f"Incompatible driver groups: {driver_compatibility['incompatible_count']}", f"Time range: {analyzer.first_timestamp} to {analyzer.last_timestamp}", "", "Use extractionOccurence.json for full diagnostics with occurrence details. Use extractionshort.json for the compact handoff without occurrence arrays. Do not inspect the raw log directly."]
     (args.output / "handoff.md").write_text("\n".join(handoff) + "\n", encoding="utf-8")
     print(f"Writing output: {time.perf_counter() - step_started:.3f}s", file=sys.stderr); print(f"Total extraction: {time.perf_counter() - total_started:.3f}s", file=sys.stderr)
