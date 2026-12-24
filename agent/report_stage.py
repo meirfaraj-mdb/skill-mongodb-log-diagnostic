@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, summary_links
+from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, report_parallel, summary_links
 from . import notifications as _notifications
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
@@ -1712,11 +1712,52 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
     return cluster_uri, trend_uri
 
 
+def _generate_node_reports(store, layout, llm, new_llm, system_prompt, log_date: str, pending, max_chars, config,
+                           rules, failed: list) -> dict[int, dict | None]:
+    """Reports of the ``pending`` (index, host, log) nodes, several model calls at a time (report_parallel).
+
+    Same prompts, same post-processing and same result order as one node after the other."""
+    from concurrent.futures import ThreadPoolExecutor
+    limit = report_parallel.calls(config)
+
+    def one(node, node_llm):
+        index, host, name = node
+        errors: list = []
+        try:
+            result = report_node(store, layout, node_llm, system_prompt, log_date, host, name, max_chars,
+                                 config=config, rules=rules)
+        except Exception as error:
+            result = _node_failure(store, layout, log_date, host, name, error, config, errors)
+        return index, result, errors
+
+    def in_thread(node):
+        with report_parallel.slots.take(limit, memory=True), report_parallel.turn.hold():
+            return one(node, report_parallel.Overlapping(new_llm()))  # one HTTP session per node
+
+    if limit < 2:
+        done = [one(node, llm) for node in pending]
+    else:
+        logger.info("Node reports: %d to generate, up to %d model calls at a time", len(pending), limit)
+        with report_parallel.turn.released(), \
+                ThreadPoolExecutor(min(limit, len(pending)), thread_name_prefix="report-node") as pool:
+            done = list(pool.map(in_thread, pending))
+    for _, _, errors in done:
+        failed.extend(errors)
+    return {index: result for index, result, _ in done}
+
+
 def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = False) -> dict:
+    with report_parallel.turn.hold():
+        return _run(config, log_date, store, llm, summary_only)
+
+
+def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
     from .providers import get_llm, get_store
     layout = Layout.from_config(config)
     store = store or get_store(config)
-    llm = llm or get_llm(config)
+    given = llm
+    llm = given or get_llm(config)
+    new_llm = lambda: given or get_llm(config)  # noqa: E731
     nodes = discover_nodes(store, layout, log_date)
     if not nodes:
         raise RuntimeError(f"No extractions found for {log_date}")
@@ -1743,6 +1784,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     batch = getattr(llm, "batch", False) is True and hasattr(llm, "generate_many")
     slots: dict[int, dict | None] = {}
     prepared: list[tuple[int, str, str, dict]] = []
+    pending: list[tuple[int, str, str]] = []
     # Checked one node at a time: a complete stored report is kept, anything else is regenerated.
     for index, (host, name) in enumerate(nodes):
         stored, reason = node_report_state(store, layout, log_date, host, name) if node_skip_existing \
@@ -1756,15 +1798,17 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                     len(nodes), diag.fmt(diag.snapshot()))
         regenerate_reasons[f"{host}/{name}"] = reason
         regenerated += 1
+        if not batch:
+            pending.append((index, host, name))
+            continue
         try:
-            if batch:
-                prepared.append((index, host, name, prepare_node_report(
-                    store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
-            else:
-                slots[index] = report_node(store, layout, llm, system_prompt, log_date,
-                                           host, name, max_chars, config=config, rules=rules)
+            prepared.append((index, host, name, prepare_node_report(
+                store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
         except Exception as error:
             slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
+    if pending:
+        slots.update(_generate_node_reports(store, layout, llm, new_llm, system_prompt, log_date, pending, max_chars,
+                                            config, rules, failed))
     if prepared:
         logger.info("Node reports via the Batch API nodes=%d", len(prepared))
         answers = llm.generate_many(system_prompt, [ctx["user"] for _, _, _, ctx in prepared])
@@ -1776,6 +1820,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             except Exception as error:
                 slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
     results.extend(slots[i] for i in sorted(slots) if slots[i] is not None)
+    if report_parallel.calls(config) > 1:  # other clusters go on while this one waits for its summary
+        llm = report_parallel.Overlapping(llm, report_parallel.calls(config))
     cluster_uri, trend_uri, node_reports_uri = None, None, None
     source = _cluster_summary_source(config)
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1

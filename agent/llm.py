@@ -26,6 +26,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import random
 import subprocess
 import tempfile
 import time
@@ -251,9 +252,9 @@ class VertexLLM:
             if stream:
                 body = {**body, "stream": True} if self.is_claude else body
                 # (connect, read): read is the maximum silence between two streamed chunks, not a total.
-                resp = self.session.post(url, json=body, timeout=(30, self.timeout), stream=True)
+                resp = self._send(url, json=body, timeout=(30, self.timeout), stream=True)
             else:
-                resp = self.session.post(url, json=body, timeout=self.timeout)
+                resp = self._send(url, json=body, timeout=self.timeout)
         except Exception as exc:
             logger.error("Vertex request transport failed project=%s location=%s model=%s endpoint=%s elapsed_seconds=%.1f error_type=%s",
                          self.project, self.location, self.model, url,
@@ -264,6 +265,20 @@ class VertexLLM:
         finally:
             if stream and hasattr(resp, "close"):
                 resp.close()
+
+    def _send(self, url: str, **kwargs):
+        """POST, sent again after 429 (quota) and 503 (overloaded): the model has not started, and giving up
+        would replace the node report by its partial fallback. Waits about 2.5 minutes in total."""
+        for attempt in range(6):
+            resp = self.session.post(url, **kwargs)
+            if resp.status_code not in (429, 503) or attempt == 5:
+                return resp
+            delay = _EndpointMessages._retry_delay(resp, attempt) if (getattr(resp, "headers", None) or {}).get(
+                "retry-after") else min(60, 5 * 2 ** attempt) * random.uniform(0.8, 1.2)
+            logger.warning("Vertex HTTP %s model=%s: retry %d/5 in %.0fs", resp.status_code, self.model, attempt + 1, delay)
+            if hasattr(resp, "close"):
+                resp.close()
+            time.sleep(delay)
 
     def _handle_response(self, resp, url: str, started: float, stream: bool) -> dict:
         headers = getattr(resp, "headers", {}) or {}
