@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-_SAVED_ENV = {key: os.environ.get(key) for key in ("SKILLS_DIR", "DIAG_SKILL_DIR", "WORK_DIR")}
+_SAVED_ENV = dict(os.environ)  # this file runs at import: everything it changes is restored at the end
 os.environ["SKILLS_DIR"] = str(ROOT / "skills")
 
 # ---- stub diagnostic skill (same output contract as scripts/extract_mongodb_log.py) --------------
@@ -72,6 +72,7 @@ class FakeAtlas:
     def download_log(self, group, host, log, start, end):
         FakeAtlas.calls.append((host, start)); assert end - start in (82800, 86400, 90000)
         return io.BytesIO(gzip.compress(("\n".join(["{}"] * DAY_LINES[START_TO_DAY[start]])).encode()))
+_REAL_ATLAS_CLIENT, _REAL_GET_STORE = atlas.AtlasClient, providers.get_store
 atlas.AtlasClient = FakeAtlas
 
 class NotFound(Exception):
@@ -216,6 +217,7 @@ check_outputs(store.list_keys(""), "p", store.get_text, fl, out)
 print("Local pipeline OK")
 
 # ---- 4. cloud detection + secrets ----------------------------------------------------------------
+os.environ.pop("CLOUD_PROVIDER", None)  # set to gcp when another test imported google_adk_agent
 os.environ["ATLAS_SECRET_ID"] = "arn:aws:secretsmanager:us-east-1:1:secret:x"; assert providers.detect_cloud() == "aws"
 os.environ["ATLAS_SECRET_ID"] = "projects/p/secrets/x"; assert providers.detect_cloud() == "gcp"
 os.environ["CLOUD_RUN_JOB"] = "j"; os.environ["ATLAS_SECRET_ID"] = "arn:aws:x"; assert providers.detect_cloud() == "gcp"
@@ -282,8 +284,6 @@ assert extract_stage._shard(["a", "b", "c"], None, None) == ["c"]
 print("Atlas skill + sharding OK")
 print("ALL TESTS PASSED")
 
-for _key, _value in _SAVED_ENV.items():
-    if _value is None:
-        os.environ.pop(_key, None)
-    else:
-        os.environ[_key] = _value
+os.environ.clear()
+os.environ.update(_SAVED_ENV)
+providers.get_store, atlas.AtlasClient = _REAL_GET_STORE, _REAL_ATLAS_CLIENT

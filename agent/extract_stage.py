@@ -7,13 +7,18 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import os
+import queue
 import re
 import shutil
 import subprocess
 import threading
 import sys
 import tempfile
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 from .common import EXTRACT_FILES, WORK_DIR, Layout, logger
@@ -175,11 +180,57 @@ def _stream_enabled() -> bool:
     return os.environ.get("MONGODB_LOG_DIAG_EXTRACT_STREAM", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _run_streaming(cmd, cwd, blocks, timeout_s, work):
+READ_AHEAD_BLOCKS = 32  # decompressed MiB buffered per node while the extractor is busy
+
+
+def read_ahead(blocks, size: int = READ_AHEAD_BLOCKS):
+    """Same blocks, produced by a thread: storage latency overlaps with parsing instead of adding to it."""
+    buffer: queue.Queue = queue.Queue(maxsize=size)
+    stop = threading.Event()
+    end = object()
+
+    def put(item) -> bool:
+        while not stop.is_set():
+            try:
+                buffer.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def produce():
+        try:
+            for block in blocks:
+                if not put((block, None)):
+                    return
+            put((end, None))
+        except BaseException as error:  # raised again by the consumer
+            put((end, error))
+        finally:
+            close = getattr(blocks, "close", None)
+            if callable(close):
+                close()  # releases the open source in the thread that uses it
+
+    thread = threading.Thread(target=produce, name="extract-read-ahead", daemon=True)
+    thread.start()
+    try:
+        while True:
+            block, error = buffer.get()
+            if error is not None:
+                raise error
+            if block is end:
+                return
+            yield block
+    finally:
+        stop.set()
+        thread.join(timeout=30)
+
+
+def _run_streaming(cmd, cwd, blocks, timeout_s, work, env=None):
     """Run the extractor reading stdin; feed it blocks; enforce the timeout. Returns (rc, stderr)."""
     err_path = work / "extractor.stderr"
     with open(err_path, "wb") as err, open(os.devnull, "wb") as out:
-        proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
         expired = threading.Event()
 
         def _expire():
@@ -212,7 +263,7 @@ def _run_streaming(cmd, cwd, blocks, timeout_s, work):
 
 def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: float,
                 skill_dir: Path, skip_existing: bool = True,
-                timeout_s: int = 3 * 3600) -> dict:
+                timeout_s: int = 3 * 3600, workers: int | None = None) -> dict:
     entry = group_logs([entry])[0]
     host_dir, log_name = entry["host_dir"], entry["log_name"]
     keys = entry["source_keys"]
@@ -223,7 +274,9 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="extract-", dir=WORK_DIR))
     try:
-        if skip_existing and all(store.exists(key) for key in targets.values()) and store.exists(manifest_key):
+        # An extract is complete in either form: compressed (<name>.gz, default) or plain.
+        if skip_existing and all(store.exists(key) or store.exists(key + ".gz") for key in targets.values()) \
+                and store.exists(manifest_key):
             try:
                 saved = work / MANIFEST
                 store.download(manifest_key, saved)
@@ -234,18 +287,25 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
                 logger.warning("Unreadable source manifest for %s; re-extracting", host_dir)
         validate_skill_bundle(skill_dir)
         out_dir = work / "out"
-        cmd = [sys.executable, str(skill_dir / "scripts" / "extract_mongodb_log.py"),
+        # Lower priority: the web worker of Agent Engine must still answer its health checks and keep-alives.
+        nice = [shutil.which("nice"), "-n", "5"] if shutil.which("nice") else []
+        cmd = [*nice, sys.executable, str(skill_dir / "scripts" / "extract_mongodb_log.py"),
                "--output", str(out_dir), "--slow-ms", str(slow_ms)]
         logger.info("Running one extractor for %s/%s (%s source files)", host_dir, log_name, len(keys))
+        from .common import extract_compression_enabled
+        if not extract_compression_enabled():
+            cmd.append("--no-compress")  # plain .json extracts (MONGODB_LOG_DIAG_EXTRACT_COMPRESS=false)
+        env = None if workers is None else {**os.environ, "MONGODB_LOG_DIAG_EXTRACT_WORKERS": str(workers)}
         if _stream_enabled():
             # Decompressed bytes go straight to the extractor: no node-input.gz re-compression.
             # --input-name keeps the recorded input file name identical to the file path below.
-            rc, stderr = _run_streaming(cmd + ["--input-name", "node-input.gz", "-"], str(skill_dir),
-                                        iter_input_blocks(store, keys, work), timeout_s, work)
+            with closing(read_ahead(iter_input_blocks(store, keys, work))) as blocks:
+                rc, stderr = _run_streaming(cmd + ["--input-name", "node-input.gz", "-"], str(skill_dir),
+                                            blocks, timeout_s, work, env)
         else:
             local_log = assemble_input(store, keys, work)
             proc = subprocess.run(cmd + [str(local_log)], cwd=str(skill_dir), capture_output=True,
-                                  text=True, timeout=timeout_s)
+                                  text=True, timeout=timeout_s, env=env)
             rc, stderr = proc.returncode, proc.stderr
         if rc != 0:
             raise RuntimeError(f"Extractor failed rc={rc}: {stderr[-2000:]}")
@@ -254,16 +314,18 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
         logger.info("Extractor %s for %s/%s: parser=%s input=%s %s", "finished", host_dir, log_name,
                     extractor_version(skill_dir), "stream" if _stream_enabled() else "file(gzip-1)",
                     " | ".join(line.strip() for line in timings.splitlines()
-                               if line.strip().startswith(("JSON reader", "Loading log", "Writing output", "Total extraction"))))
+                               if line.strip().startswith(("JSON reader", "Parallel extraction", "Loading log", "Writing output", "Total extraction"))))
         for name in targets:
-            if not (out_dir / name).is_file():
+            if (out_dir / (name + ".gz")).is_file():
+                targets[name] += ".gz"  # compressed extract (default since parser 1.13)
+            elif not (out_dir / name).is_file():
                 raise RuntimeError(f"Extractor did not produce {name}")
         uploaded = {}
         metadata = {"host": entry.get("host", host_dir), "log-name": log_name,
                     "log-date": log_date, "source-file-count": str(len(keys)), "slow-ms": slow_ms}
         for name, key in targets.items():
-            path = out_dir / name
-            uploaded[name] = store.upload(path, key, CONTENT_TYPES[path.suffix], metadata)
+            path = out_dir / key.rsplit("/", 1)[-1]
+            uploaded[name] = store.upload(path, key, CONTENT_TYPES.get(path.suffix, "application/gzip"), metadata)
         saved = work / MANIFEST
         saved.write_text(json.dumps(expected, indent=2), encoding="utf-8")
         store.upload(saved, manifest_key, "application/json", metadata)
@@ -284,22 +346,95 @@ def extractor_version(skill_dir: Path) -> str | None:
     return match.group(1) if match else None
 
 
-def _shard(items: list, index: int | None, count: int | None) -> list:
+def _shard(items: list, index: int | None, count: int | None, offset: int = 0) -> list:
+    """This task's share. ``offset``: number of nodes of the clusters before this one, so that the
+    round robin goes on across clusters instead of starting at task 0 for each of them."""
     index = int(os.environ.get("CLOUD_RUN_TASK_INDEX", 0)) if index is None else index
     count = int(os.environ.get("CLOUD_RUN_TASK_COUNT", 1)) if count is None else count
     if count < 1 or not 0 <= index < count:
         raise ValueError("Invalid extraction shard index/count")
-    return items[index::count]
+    return items[(index - offset) % count::count]
 
 
-def run(config: dict, log_date: str, logs: list[dict] | None = None,
-        skip_existing: bool = True, store=None, shard_index: int | None = None,
-        shard_count: int | None = None) -> dict:
-    skill_dir = diagnostic_skill_dir()
-    layout = Layout.from_config(config)
-    if store is None:
-        from .providers import get_store
-        store = get_store(config)
+def _fargate_vcpus() -> float | None:
+    """vCPUs of the ECS task. Fargate sets no CPU quota in the container, so only the metadata endpoint knows."""
+    uri = os.environ.get("ECS_CONTAINER_METADATA_URI_V4")
+    if not uri:
+        return None
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # link-local: never through a proxy
+        with opener.open(uri + "/task", timeout=2) as response:
+            return float(json.load(response)["Limits"]["CPU"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _container() -> dict:
+    """Container accounting of agent/runtime_diagnostics.py (cgroup v1 or v2); empty when unknown."""
+    try:
+        from .runtime_diagnostics import cgroup_snapshot
+        return cgroup_snapshot()
+    except Exception:  # noqa: BLE001 - sizing hints only
+        return {}
+
+
+def _cpu_budget() -> int:
+    """Worker processes per extractor: MONGODB_LOG_DIAG_EXTRACT_WORKERS, or the CPUs of the container (at most 8)."""
+    setting = os.environ.get("MONGODB_LOG_DIAG_EXTRACT_WORKERS", "auto").strip().lower() or "auto"
+    if setting != "auto":
+        return max(1, int(setting))
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:  # macOS, Windows
+        cpus = os.cpu_count() or 1
+    for limit in (_container().get("cpu_limit"), _fargate_vcpus()):
+        if limit:
+            cpus = min(cpus, math.ceil(limit))
+    return max(1, min(cpus, 8))
+
+
+def _free_memory_mb() -> float | None:
+    """Memory the container (or machine) can still give, or None when unknown (macOS)."""
+    free = []
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                free.append(int(line.split()[1]) / 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    container = _container()
+    if container.get("mem_limit_mb") and container.get("mem_mb") is not None:
+        free.append(container["mem_limit_mb"] - container["mem_mb"])
+    return min(free) if free else None
+
+
+AUTO_NODES = 2  # one node can use every CPU; the second one fills the gaps (storage, merge, small logs)
+# Measured on 500 MB logs: 415 MB with 1 worker, 775 MB with 4, 1155 MB with 8. Rounded up.
+NODE_MB, WORKER_MB = 600, 110
+
+
+def _node_plan(nodes: int) -> tuple[int, int]:
+    """(nodes extracted at the same time, worker processes of each) for one container.
+
+    Every extractor may use all CPUs, so the last or largest node never runs on one core while others idle.
+    Automatic values shrink to 80% of the free memory: fewer nodes first, then fewer workers."""
+    workers = _cpu_budget()
+    setting = os.environ.get("MONGODB_LOG_DIAG_EXTRACT_NODE_CONCURRENCY", "auto").strip().lower() or "auto"
+    parallel = min(workers, AUTO_NODES) if setting == "auto" else max(1, int(setting))
+    parallel = max(1, min(parallel, nodes))
+    free = _free_memory_mb()
+    if free is not None:
+        usable = free * 0.8
+        if setting == "auto":
+            while parallel > 1 and parallel * (NODE_MB + workers * WORKER_MB) > usable:
+                parallel -= 1
+        if (os.environ.get("MONGODB_LOG_DIAG_EXTRACT_WORKERS", "auto").strip().lower() or "auto") == "auto":
+            workers = max(1, min(workers, int((usable / parallel - NODE_MB) // WORKER_MB)))
+    return parallel, workers
+
+
+def _select_nodes(store, layout: Layout, log_date: str, logs: list[dict] | None) -> list[dict]:
+    """Node groups of one cluster for the day, in a stable order."""
     discovered = discover_logs(store, layout, log_date)
     if logs is None:
         logs = discovered
@@ -309,18 +444,50 @@ def run(config: dict, log_date: str, logs: list[dict] | None = None,
         # Explicit selections select nodes; include every staged file for those nodes.
         selected = {e["host_dir"] for e in logs}
         logs += [e for e in discovered if e["host_dir"] in selected]
-    nodes = _shard(group_logs(logs), shard_index, shard_count)
+    return group_logs(logs)
+
+
+def node_count(config: dict, log_date: str, logs: list[dict] | None = None) -> int:
+    """Number of nodes :func:`run` would distribute over the tasks for this cluster."""
+    from .providers import get_store
+    return len(_select_nodes(get_store(config), Layout.from_config(config), log_date, logs))
+
+
+def run(config: dict, log_date: str, logs: list[dict] | None = None,
+        skip_existing: bool = True, store=None, shard_index: int | None = None,
+        shard_count: int | None = None, shard_offset: int = 0) -> dict:
+    skill_dir = diagnostic_skill_dir()
+    layout = Layout.from_config(config)
+    own_store = store is None
+    if own_store:
+        from .providers import get_store
+        store = get_store(config)
+    nodes = _shard(_select_nodes(store, layout, log_date, logs), shard_index, shard_count, shard_offset)
     if not nodes:
         logger.warning("No raw logs to extract for %s in this shard", log_date)
         return {"log_date": log_date, "extracts": [], "failed": []}
     slow_ms = float(config.get("slow_ms", 1000))
     results, failed = [], []
-    for entry in nodes:
-        try:
-            results.append(extract_one(store, layout, log_date, entry, slow_ms, skill_dir, skip_existing))
-        except Exception as error:
-            logger.exception("Extraction failed for node %s", entry["host_dir"])
-            failed.append({**entry, "error": str(error)[:1000]})
+    parallel, workers = _node_plan(len(nodes))
+    local = threading.local()
+
+    def extract_node(entry):
+        node_store = store
+        if parallel > 1 and own_store:  # one cloud client per thread
+            if not hasattr(local, "store"):
+                local.store = get_store(config)
+            node_store = local.store
+        return extract_one(node_store, layout, log_date, entry, slow_ms, skill_dir, skip_existing, workers=workers)
+
+    logger.info("Extracting %d node(s): %d at a time, up to %d worker process(es) each", len(nodes), parallel, workers)
+    with ThreadPoolExecutor(parallel, thread_name_prefix="extract-node") as pool:
+        futures = [pool.submit(extract_node, entry) for entry in nodes]
+        for entry, future in zip(nodes, futures):  # results keep the node order
+            try:
+                results.append(future.result())
+            except Exception as error:
+                logger.error("Extraction failed for node %s", entry["host_dir"], exc_info=error)
+                failed.append({**entry, "error": str(error)[:1000]})
     if not results:
         raise RuntimeError(f"All extractions failed: {failed}")
     return {"log_date": log_date, "extracts": results, "failed": failed}

@@ -6,7 +6,8 @@ import re
 import time
 from datetime import datetime, timezone
 
-from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, summary_links
+from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, report_parallel, summary_links
+from . import summary_findings
 from . import notifications as _notifications
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
@@ -92,6 +93,8 @@ def build_system_prompt(rules: dict | None = None) -> str:
         "=== references/analysis-prompt.offline-cve-overlay.md ===\n" + _read_skill_text("references/analysis-prompt.offline-cve-overlay.md"),
         *_optional_skill_texts("references/resource-investigation-rules.md"),
         *_query_optimizer_texts(),
+        # Node-report section order and titles (overrides the numbering of analysis-prompt.md).
+        *_optional_skill_texts("references/node-report-structure.md"),
         # Last block: overrides the generic "Prioritize P0, P1, and P2 findings" of analysis-prompt.md.
         priority_rules.render_prompt(rules),
     ])
@@ -158,11 +161,12 @@ def _compact(payload: dict, max_groups: int = 60) -> dict:
 
 
 def _load_extract(store, layout: Layout, date: str, host_dir: str, log_name: str, name: str):
-    key = layout.extract(date, host_dir, log_name, name)
+    from .common import extract_key, read_extract_text
+    key = extract_key(store, layout.extract(date, host_dir, log_name, name))  # <name>.gz first, else plain
     if not store.exists(key):
         return None, key
     started = time.monotonic()
-    text = store.get_text(key)
+    text = read_extract_text(store, key)
     fetched = time.monotonic()
     doc = json.loads(text)  # one C call holding the GIL: ~0.6 s for 40 MB
     if len(text) > 5_000_000:
@@ -177,7 +181,8 @@ def discover_nodes(store, layout: Layout, log_date: str) -> list[tuple[str, str]
     nodes = set()
     for key in store.list_keys(day):
         parts = key[len(day):].split("/")
-        if len(parts) == 4 and parts[1] == "extracts" and parts[3] == "extractionOccurence.json":
+        if len(parts) == 4 and parts[1] == "extracts" and parts[3] in ("extractionOccurence.json",
+                                                                       "extractionOccurence.json.gz"):
             nodes.add((parts[0], parts[2]))
     return sorted(nodes)
 
@@ -723,6 +728,10 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
     metrics_payload, diffs, diff_doc = ctx["metrics_payload"], ctx["diffs"], ctx["diff_doc"]
     current_file, max_chars, baselines = ctx["current_file"], ctx["max_chars"], ctx["baselines"]
     report_md, rule_result = priority_rules.apply(report_md, decisions, rules)
+    # Section numbers are added back by report_order.apply at the end: the section checks below
+    # (SECTION_RE, CONTENTION_SECTION_RE) expect un-numbered titles.
+    from . import report_order
+    report_md = report_order.strip_numbers(report_md)
     if rule_result["removed"]:
         logger.info("Priority rules removed %d finding/action line(s) node=%s", rule_result["removed"], host_dir)
     for fix in rule_result["corrected"]:
@@ -785,6 +794,11 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
         logger.warning("Removed %d CVE ID(s) not in the offline matches node=%s: %s",
                        len(removed_cves), host_dir, ", ".join(removed_cves))
     report_md = browser_links(report_md)  # gs:// links do not open: https://storage.cloud.google.com/
+    steps.mark("report_order")
+    report_md, order_info = report_order.apply(report_md, findings, config)
+    logger.info("Node report sections ordered node=%s moved=%s dropped=%s write_conflicts=%s query_hash_rows=%d",
+                host_dir, order_info["moved"], order_info["dropped"], order_info["write_conflicts_total"],
+                order_info["query_hash_rows"])
     steps.mark("upload", chars=len(report_md))
     uploads = {"report": store.put_text(layout.report(log_date, host_dir, log_name, "report.md"),
                                         report_md, "text/markdown; charset=utf-8")}
@@ -1099,6 +1113,7 @@ CLUSTER_PROMPT = (
     "Begin with a short ## Executive summary before the findings table: "
     "three observed or plausible customer risks, the top immediate actions, "
     "and the main uncertainty or missing evidence. Do not assert unverified impact. "
+    "Never list P3 (low urgency) findings in the executive summary: the pipeline shows only their count. "
     + CLUSTER_LAYOUT +
     "Write a concise customer-facing Markdown cluster summary. Prioritize confirmed or plausible "
     "customer-facing availability, application query latency, query-shape regressions, and indexing "
@@ -1340,8 +1355,12 @@ def _keep_summary_sections(summary: str) -> tuple[str, list[str]]:
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
                             rules: dict | None = None, links=None, variant: str = "extract",
-                            require_exec_summary: bool = False, steps=None, reports=None) -> str:
+                            require_exec_summary: bool = False, steps=None, reports=None,
+                            p3_count: bool = False) -> str:
     """Shared generation, executive-summary retry and customer-safety validation.
+
+    ``p3_count`` (CLUSTER_SUMMARY_P3=count, the default of the report stage) replaces the P3 rows of the
+    findings table by one count line before the query-shape appendix, so P3 shapes are not appended either.
 
     Without an executive summary after one retry, a placeholder section is added (logged as a warning)
     instead of failing the report stage; ``require_exec_summary`` (MONGODB_LOG_DIAG_CLUSTER_SUMMARY_REQUIRE_
@@ -1399,6 +1418,17 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
     for group in grouped:
         logger.info("Cluster summary grouped %d rows of one issue priority=%s nodes=%s identity=%s",
                     group["rows"], group["priority"], ",".join(group["nodes"]), group["identity"])
+    steps.mark("actions")
+    summary, filled = summary_findings.ensure_actions(summary)
+    for fix in filled:
+        logger.info("Cluster summary %s row had no clear action (%r): default %s action added",
+                    fix["priority"], fix["was"][:80], fix["kind"])
+    if p3_count:
+        steps.mark("p3_count")
+        summary, removed = summary_findings.collapse_p3(summary)
+        if removed:
+            logger.info("Cluster summary variant=%s: %d P3 row(s) replaced by their count "
+                        "(MONGODB_LOG_DIAG_CLUSTER_SUMMARY_P3=rows lists them)", variant, removed)
     steps.mark("internal_filter", chars=len(summary))
     summary, removed_internal = _strip_internal_content(summary)
     if removed_internal:
@@ -1414,6 +1444,14 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
         logger.info("Cluster summary node-report links=%d", linked)
     steps.mark("upload", chars=len(summary))
     return summary
+
+
+def _p3_count(config: dict) -> bool:
+    """P3 findings shown as a count in the cluster summary, unless listed on purpose or notified."""
+    reason = summary_findings.keep_p3_rows(config)
+    if reason:
+        logger.info("Cluster summary lists every P3 row: %s", reason)
+    return reason is None
 
 
 def _add_query_shapes(summary: str, reports, variant: str) -> str:
@@ -1450,7 +1488,7 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=links, variant="node_reports",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
-                                      reports=results)
+                                      reports=results, p3_count=_p3_count(config))
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
@@ -1690,7 +1728,7 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=link_context[0], variant="extract",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
-                                      steps=steps, reports=results)
+                                      steps=steps, reports=results, p3_count=_p3_count(config))
     summary = browser_links(summary)  # gs:// links do not open: https://storage.cloud.google.com/
     cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                  summary, "text/markdown; charset=utf-8")
@@ -1699,11 +1737,52 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
     return cluster_uri, trend_uri
 
 
+def _generate_node_reports(store, layout, llm, new_llm, system_prompt, log_date: str, pending, max_chars, config,
+                           rules, failed: list) -> dict[int, dict | None]:
+    """Reports of the ``pending`` (index, host, log) nodes, several model calls at a time (report_parallel).
+
+    Same prompts, same post-processing and same result order as one node after the other."""
+    from concurrent.futures import ThreadPoolExecutor
+    limit = report_parallel.calls(config)
+
+    def one(node, node_llm):
+        index, host, name = node
+        errors: list = []
+        try:
+            result = report_node(store, layout, node_llm, system_prompt, log_date, host, name, max_chars,
+                                 config=config, rules=rules)
+        except Exception as error:
+            result = _node_failure(store, layout, log_date, host, name, error, config, errors)
+        return index, result, errors
+
+    def in_thread(node):
+        with report_parallel.slots.take(limit, memory=True), report_parallel.turn.hold():
+            return one(node, report_parallel.Overlapping(new_llm()))  # one HTTP session per node
+
+    if limit < 2:
+        done = [one(node, llm) for node in pending]
+    else:
+        logger.info("Node reports: %d to generate, up to %d model calls at a time", len(pending), limit)
+        with report_parallel.turn.released(), \
+                ThreadPoolExecutor(min(limit, len(pending)), thread_name_prefix="report-node") as pool:
+            done = list(pool.map(in_thread, pending))
+    for _, _, errors in done:
+        failed.extend(errors)
+    return {index: result for index, result, _ in done}
+
+
 def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = False) -> dict:
+    with report_parallel.turn.hold():
+        return _run(config, log_date, store, llm, summary_only)
+
+
+def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
     from .providers import get_llm, get_store
     layout = Layout.from_config(config)
     store = store or get_store(config)
-    llm = llm or get_llm(config)
+    given = llm
+    llm = given or get_llm(config)
+    new_llm = lambda: given or get_llm(config)  # noqa: E731
     nodes = discover_nodes(store, layout, log_date)
     if not nodes:
         raise RuntimeError(f"No extractions found for {log_date}")
@@ -1730,6 +1809,7 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
     batch = getattr(llm, "batch", False) is True and hasattr(llm, "generate_many")
     slots: dict[int, dict | None] = {}
     prepared: list[tuple[int, str, str, dict]] = []
+    pending: list[tuple[int, str, str]] = []
     # Checked one node at a time: a complete stored report is kept, anything else is regenerated.
     for index, (host, name) in enumerate(nodes):
         stored, reason = node_report_state(store, layout, log_date, host, name) if node_skip_existing \
@@ -1743,15 +1823,17 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
                     len(nodes), diag.fmt(diag.snapshot()))
         regenerate_reasons[f"{host}/{name}"] = reason
         regenerated += 1
+        if not batch:
+            pending.append((index, host, name))
+            continue
         try:
-            if batch:
-                prepared.append((index, host, name, prepare_node_report(
-                    store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
-            else:
-                slots[index] = report_node(store, layout, llm, system_prompt, log_date,
-                                           host, name, max_chars, config=config, rules=rules)
+            prepared.append((index, host, name, prepare_node_report(
+                store, layout, log_date, host, name, max_chars, config=config, rules=rules)))
         except Exception as error:
             slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
+    if pending:
+        slots.update(_generate_node_reports(store, layout, llm, new_llm, system_prompt, log_date, pending, max_chars,
+                                            config, rules, failed))
     if prepared:
         logger.info("Node reports via the Batch API nodes=%d", len(prepared))
         answers = llm.generate_many(system_prompt, [ctx["user"] for _, _, _, ctx in prepared])
@@ -1763,6 +1845,8 @@ def run(config: dict, log_date: str, store=None, llm=None, summary_only: bool = 
             except Exception as error:
                 slots[index] = _node_failure(store, layout, log_date, host, name, error, config, failed)
     results.extend(slots[i] for i in sorted(slots) if slots[i] is not None)
+    if report_parallel.calls(config) > 1:  # other clusters go on while this one waits for its summary
+        llm = report_parallel.Overlapping(llm, report_parallel.calls(config))
     cluster_uri, trend_uri, node_reports_uri = None, None, None
     source = _cluster_summary_source(config)
     want_summary = bool(results) and config.get("cluster_summary", True) and len(results) > 1

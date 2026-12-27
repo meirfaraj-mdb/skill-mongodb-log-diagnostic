@@ -1,4 +1,5 @@
 """Parser 1.10/1.11 trend buckets (slow CPU / disk + top 3 query hashes; connections) and the APPENDIX 4 graphs."""
+import gzip
 import json
 import subprocess
 import sys
@@ -34,7 +35,7 @@ def extract(lines):
         (tmp / "in.json").write_text("\n".join(lines) + "\n")
         subprocess.run([sys.executable, str(EXTRACTOR), "--output", str(tmp / "out"), "--slow-ms", "1000",
                         str(tmp / "in.json")], check=True, capture_output=True)
-        return json.loads((tmp / "out/extractionOccurence.json").read_text())
+        return json.loads(gzip.decompress((tmp / "out/extractionOccurence.json.gz").read_bytes()))
 
 
 LINES = [
@@ -55,7 +56,7 @@ class ExtractorTrendBuckets(unittest.TestCase):
         cls.buckets = {b["bucket_start"]: b for b in cls.payload["trends"]}
 
     def test_version(self):
-        self.assertEqual(self.payload["metadata"]["parser_version"], "1.12")
+        self.assertEqual(self.payload["metadata"]["parser_version"], "1.13")
 
     def test_totals_are_exact(self):
         b = self.buckets["2026-12-01T10:00:00Z"]
@@ -85,7 +86,7 @@ class ExtractorTrendBuckets(unittest.TestCase):
                  for i in range(8)]
         with patch.dict("os.environ", {}):
             mod = skills.load_skill_module("mongodb-log-diagnostic", "extract_mongodb_log")
-        with patch.object(mod, "TREND_MAX_HASHES_PER_BUCKET", 5):
+        with patch.object(mod.StreamingSummary, "MAX_BUCKET_HASHES", 5):
             summary = mod.StreamingSummary(1000, 60)
             for line in lines:
                 event, _, error, slow = mod.parse_record(line, 1000)

@@ -1,5 +1,6 @@
 """Priority rule storage_stats_timeouts: <100 P3, 100-1,000 P2, more than 1,000 P1."""
 import subprocess
+import gzip
 import json
 import sys
 import tempfile
@@ -100,7 +101,7 @@ class ExtractorTest(unittest.TestCase):
             out = Path(tmp) / "out"
             subprocess.run([sys.executable, str(script), str(log), "--output", str(out)], check=True,
                            capture_output=True)
-            data = json.loads((out / "extractionOccurence.json").read_text())
+            data = json.loads(gzip.decompress((out / "extractionOccurence.json.gz").read_bytes()))
         groups = [g for g in data["error_scan"]["groups"] if "storage statistics" in g["sample_message"].lower()]
         self.assertEqual(groups[0]["count"], 3)
         self.assertEqual(decision(data)["priority"], "P3")

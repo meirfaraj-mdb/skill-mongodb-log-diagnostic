@@ -18,6 +18,7 @@ class ModelTests(unittest.TestCase):
             "MONGODB_LOG_DIAG_ADK_MODEL", "MONGODB_LOG_DIAG_VERTEX_PROJECT", "MONGODB_LOG_DIAG_VERTEX_LOCATION")}
         self.raw = {"llm_provider": "vertex", "vertex_model": "publishers/google/models/gemini-2.5-flash",
                     "vertex_project": "report-project", "vertex_location": "global"}
+        os.environ.pop("ATLAS_SECRET_ID", None)  # already set when another test imported google_adk_agent
         os.environ["MONGODB_LOG_DIAG_ADK_MODEL"] = self.raw["vertex_model"]
         os.environ["MONGODB_LOG_DIAG_VERTEX_PROJECT"] = self.raw["vertex_project"]
         os.environ["MONGODB_LOG_DIAG_VERTEX_LOCATION"] = self.raw["vertex_location"]

@@ -33,6 +33,8 @@ Analyze the attached file `/home/user/extraction.json` and generate a complete, 
 
 ## Required report structure
 
+In the agent pipeline, node reports use the section order and titles of `references/node-report-structure.md` (executive summary, scope and historical comparison, prioritized findings with a Query hash column, ..., limitations, APPENDIX); it overrides the numbering below, and the pipeline re-orders the sections accordingly.
+
 # MongoDB Log Diagnostic — Issues and Resolution
 
 ## 1. Executive summary

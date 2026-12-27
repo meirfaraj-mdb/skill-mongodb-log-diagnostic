@@ -60,6 +60,60 @@ db.orders.find({{status: "A"}}).explain("executionStats")
 """
 
 
+def render(markdown, resolver=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "x.pdf"
+        info = rp.markdown_to_pdf(markdown, out, source_name="x.md", link_resolver=resolver)
+        return info, internal_pages(out) if pypdf else None
+
+
+def internal_pages(pdf_path):
+    """Page index opened by each link inside the PDF."""
+    reader = pypdf.PdfReader(str(pdf_path))
+    ids = {p.indirect_reference.idnum: i for i, p in enumerate(reader.pages)}
+    pages = []
+    for page in reader.pages:
+        for a in page.get("/Annots") or []:
+            dest = a.get_object().get("/Dest")
+            if dest is not None:
+                pages.append(ids[list.__getitem__(dest.get_object(), 0).idnum])
+    return pages
+
+
+class NodeReportLinks(unittest.TestCase):
+    """Links of the node reports that used to raise inside the renderer: the report then had no PDF."""
+
+    def test_code_span_as_link_label(self):
+        info, _ = render("# T\n\n## A\n\n[`1234ABCD`](#a) `x` [**b** `c` d](#a), `y`\n")
+        self.assertEqual(info["links"], 2)
+        markup = rp.Inline()("`x` [`1234ABCD`](#a) `y`")
+        self.assertEqual([markup.count(v) for v in ("x</font>", "1234ABCD</font></a>", "y</font>")], [1, 1, 1])
+
+    def test_query_hash_column_of_report_order(self):
+        from agent import report_order
+        filler = "\n\n".join(["text"] * 120)
+        md, info = report_order.apply(
+            "# Node\n\n## Prioritized findings\n\n| Priority | Finding | Evidence |\n|---|---|---|\n"
+            f"| P1 | slow | `1234ABCD` |\n\n{filler}\n\n## APPENDIX\n\n### APPENDIX 3 - Query forms\n\n"
+            "#### Log query hash `1234ABCD` \u2014 `shop.order_items`\n\nx\n")
+        self.assertEqual(info["query_hash_rows"], 1)
+        pdf, pages = render(md)
+        if pages is not None:
+            self.assertEqual(pages, [pdf["pages"] - 1])  # the namespace has "_": same anchor in both modules
+
+    def test_missing_anchor_keeps_the_pdf(self):
+        filler = "\n\n".join(["text"] * 120)
+        body = f"# T\n\n[a](#3-limitations) [b](#nowhere) [c](#t)\n\n{filler}\n\n## 2. Limitations\n\nx\n"
+        pdf, pages = render(body)
+        if pages is not None:  # same title with another number, else the first page
+            self.assertEqual(pages, [pdf["pages"] - 1, 0, 0])
+
+    def test_anchors_are_those_of_summary_links(self):
+        from agent import summary_links
+        for title in ("Log query hash `AB12CD34` \u2014 `shop.order_items`", "2. Index_usage ~5% <b>x</b>", "[a_b](#c) *d*"):
+            self.assertEqual(rp.slugify(title), summary_links.slugify(title))
+
+
 def link_targets(pdf_path):
     out = []
     for page in pypdf.PdfReader(str(pdf_path)).pages:
@@ -138,6 +192,36 @@ class ParserTest(unittest.TestCase):
 
 
 @unittest.skipUnless(rp.available() and pypdf, "reportlab/pypdf not installed")
+class ColumnWidthTest(unittest.TestCase):
+    """Synthetic tables whose columns all reach their minimum or longest-cell width in the same pass."""
+
+    def renderer(self):
+        return rp.Renderer(504, 700)
+
+    def test_random_tables_fill_the_frame(self):
+        import random
+        rnd = random.Random(1)
+        r = self.renderer()
+        for _ in range(6000):
+            n = rnd.randint(1, 9)
+            rows = [[" ".join("w" * rnd.randint(1, 14) for _ in range(rnd.choice([0, 1, 2, 8, 40, 90])))
+                     for _ in range(n)] for _ in range(rnd.randint(0, 4))]
+            header = ["H" * rnd.randint(1, 12) for _ in range(n)]
+            widths = r._col_widths(header, rows, 7.8)
+            self.assertEqual(len(widths), n)
+            self.assertAlmostEqual(sum(widths), 504, places=3)
+            self.assertGreater(min(widths), 0)
+
+    def test_error_in_a_block_names_it(self):
+        with mock.patch.object(rp.Renderer, "_col_widths", side_effect=ZeroDivisionError("float division by zero")):
+            with self.assertRaises(ZeroDivisionError) as ctx:
+                render("# T\n\n## Findings\n\n| A | B |\n|---|---|\n| 1 | 2 |\n")
+        failure = report_pdf_export._failure("n1/reports/mongodb/report.md", ctx.exception)
+        self.assertIn("table at line 5", failure["block"])
+        self.assertIn("'Findings'", failure["block"])
+        self.assertNotIn("hint", failure)  # the "too tall" advice is only for a LayoutError
+
+
 class ExportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

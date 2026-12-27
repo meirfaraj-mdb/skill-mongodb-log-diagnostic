@@ -14,6 +14,7 @@ from agent import concurrency_findings as cf  # noqa: E402
 from agent import priority_rules as pr  # noqa: E402
 from agent import report_budget  # noqa: E402
 from agent.common import Layout  # noqa: E402
+from agent.report_order import strip_numbers  # noqa: E402
 from tests.test_metrics_graphs import Store  # noqa: E402
 
 DAY = "2026-03-10"
@@ -143,7 +144,7 @@ class ReportWiringTests(unittest.TestCase):
         out, user, store, L = self.run_node("# R\n\n## Executive summary\n\nok\n")
         self.assertIn('<document label="concurrency_findings"', user)
         self.assertIn("## Write contention (hot document)", user)  # instruction header
-        md = out["report_md"]
+        md = strip_numbers(out["report_md"])  # sections are numbered: "## 2. Title"
         self.assertTrue(out["contention_detected"])
         self.assertIn("## Write contention (hot document)", md)
         self.assertTrue(store.exists(L.report(DAY, "node", "mongodb", "concurrency-findings.json")))
@@ -158,7 +159,7 @@ class ReportWiringTests(unittest.TestCase):
     def test_model_section_kept_and_graph_inside_it(self):
         answer = "# R\n\n## Write contention (hot document)\n\nmodel text\n\n## Findings\n\nx\n"
         out, _, _, _ = self.run_node(answer)
-        md = out["report_md"]
+        md = strip_numbers(out["report_md"])  # sections are numbered: "## 2. Title"
         self.assertEqual(md.count("## Write contention (hot document)"), 1)
         if "data:image/png" in md:
             self.assertLess(md.index("### Write contention timeline"), md.index("## Findings"))
@@ -166,7 +167,7 @@ class ReportWiringTests(unittest.TestCase):
     def test_graph_disabled(self):
         out, _, _, _ = self.run_node("# R\n", config={"concurrency_graphs_enabled": False})
         self.assertNotIn("data:image/png", out["report_md"])
-        self.assertIn("## Write contention (hot document)", out["report_md"])
+        self.assertIn("## Write contention (hot document)", strip_numbers(out["report_md"]))
 
     def test_findings_disabled(self):
         out, user, _, _ = self.run_node("# R\n", config={"concurrency_findings_enabled": False})

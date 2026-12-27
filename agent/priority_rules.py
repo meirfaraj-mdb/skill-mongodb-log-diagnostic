@@ -72,7 +72,7 @@ def validate_rules(rules: dict) -> None:
     slow = body.get("slow_low_volume", {})
     if slow.get("enabled") and slow.get("priority") not in PRIORITIES:
         raise ValueError("priority rules: slow_low_volume.priority must be P0-P3")
-    for rule_id in ("high_resource_usage", "slow_high_volume", "slow_medium_volume"):
+    for rule_id in ("high_resource_usage", "slow_high_volume", "slow_medium_volume", "slow_high_cost"):
         rule = body.get(rule_id, {})
         if rule.get("enabled") and rule.get("priority") not in PRIORITIES:
             raise ValueError(f"priority rules: {rule_id}.priority must be P0-P3")
@@ -217,6 +217,34 @@ def _trend_map(diffs) -> dict:
 
 
 # --------------------------------------------------------------------------- evaluation
+def cost_signals(metrics: dict, rule: dict) -> list[str]:
+    """High-cost signals of one slow query group (thresholds of the slow_high_cost rule), human readable.
+
+    A low-volume query can still be expensive: hours of CPU, gigabytes read from disk or hundreds of
+    millions of documents scanned. Such a query must not be hidden among P3 watch items.
+    Storage uses the exact total (parser >= 1.9), else the sampled average x count (an estimate).
+    """
+    m = metrics or {}
+    count = _num(m.get("count")) or 0
+    out = []
+    cpu_ns, cpu_limit = _num(m.get("cpu_ns_total")), _num(rule.get("cpu_total_ms_gte"))
+    if cpu_ns is not None and cpu_limit is not None and cpu_ns / 1e6 >= cpu_limit:
+        out.append(f"CPU {slow_metrics.human_duration_ns(cpu_ns)} total")
+    if m.get("storage_exact"):
+        read, how = _num(m.get("bytes_read_total")), "read"
+    else:
+        sampled = _num(m.get("storage_sampled_ops")) or 0
+        read = (_num(m.get("bytes_read_sampled")) or 0) / sampled * count if sampled else None
+        how = "est. read"
+    read_limit = _num(rule.get("bytes_read_total_gte"))
+    if read is not None and read_limit is not None and read >= read_limit:
+        out.append(f"{slow_metrics.human_bytes(read)} {how} from disk")
+    docs_avg, docs_limit = _num(m.get("docs_examined_avg")), _num(rule.get("docs_examined_total_gte"))
+    if docs_avg is not None and docs_limit is not None and docs_avg * count >= docs_limit:
+        out.append(f"{docs_avg * count:,.0f} docs examined")
+    return out
+
+
 def _slow_decision(op: dict, rules: dict, trends: dict, hash_counts: dict | None = None) -> dict | None:
     body = rules["rules"]
     count = _num(op.get("count")) or 0
@@ -253,6 +281,13 @@ def _slow_decision(op: dict, rules: dict, trends: dict, hash_counts: dict | None
             return {**decision, "rule": rule_id, "priority": volume["priority"], "placement": ISSUES,
                     "query_hash_count": hash_total,
                     "reason": _volume_reason(rule_id, volume, hash_total, "in the log day")}
+
+    cost = body.get("slow_high_cost", {})
+    signals = cost_signals(decision["metrics"], cost) if cost.get("enabled") else []
+    if signals:
+        return {**decision, "rule": "slow_high_cost", "priority": cost["priority"], "placement": ISSUES,
+                "cost_signals": signals,
+                "reason": "Low volume but high cost (" + "; ".join(signals) + "): not a P3 watch item."}
 
     slow = body.get("slow_low_volume", {})
     if not slow.get("enabled"):
@@ -502,6 +537,10 @@ def render_prompt(rules: dict) -> str:
             values["count_lt_minus_one"] = rule["count_lt"] - 1
         if "total_duration_ms_lt" in rule:
             values["total_duration_hours"] = rule["total_duration_ms_lt"] / 3_600_000
+        if "cpu_total_ms_gte" in rule:
+            values["cpu_total_hours"] = rule["cpu_total_ms_gte"] / 3_600_000
+        if "bytes_read_total_gte" in rule:
+            values["bytes_read_total_gib"] = rule["bytes_read_total_gte"] / 1024 ** 3
         lines.append(f"Rule {rule_id}:")
         lines += [f"- {_fmt(g, values)}" for g in rule.get("guidance", [])]
         if rule_id == "high_resource_usage":
@@ -540,7 +579,8 @@ def merge_decisions(decision_docs: list[dict], rules: dict | None = None) -> dic
         for rule_id in EVENT_COUNT_RULES:
             for d in doc.get(rule_id, []):
                 by_type.setdefault((rule_id, d["type"]), []).append(d)
-    merged["slow_operations"] = _merge_volume(merged["slow_operations"], volumes)
+    cost = body.get("slow_high_cost") if (body.get("slow_high_cost") or {}).get("enabled") else None
+    merged["slow_operations"] = _merge_volume(merged["slow_operations"], volumes, cost)
     for (rule_id, kind), items in by_type.items():
         total = sum(d["count"] for d in items)
         listed = [d for d in items if d["placement"] != APPENDIX_ONLY and d.get("priority") in _RANK]
@@ -553,13 +593,16 @@ def merge_decisions(decision_docs: list[dict], rules: dict | None = None) -> dic
     return merged
 
 
-def _merge_volume(slow: list[dict], volumes: list[tuple[str, dict]]) -> list[dict]:
+def _merge_volume(slow: list[dict], volumes: list[tuple[str, dict]], cost: dict | None = None) -> list[dict]:
     """Cluster view of the volume rules: occurrences of one query hash are added up across nodes.
 
     Groups of one hash are merged into one decision when the summed count falls in a volume band;
     its metrics (query targeting, storage, CPU) are recomputed over all merged groups.
+    With ``cost`` (slow_high_cost), groups of one hash below the volume bands are merged into one
+    slow_high_cost decision when their combined metrics cross a cost threshold, so one query is
+    never P2 on one node and P3 on another in the cluster summary.
     """
-    if not volumes:
+    if not volumes and not cost:
         return slow
     by_hash: dict[str, list[dict]] = {}
     for d in slow:
@@ -570,7 +613,7 @@ def _merge_volume(slow: list[dict], volumes: list[tuple[str, dict]]) -> list[dic
         total = sum(_num(d.get("count")) or 0 for d in items)
         match = next(((rid, rule) for rid, rule in volumes if _in_volume(rule, total)), None)
         if not match:
-            out += items
+            out += _merge_cost(items, cost, total) if cost else items
             continue
         rule_id, rule = match
         top = max(items, key=lambda d: _num(d.get("count")) or 0)
@@ -583,6 +626,21 @@ def _merge_volume(slow: list[dict], volumes: list[tuple[str, dict]]) -> list[dic
             _with_metrics(merged, slow_metrics.combine(metrics))
         out.append(merged)
     return out
+
+
+def _merge_cost(items: list[dict], cost: dict, total: float) -> list[dict]:
+    metrics = [d["metrics"] for d in items if isinstance(d.get("metrics"), dict)]
+    combined = slow_metrics.combine(metrics) if metrics else {}
+    signals = cost_signals(combined, cost)
+    if not signals:
+        return items
+    top = max(items, key=lambda d: _num(d.get("count")) or 0)
+    merged = {**top, "rule": "slow_high_cost", "priority": cost["priority"], "placement": ISSUES,
+              "count": total, "query_hash_count": total, "cost_signals": signals,
+              "node_counts": [_num(d.get("count")) or 0 for d in items],
+              "reason": "Low volume but high cost across nodes (" + "; ".join(signals) + "): not a P3 watch item."}
+    _with_metrics(merged, combined)
+    return [merged]
 
 
 # Backwards-compatible name (tests and callers of the previous high-volume-only merge).

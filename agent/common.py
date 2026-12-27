@@ -91,3 +91,53 @@ class Layout:
 
 def shift(log_date: str, days: int) -> str:
     return (date.fromisoformat(log_date) + timedelta(days=days)).isoformat()
+
+
+# 1.13: extracts are stored gzip-compressed by default (<name>.gz); plain extracts are still read.
+_EXTRACT_COMPRESS_OFF = {"0", "false", "no", "off"}
+
+
+def extract_compression_enabled() -> bool:
+    """MONGODB_LOG_DIAG_EXTRACT_COMPRESS (default true): store extractionOccurence/short as ``.json.gz``."""
+    return os.environ.get("MONGODB_LOG_DIAG_EXTRACT_COMPRESS", "1").strip().lower() not in _EXTRACT_COMPRESS_OFF
+
+
+def extract_key(store, key: str) -> str:
+    """Stored key of an extract file: its gzip copy (``<key>.gz``) when present, else ``key`` itself."""
+    if key.endswith(".gz"):
+        return key
+    try:
+        if store.exists(key + ".gz"):
+            return key + ".gz"
+    except Exception:  # noqa: BLE001 - fall back to the plain key
+        pass
+    return key
+
+
+def _read_bytes(store, key: str) -> bytes:
+    opener = getattr(store, "open_read", None)
+    if callable(opener):
+        try:
+            handle = opener(key)
+        except (AttributeError, NotImplementedError):
+            handle = None
+        if handle is not None:
+            try:
+                return handle.read()
+            finally:
+                handle.close()
+    import tempfile
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="extract-read-", dir=WORK_DIR) as tmp:
+        local = Path(tmp) / "extract"
+        store.download(key, local)
+        return local.read_bytes()
+
+
+def read_extract_text(store, key: str) -> str:
+    """Text of a stored extract, compressed (``.gz``, decompressed by content) or plain."""
+    if not key.endswith(".gz"):
+        return store.get_text(key)
+    import gzip
+    data = _read_bytes(store, key)
+    return (gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data).decode("utf-8")

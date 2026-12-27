@@ -52,6 +52,8 @@ def _structure(value, depth=0, list_cap=None):
     structure, only its size: it becomes ``"? (N values)"``, with ``≥N`` when the list reached
     ``list_cap`` (the producer truncated it) or this function's own display cap.
     """
+    if value == "?(S)":  # parser >= 1.13: same literal in every logged occurrence (value never shown)
+        return value
     if depth > 14:
         return "?"
     if isinstance(value, dict):
@@ -62,7 +64,8 @@ def _structure(value, depth=0, list_cap=None):
     if isinstance(value, list):
         if len(value) >= _PLACEHOLDER_MIN and all(_is_placeholder(v) for v in value):
             truncated = list_cap is not None and len(value) >= list_cap
-            return f"? ({'≥' if truncated else ''}{len(value)} values)"
+            mark = "?(S)" if all(v == "?(S)" for v in value) else "?"
+            return f"{mark} ({'≥' if truncated else ''}{len(value)} values)"
         items = [_structure(v, depth + 1, list_cap) for v in value[:12]]
         if len(value) > 12:
             items.append(f"… ({len(value) - 12} more items)")
@@ -232,6 +235,9 @@ def append_reported_shapes(report_md: str, extraction: dict, query_stats_json=No
             if options:
                 lines.extend([f"**Options:** {options}", ""])
             rendered = _render_form(_structure(body, list_cap=_EXTRACTOR_LIST_CAP))
+            if "?(S)" in rendered:
+                lines.extend(["`?(S)`: the literal had the same value in every logged occurrence of this query "
+                              "hash (value not shown); `?`: the value varied (or a single occurrence).", ""])
             lines.extend(["```json", rendered, "```", ""] if len(rendered) <= 6000 else
                          ["Redacted structural form exceeds the display limit.", ""])
         else:
