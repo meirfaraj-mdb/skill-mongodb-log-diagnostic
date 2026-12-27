@@ -100,6 +100,7 @@ _ENV_FIELDS.update({
     "query_shape_split_to_nodes": "QUERY_SHAPE_SPLIT_TO_NODES",
     "cluster_summary_source": "CLUSTER_SUMMARY_SOURCE",
     "cluster_summary_links": "CLUSTER_SUMMARY_LINKS",
+    "cluster_summary_p3": "CLUSTER_SUMMARY_P3",
     "cluster_summary_require_exec_summary": "CLUSTER_SUMMARY_REQUIRE_EXEC_SUMMARY",
     "pdf_export": "PDF_EXPORT",
 })

@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-13.1",
+  "version": "2026-12-27.1",
   "description": "Report priority and placement rules. Applied per node to one log day (24h, project timezone); slow_high_volume and slow_medium_volume counts are also added up across nodes for the cluster summary. agent/priority_rules.py evaluates them deterministically, passes the decisions to the report model, enforces suppressions and fixed priorities on the generated Markdown, and appends the query targeting, storage and CPU metrics to every slow-query finding.",
   "excluded_namespace_prefixes": [
     "admin.",
@@ -72,6 +72,18 @@
         "List it in the findings table and the action plan with the index or query change to validate with explain(\"executionStats\")."
       ]
     },
+    "slow_high_cost": {
+      "enabled": true,
+      "cpu_total_ms_gte": 3600000,
+      "bytes_read_total_gte": 10737418240,
+      "docs_examined_total_gte": 100000000,
+      "priority": "P2",
+      "guidance": [
+        "A slow query below the slow_medium_volume count is still {priority} when it is expensive: CPU time >= {cpu_total_hours:g} h in total, OR >= {bytes_read_total_gib:g} GiB read from disk (exact total, else the sampled average x count), OR >= {docs_examined_total_gte:,} documents examined (avg x count). It is never a P3 watch item.",
+        "The priority_decisions entry lists the triggering signals in cost_signals: quote them in the Evidence cell and in the executive summary when the query is among the top costs.",
+        "Give a concrete action (index, query rewrite, projection, read preference or batch window change) and validate it with explain(\"executionStats\") on the query shape."
+      ]
+    },
     "slow_low_volume": {
       "enabled": true,
       "count_lt": 1000,
@@ -82,7 +94,8 @@
         "Still list it in the findings table and the action plan: a new feature or a growing workload can make it significant later.",
         "Estimated total slow time = duration_ms.avg x count, because the extraction has no per-group duration total. Say it is an estimate.",
         "When priority_decisions marks the group new or increased versus n-1/n-8, state it in the row as a watch item.",
-        "Groups at or above the total slow time threshold (and below the slow_medium_volume count) are not capped by this rule; prioritize them from the evidence."
+        "Groups at or above the total slow time threshold (and below the slow_medium_volume count) are not capped by this rule; prioritize them from the evidence.",
+        "slow_high_cost takes precedence: a low-volume group with a high-cost signal (CPU, disk reads or documents examined) is never capped at {priority}."
       ]
     },
     "auth_failures": {

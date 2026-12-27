@@ -43,6 +43,7 @@ import json
 import re
 from datetime import date, datetime, timedelta, timezone
 
+from . import summary_findings
 from .common import Layout, logger
 
 STATS_FILE = "index-stats.json"
@@ -499,6 +500,10 @@ def apply_summary(markdown: str, agg: dict, s: dict) -> str:
                        re.search(r"related documents|notification preview", h.group(2), re.I)), len(lines))
     lines.insert(sec_at, slot)
     rows = [it for it in agg["items"] if it["priority"]]
+    p3_collapsed = summary_findings.collapsed(markdown)
+    if p3_collapsed:  # the summary shows P3 findings as a count (CLUSTER_SUMMARY_P3=count): count ours there
+        p3_index = sum(1 for it in rows if it["priority"] == "P3")
+        rows = [it for it in rows if it["priority"] != "P3"]
     if rows:
         heading = lambda ln, text: (h := _HEADING.match(ln)) and text in h.group(2).lower()  # noqa: E731
         head = next((i for i, ln in enumerate(lines) if heading(ln, "prioritized findings")), None)
@@ -539,7 +544,8 @@ def apply_summary(markdown: str, agg: dict, s: dict) -> str:
             end += 1
     at = lines.index(slot)
     lines = lines[:at] + lines[at + 1:]
-    return "\n".join(_insert_at(lines, at, cluster_section(agg, s))).rstrip("\n") + "\n"
+    text = "\n".join(_insert_at(lines, at, cluster_section(agg, s))).rstrip("\n") + "\n"
+    return summary_findings.set_index_count(text, p3_index) if p3_collapsed else text
 
 
 # --------------------------------------------------------------------------- collector (optional)

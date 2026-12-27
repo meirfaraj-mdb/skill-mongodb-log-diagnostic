@@ -104,6 +104,9 @@ JIRA_EXPORT_FILE = "jira-issues.json"
 SLACK_EXPORT_FILE = "slack-messages.json"
 LABEL_PREFIX = "mldiag-"
 AGENT_LABEL = "mongodb-log-diagnostic"  # set on every ticket the agent creates
+# Provenance label: tickets opened by the DBA agent. Jira labels cannot contain spaces, so "DBA agent" is
+# written "DBA-agent". Not used by the dedupe search (AGENT_LABEL + fingerprint), so older tickets still match.
+PROVENANCE_LABEL = "DBA-agent"
 IGNORED_MARKER = "<!-- mldiag:jira-ignored -->"  # marks the one-sentence note in the cluster summary
 # Keys written by index_health (redundant/unused indexes aggregated across nodes, P2/P3).
 INDEX_KEY_PREFIXES = ("redundant-index-", "unused-index-")
@@ -116,7 +119,9 @@ TABLE_INSTRUCTIONS = (
     "Impact | Recommended action | Confidence |. One row per independent issue across the cluster: the same issue on "
     "several nodes is one row whose Nodes lists every affected node (never one row per node). Priority is exactly P0, P1, P2 or "
     "P3. Finding is the issue in at most 12 words and Recommended action the proposed action in at most 15 "
-    "words, imperative. Query hash: for a query finding the log query hash(es) or Query Shape Insights "
+    "words, imperative and concrete: what to change and where (index keys and namespace, query, setting, "
+    "client application, user/role, driver or server version), never only 'Review', 'Monitor', 'Investigate' "
+    "or 'See node report'; every P0, P1 and P2 row needs one. Query hash: for a query finding the log query hash(es) or Query Shape Insights "
     "queryShapeHash it is about, exactly as in the node reports, each in backticks (at most 3); `-` when the "
     "finding is not about a query; their redacted query shapes are appended by the pipeline in the last "
     "appendix, so never write a query shape in the table. Evidence keeps only the key numbers (do not repeat "
@@ -625,6 +630,22 @@ def _hashes(text: str, labelled_only: bool = False) -> list[str]:
     return sorted({h.lower() for h in found})
 
 
+def query_hashes(item: dict, limit: int = 3) -> list[str]:
+    """Query hashes a finding is about, upper case, in column order (Query hash, Key, Finding, labelled Evidence).
+
+    Empty for a finding that is not about a query (no hash) and for index-health rows.
+    """
+    if str(item.get("key", "")).lower().startswith(INDEX_KEY_PREFIXES):
+        return []
+    for text, labelled_only in ((item.get("query_hash", ""), False), (item.get("key", ""), False),
+                                (item.get("finding", ""), False), (item.get("evidence", ""), True)):
+        found = _HASH_IN_TEXT.findall(text or "") if labelled_only else \
+            [h for h in _HEX.findall(text or "") if not h.isdigit()]
+        if found:
+            return list(dict.fromkeys(h.upper() for h in found))[:limit]
+    return []
+
+
 def issue_identity(item: dict) -> tuple[str, str]:
     """``(kind, value)`` used to recognise the same issue on another day.
 
@@ -729,7 +750,21 @@ def collect_findings(store, layout: Layout, log_date: str, s: dict) -> tuple[lis
             prev["nodes"] = ", ".join(x for x in (prev["nodes"], item["nodes"]) if x)
     items = list(merged.values())
     _attach_query_shapes(items, store, layout, log_date, manifest, summary_text)
+    if used and not used[0].endswith("report.md"):  # P3 rows shown as a count in the cluster summary
+        from . import summary_findings
+        hidden = summary_findings.hidden_count(summary_text)
+        if hidden:
+            return Findings(items, {"P3": hidden}), used
     return items, used
+
+
+class Findings(list):
+    """Findings of a run, plus the findings counted but not listed in the cluster summary (``hidden``:
+    priority -> count, e.g. the P3 count line). The Slack counts include them."""
+
+    def __init__(self, items=(), hidden: dict | None = None):
+        super().__init__(items)
+        self.hidden = dict(hidden or {})
 
 
 def _attach_query_shapes(items: list[dict], store, layout: Layout, log_date: str, manifest: dict,
@@ -865,7 +900,7 @@ def jira_fields(item: dict, s: dict, log_date: str, links: dict) -> dict:
                                                group=group_label(s) or "-")
     except (KeyError, IndexError, ValueError):
         summary = f"[{s['environment'].upper()}] {s['cluster']}: {finding}"
-    labels = list(dict.fromkeys([*j["labels"], "mongodb-log-diagnostic", f"{LABEL_PREFIX}env-{s['environment']}",
+    labels = list(dict.fromkeys([*j["labels"], AGENT_LABEL, PROVENANCE_LABEL, f"{LABEL_PREFIX}env-{s['environment']}",
                                  LABEL_PREFIX + item["fingerprint"]]))
     fields = {"issuetype": {"name": j["issue_type"]},
               "summary": re.sub(r"\s+", " ", summary)[:250],
@@ -1456,6 +1491,17 @@ def _slack_document(doc: dict) -> str:
     return f"{_slack_ref(doc['label'], url)} ({'PDF' if doc.get('pdf') else 'Markdown'})"
 
 
+def _slack_hashes(finding: dict, title: str) -> str:
+    """`` — query hash `ABCD1234` `` for a query finding whose title does not show its hash(es) already.
+
+    Slack titles of query findings always carry the query hash, so the reader can find the query shape in
+    the cluster summary appendix and in the node reports without opening the ticket."""
+    hashes = [h for h in query_hashes(finding) if h.lower() not in title.lower()]
+    if not hashes:
+        return ""
+    return f" — query hash{'es' if len(hashes) > 1 else ''} " + ", ".join(f"`{_esc(h)}`" for h in hashes)
+
+
 def slack_message(s: dict, log_date: str, findings: list[dict] | None, links: dict | None = None,
                   jira_book: dict | None = None, docs: dict | None = None, mentions: bool = True) -> dict:
     """The daily Slack message of one environment/cluster.
@@ -1466,10 +1512,10 @@ def slack_message(s: dict, log_date: str, findings: list[dict] | None, links: di
     titles of the P0 (with their Jira ticket) and P1 findings, then the link to the cluster summary (PDF when
     exported, else Markdown) and, below, the per-node detailed analyses. ``docs`` comes from
     ``slack_documents``; without it the ``cluster summary`` entry of ``links`` is used."""
+    counts = finding_counts(findings)  # before the copy: keeps the counted-but-not-listed findings
     findings = list(findings or [])
     env = s["environment"].upper()
     staging = s["environment"].lower() in STAGING_ENVIRONMENTS
-    counts = finding_counts(findings)
     top = [_header(f"{s['cluster']} — {log_date}"), _header(f"[{env}]:")]
     if group_label(s):  # every Slack message names the Atlas project (group)
         top.append(_gray(f"Atlas project (group): *{_esc(group_label(s, with_id=True))}*"))
@@ -1498,7 +1544,7 @@ def slack_message(s: dict, log_date: str, findings: list[dict] | None, links: di
         title = re.sub(r"\s+", " ", str(f.get("finding") or "")).strip()
         if len(title) > SLACK_TITLE_CHARS:
             title = title[: SLACK_TITLE_CHARS - 3].rstrip() + "..."
-        bullet = f"• {SLACK_DETAIL_LABELS[f['priority']]} - {_esc(title)}"
+        bullet = f"• {SLACK_DETAIL_LABELS[f['priority']]} - {_esc(title)}{_slack_hashes(f, title)}"
         if f["priority"] == "P0":
             bullet += " - " + _jira_ticket_link((jira_book or {}).get(f.get("fingerprint")), base_url)
         bullets.append(bullet)
@@ -1533,7 +1579,9 @@ def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_
 
 
 def finding_counts(findings: list[dict] | None) -> dict[str, int]:
-    return {p: sum(1 for f in findings or [] if f.get("priority") == p) for p in PRIORITIES}
+    hidden = getattr(findings, "hidden", None) or {}
+    return {p: sum(1 for f in findings or [] if f.get("priority") == p) + int(hidden.get(p) or 0)
+            for p in PRIORITIES}
 
 
 def slack_counts_payload(s: dict, log_date: str, links: dict, findings: list[dict] | None,

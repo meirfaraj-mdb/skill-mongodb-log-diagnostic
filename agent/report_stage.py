@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, report_parallel, summary_links
+from . import summary_findings
 from . import notifications as _notifications
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
@@ -1112,6 +1113,7 @@ CLUSTER_PROMPT = (
     "Begin with a short ## Executive summary before the findings table: "
     "three observed or plausible customer risks, the top immediate actions, "
     "and the main uncertainty or missing evidence. Do not assert unverified impact. "
+    "Never list P3 (low urgency) findings in the executive summary: the pipeline shows only their count. "
     + CLUSTER_LAYOUT +
     "Write a concise customer-facing Markdown cluster summary. Prioritize confirmed or plausible "
     "customer-facing availability, application query latency, query-shape regressions, and indexing "
@@ -1353,8 +1355,12 @@ def _keep_summary_sections(summary: str) -> tuple[str, list[str]]:
 def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = None,
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
                             rules: dict | None = None, links=None, variant: str = "extract",
-                            require_exec_summary: bool = False, steps=None, reports=None) -> str:
+                            require_exec_summary: bool = False, steps=None, reports=None,
+                            p3_count: bool = False) -> str:
     """Shared generation, executive-summary retry and customer-safety validation.
+
+    ``p3_count`` (CLUSTER_SUMMARY_P3=count, the default of the report stage) replaces the P3 rows of the
+    findings table by one count line before the query-shape appendix, so P3 shapes are not appended either.
 
     Without an executive summary after one retry, a placeholder section is added (logged as a warning)
     instead of failing the report stage; ``require_exec_summary`` (MONGODB_LOG_DIAG_CLUSTER_SUMMARY_REQUIRE_
@@ -1412,6 +1418,17 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
     for group in grouped:
         logger.info("Cluster summary grouped %d rows of one issue priority=%s nodes=%s identity=%s",
                     group["rows"], group["priority"], ",".join(group["nodes"]), group["identity"])
+    steps.mark("actions")
+    summary, filled = summary_findings.ensure_actions(summary)
+    for fix in filled:
+        logger.info("Cluster summary %s row had no clear action (%r): default %s action added",
+                    fix["priority"], fix["was"][:80], fix["kind"])
+    if p3_count:
+        steps.mark("p3_count")
+        summary, removed = summary_findings.collapse_p3(summary)
+        if removed:
+            logger.info("Cluster summary variant=%s: %d P3 row(s) replaced by their count "
+                        "(MONGODB_LOG_DIAG_CLUSTER_SUMMARY_P3=rows lists them)", variant, removed)
     steps.mark("internal_filter", chars=len(summary))
     summary, removed_internal = _strip_internal_content(summary)
     if removed_internal:
@@ -1427,6 +1444,14 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
         logger.info("Cluster summary node-report links=%d", linked)
     steps.mark("upload", chars=len(summary))
     return summary
+
+
+def _p3_count(config: dict) -> bool:
+    """P3 findings shown as a count in the cluster summary, unless listed on purpose or notified."""
+    reason = summary_findings.keep_p3_rows(config)
+    if reason:
+        logger.info("Cluster summary lists every P3 row: %s", reason)
+    return reason is None
 
 
 def _add_query_shapes(summary: str, reports, variant: str) -> str:
@@ -1463,7 +1488,7 @@ def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=links, variant="node_reports",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
-                                      reports=results)
+                                      reports=results, p3_count=_p3_count(config))
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
@@ -1703,7 +1728,7 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=link_context[0], variant="extract",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
-                                      steps=steps, reports=results)
+                                      steps=steps, reports=results, p3_count=_p3_count(config))
     summary = browser_links(summary)  # gs:// links do not open: https://storage.cloud.google.com/
     cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                  summary, "text/markdown; charset=utf-8")
