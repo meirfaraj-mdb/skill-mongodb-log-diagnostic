@@ -770,8 +770,13 @@ class Renderer:
         for b in blocks:
             if b["type"] == "heading":
                 self.section = re.sub(r"\s+", " ", b["text"]).strip()[:80]
-            made = getattr(self, "_" + b["type"])(b)
             source = describe_block(b, getattr(self, "section", None))
+            try:
+                made = getattr(self, "_" + b["type"])(b)
+            except Exception as exc:  # name the block in the export log, whatever the error
+                if not getattr(exc, "md_source", None):
+                    exc.md_source = source
+                raise
             for f in made:
                 if not isinstance(f, (Spacer, CondPageBreak)):
                     f._md_source = source
@@ -945,17 +950,23 @@ class Renderer:
         widths = [None] * n
         for _ in range(n + 1):
             free = [i for i in range(n) if widths[i] is None]
+            if not free:
+                break
             room = self.width - sum(w for w in widths if w is not None)
             share = room / sum(weights[i] for i in free)
-            changed = False
-            for i in free:
-                want = weights[i] * share
-                if want < mins[i] or want > caps[i]:
-                    widths[i], changed = (mins[i] if want < mins[i] else caps[i]), True
-            if not changed:
+            want = {i: weights[i] * share for i in free}
+            fit = {i: min(max(want[i], mins[i]), caps[i]) for i in free}
+            # Fix only one side per pass: the columns at their minimum when the clamped widths overflow the
+            # room, else those at their cap. Fixing both sides at once could leave no free column while the
+            # widths did not fill the frame (ZeroDivisionError on the next pass).
+            over = sum(fit.values()) - room
+            if abs(over) < 1e-6:
                 for i in free:
-                    widths[i] = weights[i] * share
+                    widths[i] = fit[i]
                 break
+            for i in free:
+                if (fit[i] > want[i]) if over > 0 else (fit[i] < want[i]):
+                    widths[i] = fit[i]
         widths = [w if w is not None else mins[i] for i, w in enumerate(widths)]
         scale = self.width / sum(widths)
         return [w * scale for w in widths]

@@ -192,6 +192,36 @@ class ParserTest(unittest.TestCase):
 
 
 @unittest.skipUnless(rp.available() and pypdf, "reportlab/pypdf not installed")
+class ColumnWidthTest(unittest.TestCase):
+    """Synthetic tables whose columns all reach their minimum or longest-cell width in the same pass."""
+
+    def renderer(self):
+        return rp.Renderer(504, 700)
+
+    def test_random_tables_fill_the_frame(self):
+        import random
+        rnd = random.Random(1)
+        r = self.renderer()
+        for _ in range(6000):
+            n = rnd.randint(1, 9)
+            rows = [[" ".join("w" * rnd.randint(1, 14) for _ in range(rnd.choice([0, 1, 2, 8, 40, 90])))
+                     for _ in range(n)] for _ in range(rnd.randint(0, 4))]
+            header = ["H" * rnd.randint(1, 12) for _ in range(n)]
+            widths = r._col_widths(header, rows, 7.8)
+            self.assertEqual(len(widths), n)
+            self.assertAlmostEqual(sum(widths), 504, places=3)
+            self.assertGreater(min(widths), 0)
+
+    def test_error_in_a_block_names_it(self):
+        with mock.patch.object(rp.Renderer, "_col_widths", side_effect=ZeroDivisionError("float division by zero")):
+            with self.assertRaises(ZeroDivisionError) as ctx:
+                render("# T\n\n## Findings\n\n| A | B |\n|---|---|\n| 1 | 2 |\n")
+        failure = report_pdf_export._failure("n1/reports/mongodb/report.md", ctx.exception)
+        self.assertIn("table at line 5", failure["block"])
+        self.assertIn("'Findings'", failure["block"])
+        self.assertNotIn("hint", failure)  # the "too tall" advice is only for a LayoutError
+
+
 class ExportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -81,11 +81,12 @@ def _day_paths(store, layout: Layout, log_date: str, pdf_dir: str, skill) -> lis
 
 def _failure(path: str, exc: Exception) -> dict:
     """``failed`` entry of one report: the error text (ReportLab's LayoutError names the Markdown block, its
-    line and section since report-pdf 1.2) and, for a LayoutError, that block alone under ``block``."""
+    line and section since report-pdf 1.2) and, when known, that block alone under ``block``."""
     out = {"report": path, "error": redact_text(f"{type(exc).__name__}: {str(exc)[:900]}")}
     block = getattr(exc, "md_source", None)
     if block:
         out["block"] = str(block)[:300]
+    if block and type(exc).__name__ == "LayoutError":
         out["hint"] = ("a single block is taller than an A4 page in every layout mode; shorten or split it in "
                        "the Markdown (see 'block'), or report it with the renderer version")
     return out
