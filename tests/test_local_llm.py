@@ -401,7 +401,7 @@ class AdkLocalModel(unittest.TestCase):
         self.assertNotIn("OLLAMA_API_BASE", os.environ)
         self.assertNotIn("GOOGLE_GENAI_USE_VERTEXAI", os.environ)  # no Vertex configuration
         self.assertEqual(self.runtime_calls, [1])
-        self.assertEqual([t.__name__ for t in agent["tools"]], ["run_diagnostic_stage"])
+        self.assertEqual([t.__name__ for t in agent["tools"]], ["run_diagnostic_stage", "track_issue"])
 
     def test_embedded_turns_become_function_calls_and_text(self):
         import asyncio

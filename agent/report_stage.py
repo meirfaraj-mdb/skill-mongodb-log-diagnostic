@@ -794,6 +794,12 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
         logger.warning("Removed %d CVE ID(s) not in the offline matches node=%s: %s",
                        len(removed_cves), host_dir, ", ".join(removed_cves))
     report_md = browser_links(report_md)  # gs:// links do not open: https://storage.cloud.google.com/
+    steps.mark("tracked_issues")  # issues on the way or ignored leave the main findings (plain code, no prompt)
+    from . import track
+    report_md, tracked = track.apply_node(report_md, config.get("_tracked") or {}, host_dir)
+    if tracked:
+        logger.info("Tracked issues node=%s: %s", host_dir,
+                    ", ".join(f"{'+'.join(i['ids'])}={i['status']}" for i in tracked))
     steps.mark("report_order")
     report_md, order_info = report_order.apply(report_md, findings, config)
     logger.info("Node report sections ordered node=%s moved=%s dropped=%s write_conflicts=%s query_hash_rows=%d",
@@ -816,6 +822,7 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
     uploads["priority_decisions"] = store.put_text(
         layout.report(log_date, host_dir, log_name, "priority-decisions.json"),
         json.dumps({**decisions, "enforcement": rule_result}, indent=2, default=str), "application/json")
+    track.save_items(store, layout.report(log_date, host_dir, log_name, track.FILE), tracked)
     steps.done()
     logger.info("Node report stored node=%s/%s uri=%s", host_dir, log_name, uploads["report"])
     return {"node": host_dir, "log_name": log_name, "current_file": current_file, "max_input_chars": max_chars,
@@ -826,7 +833,7 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
             "priority_rules_version": decisions.get("rules_version"),
             "priority_rule_corrections": rule_result["corrected"],
             "priority_rule_warnings": rule_result["warnings"],
-            "uploads": uploads, "report_md": report_md, "priority_decisions": decisions}
+            "uploads": uploads, "report_md": report_md, "priority_decisions": decisions, "tracked": tracked}
 
 
 # Only include aggregated shape metrics; never pass query filters or literal values to the model.
@@ -1074,6 +1081,12 @@ def _strip_internal_content(markdown: str) -> tuple[str, int]:
 _DATA_URI_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(data:image/[a-z+]+;base64,[A-Za-z0-9+/=]+\)")
 
 
+def _summary_input(report_md: str) -> str:
+    """Node report given to the cluster model: no embedded image, no issue the team already tracks."""
+    from . import track
+    return track.without_sections(_without_embedded_images(report_md))
+
+
 def _without_embedded_images(markdown: str) -> str:
     """Replace base64-embedded images (APPENDIX 1) by a placeholder before sending a report to a model."""
     return _DATA_URI_IMAGE_RE.sub(lambda m: f"[embedded image omitted: {m.group(1)[:120]}]", markdown)
@@ -1181,18 +1194,6 @@ NODE_REPORTS_ONLY_INSTRUCTIONS = (
 )
 
 
-def _notification_instructions(config: dict, store=None) -> str:
-    """Notification additions to the cluster prompt (the findings table itself is always in CLUSTER_PROMPT).
-
-    With a store, issues whose Jira ticket was closed as Ignored are listed so the model keeps them to
-    their table row (replaced by one sentence once the notification step has run).
-    """
-    from . import notifications
-    if not notifications.enabled(config) or store is None:
-        return ""
-    return notifications.ignored_instructions(config, store)
-
-
 def _run_notifications(config: dict, log_date: str, store) -> dict | None:
     """P0 -> Jira / P1 -> Slack after the cluster reports exist. Never fails the report stage."""
     from . import notifications
@@ -1269,7 +1270,8 @@ def _link_context(config: dict, results) -> tuple["summary_links.SectionIndex | 
     """Node report section ids for the cluster-summary prompt (small numbered links to the detail)."""
     if not summary_links.enabled(config):
         return None, "", ""
-    index = summary_links.SectionIndex(results)
+    from . import track
+    index = summary_links.SectionIndex([{**r, "report_md": track.without_sections(r["report_md"])} for r in results])
     if not index.sections:
         return index, "", ""
     return (index, " " + summary_links.INSTRUCTIONS,
@@ -1356,7 +1358,7 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
                             allowed_cves: set[str] | None = None, decisions: dict | None = None,
                             rules: dict | None = None, links=None, variant: str = "extract",
                             require_exec_summary: bool = False, steps=None, reports=None,
-                            p3_count: bool = False) -> str:
+                            p3_count: bool = False, tracked=None) -> str:
     """Shared generation, executive-summary retry and customer-safety validation.
 
     ``p3_count`` (CLUSTER_SUMMARY_P3=count, the default of the report stage) replaces the P3 rows of the
@@ -1418,6 +1420,9 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
     for group in grouped:
         logger.info("Cluster summary grouped %d rows of one issue priority=%s nodes=%s identity=%s",
                     group["rows"], group["priority"], ",".join(group["nodes"]), group["identity"])
+    if tracked is not None:
+        steps.mark("tracked_issues")
+        summary = tracked.take_out(summary, decisions)
     steps.mark("actions")
     summary, filled = summary_findings.ensure_actions(summary)
     for fix in filled:
@@ -1442,6 +1447,8 @@ def _finish_cluster_summary(llm, system: str, user: str, trend_md: str | None = 
         steps.mark("links")
         summary, linked = summary_links.add_links(summary, links)
         logger.info("Cluster summary node-report links=%d", linked)
+    if tracked is not None:
+        summary = tracked.add_section(summary)
     steps.mark("upload", chars=len(summary))
     return summary
 
@@ -1468,27 +1475,26 @@ def _add_query_shapes(summary: str, reports, variant: str) -> str:
 
 
 def cluster_summary_from_node_reports(store, layout, llm, config: dict, log_date: str, results,
-                                      rules: dict | None = None, notify_text: str | None = None,
-                                      link_context=None) -> str:
+                                      rules: dict | None = None,
+                                      link_context=None, tracked=None) -> str:
     """Alternative cluster summary whose only input is the stored node report.md files.
 
     Written next to cluster-summary.md so both versions can be compared; no extract, trend or
     query-stats file is read.
     """
     body = "\n\n".join(_doc("node_report", {"node": r["node"], "log": r["log_name"]},
-                            _without_embedded_images(r["report_md"])) for r in results)
+                            _summary_input(r["report_md"])) for r in results)
     user = (f"Cluster `{config['cluster_name']}`, day {log_date}. Inputs: {len(results)} node reports "
             "(no extracts).\n\n" + body)
     merged, rules_text, decisions_doc = _priority_context(results, rules)
-    if notify_text is None:
-        notify_text = _notification_instructions(config, store)
     links, links_text, links_doc = link_context or _link_context(config, results)
     summary = _finish_cluster_summary(llm, CLUSTER_PROMPT + " " + NODE_REPORTS_ONLY_INSTRUCTIONS
-                                      + notify_text + rules_text + links_text, user + decisions_doc + links_doc,
+                                      + rules_text + links_text, user + decisions_doc + links_doc,
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=links, variant="node_reports",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
-                                      reports=results, p3_count=_p3_count(config))
+                                      reports=results, p3_count=_p3_count(config),
+                                      tracked=tracked)
     header = (f"<!-- cluster summary variant: node_reports (built only from {len(results)} node report.md "
               "files; compare with cluster-summary.md, which also uses extract-based trend alerts and "
               "query-shape evidence) -->\n")
@@ -1562,6 +1568,7 @@ def write_fallback_report(store, layout, log_date, host_dir, log_name, error, co
 
 def _stored_node_result(store, layout, log_date: str, host: str, name: str, status: str | None = None) -> dict:
     """A node result built from the stored report.md (and its priority decisions when present)."""
+    from . import track
     key = layout.report(log_date, host, name, "report.md")
     decisions_key = layout.report(log_date, host, name, "priority-decisions.json")
     decisions = None
@@ -1571,7 +1578,8 @@ def _stored_node_result(store, layout, log_date: str, host: str, name: str, stat
         except (TypeError, ValueError):
             logger.warning("Unparsable %s; cluster priorities not enforced for this node", decisions_key)
     result = {"node": host, "log_name": name, "report_md": store.get_text(key),
-              "uploads": {"report": store.uri(key)}, "priority_decisions": decisions}
+              "uploads": {"report": store.uri(key)}, "priority_decisions": decisions,
+              "tracked": track.load_items(store, layout.report(log_date, host, name, track.FILE))}
     if status:
         result["status"] = status
     return result
@@ -1687,7 +1695,8 @@ def _node_failure(store, layout, log_date, host, name, error, config, failed) ->
 
 
 def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, nodes, results, rules,
-                             notify_text: str, link_context, inputs: dict, summary_only: bool, steps) -> tuple:
+                             link_context, inputs: dict, summary_only: bool, steps,
+                             tracked=None) -> tuple:
     """cluster-summary.md: node reports + extract trend alerts + query-shape evidence. (cluster_uri, trend_uri)."""
     trend_uri = None
     steps.mark("query_stats")
@@ -1696,13 +1705,14 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
                 len(nodes), [(x["node"], x["status"], x.get("shapes_found")) for x in evidence],
                 summary_only)
     body = "\n\n".join(_doc("node_report", {"node": r["node"], "log": r["log_name"]},
-                            _without_embedded_images(r["report_md"])) for r in results)
+                            _summary_input(r["report_md"])) for r in results)
     from . import trend_alerts
     steps.mark("trend_alerts")
-    alerts, trend_md = None, None
+    alerts, shown, trend_md = None, None, None
     try:
         alerts = _trend_alerts(store, layout, log_date, [(r["node"], r["log_name"]) for r in results], config)
-        trend_md = trend_alerts.render_markdown(alerts) if alerts else None
+        shown = tracked.without_known(alerts) if tracked is not None else alerts
+        trend_md = trend_alerts.render_markdown(shown) if shown else None
     except Exception as exc:  # trends must never block the cluster summary
         logger.warning("Trend comparison failed error_type=%s error=%s", type(exc).__name__, str(exc)[:300])
     if alerts:
@@ -1712,13 +1722,13 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
                     alerts["nodes_compared"], sum(len(n.get("items", [])) for n in alerts["nodes"]), trend_uri)
     steps.mark("prompt")
     merged, rules_text, decisions_doc = _priority_context(results, rules)
-    system = CLUSTER_PROMPT + notify_text + rules_text
+    system = CLUSTER_PROMPT + rules_text
     user = (f"Cluster `{config['cluster_name']}`, day {log_date}.\n\n"
             + _doc("query_shape_insights", {"date": log_date}, json.dumps(evidence)) + decisions_doc)
     if trend_md:
         system += " " + TREND_INSTRUCTIONS.format(pct=alerts["thresholds"]["increase_pct"])
         user += "\n\n" + _doc("trend_alerts", {"date": log_date, "baselines": "n-1,n-8"},
-                              json.dumps(trend_alerts.model_view(alerts), default=str))
+                              json.dumps(trend_alerts.model_view(shown), default=str))
     user += "\n\n" + body + link_context[2]
     logger.info("Cluster summary prompt variant=extract system_chars=%d user_chars=%d node_reports=%d "
                 "node_report_chars=%d query_stats_chars=%d trend_section=%s priority_decisions=%s links=%s",
@@ -1728,7 +1738,8 @@ def _extract_cluster_summary(store, layout, llm, config: dict, log_date: str, no
                                       allowed_cves=_report_cves(results), decisions=merged, rules=rules,
                                       links=link_context[0], variant="extract",
                                       require_exec_summary=bool(config.get("cluster_summary_require_exec_summary")),
-                                      steps=steps, reports=results, p3_count=_p3_count(config))
+                                      steps=steps, reports=results, p3_count=_p3_count(config),
+                                      tracked=tracked)
     summary = browser_links(summary)  # gs:// links do not open: https://storage.cloud.google.com/
     cluster_uri = store.put_text(layout.cluster_report(log_date, "cluster-summary.md"),
                                  summary, "text/markdown; charset=utf-8")
@@ -1780,6 +1791,9 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
     from .providers import get_llm, get_store
     layout = Layout.from_config(config)
     store = store or get_store(config)
+    from . import track
+    marks = track.sync(config, store)  # once per run: marks of the team and current Jira tickets
+    config = {**config, "_tracked": marks}
     given = llm
     llm = given or get_llm(config)
     new_llm = lambda: given or get_llm(config)  # noqa: E731
@@ -1857,6 +1871,7 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
                     if not config.get("cluster_summary", True) else
                     "single_node_report (a cluster summary needs at least 2 node reports)",
                     len(results))
+    tracked = track.Summary(marks, results)
     # A stored summary is kept only when it is complete and built from these exact node reports;
     # each variant is checked on its own, so only what is missing or stale is generated.
     kept_summaries: dict[str, str] = {}
@@ -1878,16 +1893,14 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
             want_summary = False
             logger.info("Cluster summary not generated: reason=already_present source=%s kept=%s",
                         source, sorted(kept_summaries))
-    # Computed once: may refresh the Jira status of known tickets (ignored issues stay one sentence).
-    notify_text = _notification_instructions(config, store) if want_summary else ""
     link_context = _link_context(config, results) if want_summary else (None, "", "")
     summary_errors: dict[str, str] = {}
     if want_summary and source in ("extract", "both") and "extract" not in kept_summaries:
         steps = diag.Steps("cluster_summary", node="extract")
         try:
             cluster_uri, trend_uri = _extract_cluster_summary(store, layout, llm, config, log_date, nodes, results,
-                                                              rules, notify_text, link_context, inputs,
-                                                              summary_only, steps)
+                                                              rules, link_context, inputs,
+                                                              summary_only, steps, tracked)
         except Exception as exc:
             summary_errors["extract"] = f"{type(exc).__name__}: {str(exc)[:500]}"
             logger.exception("Cluster summary (extract) failed step=%s error_type=%s error=%s source=%s",
@@ -1899,8 +1912,8 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
     if want_summary and source in ("node_reports", "both") and "node_reports" not in kept_summaries:
         try:
             node_reports_uri = cluster_summary_from_node_reports(store, layout, llm, config, log_date, results,
-                                                                 rules=rules, notify_text=notify_text,
-                                                                 link_context=link_context)
+                                                                 rules=rules,
+                                                                 link_context=link_context, tracked=tracked)
             if node_reports_uri:
                 _record_summary_inputs(store, layout, log_date, NODE_REPORTS_SUMMARY_FILE, inputs)
         except Exception as exc:
@@ -1910,6 +1923,10 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
             logger.exception("Node-report cluster summary failed error_type=%s error=%s", type(exc).__name__,
                              str(exc)[:300])
     generated = bool(regenerated or cluster_uri or node_reports_uri)
+    if cluster_uri or node_reports_uri:
+        track.save_items(store, layout.cluster_report(log_date, track.FILE), tracked.items)
+    if generated and marks:
+        track.record_seen(config, store, log_date, tracked.items)
     # After the summaries: manifest, notifications, related documents, PDF (SIGTERM / keep-alive show the step).
     finish = diag.Steps("report_finish", node=log_date)
     manifest_key = layout.cluster_report(log_date, "manifest.json")
@@ -1952,7 +1969,7 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "node_count": len(nodes), "expected_node_count": expected,
         "priority_rules_version": rules.get("version"),
-        "reports": [{k: v for k, v in r.items() if k not in {"report_md", "priority_decisions"}} for r in results],
+        "reports": [{k: v for k, v in r.items() if k not in {"report_md", "priority_decisions", "tracked"}} for r in results],
         "cluster_summary": cluster_uri, "cluster_summary_source": source,
         "cluster_summary_from_node_reports": node_reports_uri, "failed": failed,
         "trend_alerts": trend_uri,

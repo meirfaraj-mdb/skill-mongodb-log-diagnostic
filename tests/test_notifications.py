@@ -290,7 +290,7 @@ class JiraIdentityTest(unittest.TestCase):
 
 
 class JiraLifecycleTest(unittest.TestCase):
-    def test_ignored_ticket_is_not_recreated_and_summary_keeps_one_sentence(self):
+    def test_ignored_ticket_is_not_recreated_and_leaves_the_summary(self):
         jira, store = JiraWorld(), base_store()
         key = jira.add(["mongodb-log-diagnostic", p0_label()], status="Closed", category="done", resolution="Ignored")
         out = n.run(cfg(**CREATE), DAY, store=store, http=jira, secrets=SECRETS)
@@ -299,11 +299,7 @@ class JiraLifecycleTest(unittest.TestCase):
         summary = store.items[LAYOUT.cluster_report(DAY, "cluster-summary.md")]
         self.assertNotIn("| P0 |", summary)
         self.assertIn("Repeated authentication failures", summary)  # other rows untouched
-        note = [ln for ln in summary.splitlines() if n.IGNORED_MARKER in ln]
-        self.assertEqual(len(note), 1)
-        self.assertIn(f"({key})", note[0])
-        self.assertLess(len(note[0]), 250)  # one short sentence, no analysis
-        self.assertEqual(summary.count("Skipped, closed as Ignored in Jira"), 1)
+        self.assertNotIn("Ignored in Jira", summary)  # listed in the node reports only (agent/track.py)
         again = n.run(cfg(**CREATE), DAY, store=store, http=jira, secrets=SECRETS)  # idempotent re-run
         self.assertEqual(store.items[LAYOUT.cluster_report(DAY, "cluster-summary.md")], summary)
         self.assertEqual(again["jira"]["created"], [])
@@ -339,31 +335,20 @@ class JiraLifecycleTest(unittest.TestCase):
         self.assertEqual(jira.created, [])
         self.assertEqual(out["jira"]["existing"][0]["key"], key)
 
-    def test_prompt_lists_tickets_ignored_since_last_run(self):
+    def test_ticket_status_is_refreshed_from_jira(self):
         jira, store = JiraWorld(), base_store()
-        n.run(cfg(**CREATE), DAY, store=store, http=jira, secrets=SECRETS)  # creates OPS-1
-        self.assertEqual(n.ignored_instructions(cfg(**CREATE), store, http=jira, secrets=SECRETS), "")
+        conf = cfg(**CREATE)
+        n.run(conf, DAY, store=store, http=jira, secrets=SECRETS)  # creates OPS-1
+        status = lambda http: [e["status"] for e in n.refresh_ticket_status(  # noqa: E731
+            conf, store, http=http, secrets=SECRETS)[0]["jira"].values()]
+        self.assertEqual(status(jira), ["open"])
+        jira.issues[0]["fields"]["status"] = {"name": "En cours", "statusCategory": {"key": "indeterminate"}}
+        self.assertEqual(status(jira), ["in_progress"])
         jira.issues[0]["fields"].update({"status": {"name": "Closed", "statusCategory": {"key": "done"}},
                                          "resolution": {"name": "Ignored"}})
-        text = n.ignored_instructions(cfg(**CREATE), store, http=jira, secrets=SECRETS)
-        self.assertIn("JIRA IGNORED", text)
-        self.assertIn("query shape abcdef12 (OPS-1)", text)
-        self.assertEqual(n.ignored_instructions(cfg(**CREATE), store, http=lambda *a: (500, {}), secrets=SECRETS),
-                         text)  # Jira down: ledger knowledge is reused, never raises
-
-
-class IgnoredPromptTest(unittest.TestCase):
-    def test_cluster_summary_prompt_gets_ignored_issues(self):
-        from agent import report_stage
-        store = base_store()
-        conf = cfg(jira_mode="json")
-        self.assertNotIn("JIRA IGNORED", report_stage._notification_instructions(conf, store))
-        store.items[n.ledger_key(LAYOUT, n.settings(conf))] = json.dumps({"jira": {"abc123abc123": {
-            "key": "OPS-7", "status": "ignored", "identity": "query shape abcdef12", "last_seen": "2026-10-30"}}})
-        text = report_stage._notification_instructions(conf, store)
-        self.assertIn(n.TABLE_INSTRUCTIONS, report_stage.CLUSTER_PROMPT)  # always asked, notifications on or off
-        self.assertIn("query shape abcdef12 (OPS-7)", text)
-        self.assertEqual(report_stage._notification_instructions(cfg(), store), "")  # notifications off
+        self.assertEqual(status(jira), ["ignored"])
+        self.assertEqual(status(lambda *a: (500, {})), ["ignored"])  # Jira down: last known status, never raises
+        self.assertEqual(n.refresh_ticket_status(cfg(), store), (None, ""))  # Jira off
 
 
 class SlackModesTest(unittest.TestCase):

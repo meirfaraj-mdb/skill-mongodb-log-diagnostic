@@ -29,7 +29,7 @@ identity is the query shape hash for query findings, the error code/name for a r
 only then the model-written ``Key``. A Jira issue carries the label ``mldiag-<fingerprint>``; in
 ``create`` mode a JQL search on the agent's previous tickets (any status) runs before anything is created:
 an open ticket gets a "still present" comment every ``JIRA_COMMENT_EVERY_DAYS`` days, a ticket closed as
-Ignored is never re-created and is reduced to one sentence in the cluster summary. A ledger in the bucket
+Ignored is never re-created and its issue is listed in the node reports only. A ledger in the bucket
 (``<prefix>/notifications/<env>/<cluster>/ledger.json``) prevents re-exporting the same issue in ``json``
 mode and re-sending the same Slack item for a day. The ledger is deliberately outside the ``<day>/`` folders:
 it is state carried from one day to the next (tickets already exported, Ignored resolutions, last comment and
@@ -107,7 +107,7 @@ AGENT_LABEL = "mongodb-log-diagnostic"  # set on every ticket the agent creates
 # Provenance label: tickets opened by the DBA agent. Jira labels cannot contain spaces, so "DBA agent" is
 # written "DBA-agent". Not used by the dedupe search (AGENT_LABEL + fingerprint), so older tickets still match.
 PROVENANCE_LABEL = "DBA-agent"
-IGNORED_MARKER = "<!-- mldiag:jira-ignored -->"  # marks the one-sentence note in the cluster summary
+IGNORED_MARKER = "<!-- mldiag:jira-ignored -->"  # sentence written by older versions in the cluster summary: removed
 # Keys written by index_health (redundant/unused indexes aggregated across nodes, P2/P3).
 INDEX_KEY_PREFIXES = ("redundant-index-", "unused-index-")
 
@@ -525,8 +525,11 @@ def _plain(text: str, limit: int = 1500) -> str:
 
 
 def parse_findings(markdown: str, origin: str, node: str | None = None) -> list[dict]:
-    """Extract prioritized findings from Markdown tables, ``P0``-headings, or ``P0`` bullets."""
-    lines = (markdown or "").splitlines()
+    """Extract prioritized findings from Markdown tables, ``P0``-headings, or ``P0`` bullets.
+
+    Issues already tracked (sections and note of ``agent/track.py``) are not findings."""
+    from . import track
+    lines = track.without_sections(markdown, keep_lines=True).splitlines()
     findings: list[dict] = []
     seen_rows: set[int] = set()
     i = 0
@@ -1110,6 +1113,8 @@ def _issue_state(issue: dict) -> dict:
     status = fields.get("status") or {}
     return {"key": issue["key"], "status": str(status.get("name") or ""),
             "done": (status.get("statusCategory") or {}).get("key") == "done",
+            # Jira's own category of every "In Progress" status, whatever its name or language.
+            "in_progress": (status.get("statusCategory") or {}).get("key") == "indeterminate",
             "resolution": str((fields.get("resolution") or {}).get("name") or ""),
             "created": str(fields.get("created") or "")[:10]}
 
@@ -1125,6 +1130,12 @@ def _age(since: str | None, day: str) -> int | None:
         return (date.fromisoformat(day) - date.fromisoformat(str(since)[:10])).days
     except (TypeError, ValueError):
         return None
+
+
+def _ledger_status(state: dict, ignored: list[str]) -> str:
+    if _is_ignored(state, ignored):
+        return "ignored"
+    return "done" if state.get("done") else "in_progress" if state.get("in_progress") else "open"
 
 
 def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> dict:
@@ -1179,11 +1190,12 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
             book[fp] = entry
             entry.update({"key": found["key"], "last_seen": log_date, "finding": item["finding"][:200],
                           "identity": item.get("identity", ""), "resolution": found["resolution"]})
-            if _is_ignored(found, j["ignored_resolutions"]):
-                entry["status"] = "ignored"
+            entry["status"] = _ledger_status(found, j["ignored_resolutions"])
+            if entry["status"] == "ignored":
+                entry.setdefault("priority", item["priority"])
                 out["ignored"].append(_ignored_out(item, entry, j["base_url"]))
                 continue
-            entry["status"] = "done" if found["done"] else "open"
+            entry["priority"] = item["priority"]  # priority before the ticket is tracked (agent/track.py)
             if found["done"] and j["dedupe_scope"] == "open":
                 pass  # fixed/closed (not ignored) and seen again: open a new ticket below
             else:
@@ -1204,7 +1216,8 @@ def _jira(items, s, log_date, links, ledger, store, layout, secrets, http) -> di
             continue
         out.setdefault("_preview", []).append({"key": key, "fields": _preview_fields(fields, j), "status": "To Do"})
         book[fp] = {"key": key, "first_seen": log_date, "last_seen": log_date, "created_at": today,
-                    "status": "open", "finding": item["finding"][:200], "identity": item.get("identity", "")}
+                    "status": "open", "priority": item["priority"], "finding": item["finding"][:200],
+                    "identity": item.get("identity", "")}
         out["created"].append({"fingerprint": fp, "key": key, "url": f"{j['base_url']}/browse/{key}",
                                "finding": item["finding"]})
     _known_ignored(out, book, log_date, j["base_url"])
@@ -1220,7 +1233,7 @@ def _ledger_entry(book: dict, item: dict) -> dict | None:
 
 
 def _known_ignored(out: dict, book: dict, log_date: str, base_url: str) -> None:
-    """Ignored issues of the day already replaced by the summary sentence (re-runs no longer parse them)."""
+    """Ignored issues of the day already removed from the summary (re-runs no longer parse them)."""
     listed = {i["fingerprint"] for i in out["ignored"]}
     for fp, entry in book.items():
         if entry.get("status") == "ignored" and entry.get("last_seen") == log_date and fp not in listed:
@@ -1255,55 +1268,22 @@ def _still_present(client, item, entry, found, s, log_date, out) -> None:
 
 
 # --------------------------------------------------------------------------- cluster summary (ignored in Jira)
-def _ignored_sentence(entries: list[dict]) -> str:
-    parts = []
-    for e in entries:
-        finding = e.get("finding") or e.get("identity") or "issue"
-        finding = finding if len(finding) <= 90 else finding[:87].rstrip() + "..."
-        parts.append(f"{finding} ({e.get('key')})")
-    return f"{IGNORED_MARKER} _Skipped, closed as Ignored in Jira: {'; '.join(parts)}._"
-
-
-def _section_anchor(lines: list[str]) -> int:
-    """Line after the ``Prioritized findings`` table (end of document when there is none)."""
-    for idx, line in enumerate(lines):
-        h = _HEADING.match(line)
-        if h and "prioritized findings" in h.group(2).lower():
-            j = idx + 1
-            while j < len(lines) and not ("|" in lines[j] or _HEADING.match(lines[j])):
-                j += 1
-            while j < len(lines) and "|" in lines[j] and lines[j].strip():
-                j += 1
-            return j
-    return len(lines)
-
-
-def rewrite_ignored(markdown: str, ignored_fps: set[str], sentence: str, s: dict) -> str:
-    """Drop the rows/sections of issues ignored in Jira and leave one sentence in their place."""
+def rewrite_ignored(markdown: str, ignored_fps: set[str], s: dict) -> str:
+    """Drop the rows/sections of issues ignored in Jira (the node reports list them, agent/track.py)."""
     lines = [ln for ln in (markdown or "").splitlines() if not ln.lstrip().startswith(IGNORED_MARKER)]
     drop: set[int] = set()
-    anchor, tables = None, {}
+    tables = set()
     for item in parse_findings("\n".join(lines), "cluster-summary"):
         if fingerprint(item, s["environment"], s["cluster"]) not in ignored_fps or "lines" not in item:
             continue
         drop.update(range(*item["lines"]))
         if "table" in item:
-            tables[item["table"]] = True
-            anchor = item["table"][1] if anchor is None else anchor
-        elif anchor is None:
-            anchor = item["lines"][0]
+            tables.add(item["table"])
     for start, end in tables:  # a table left without rows loses its header too
         if all(r in drop for r in range(start + 2, end)):
             drop.update((start, start + 1))
-    if anchor is None:
-        anchor = _section_anchor(lines)
-    out = []
-    for idx, line in enumerate(lines + [""]):
-        if idx == anchor:
-            out += ["", sentence, ""]
-        if idx < len(lines) and idx not in drop:
-            out.append(line)
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n")
+    text = "\n".join(line for idx, line in enumerate(lines) if idx not in drop)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip("\n")
     return text + ("\n" if (markdown or "").endswith("\n") else "")
 
 
@@ -1313,66 +1293,55 @@ def mark_ignored_in_summaries(store, layout: Layout, log_date: str, s: dict, led
     ignored = {fp: e for fp, e in book.items() if e.get("status") == "ignored" and e.get("last_seen") == log_date}
     if not ignored:
         return []
-    sentence = _ignored_sentence(sorted(ignored.values(), key=lambda e: str(e.get("key"))))
     updated = []
     for name in (SUMMARY_FILE, NODE_REPORTS_SUMMARY_FILE):
         key = layout.cluster_report(log_date, name)
         if not store.exists(key):
             continue
         text = store.get_text(key)
-        new = browser_links(rewrite_ignored(text, set(ignored), sentence, s))
+        new = browser_links(rewrite_ignored(text, set(ignored), s))
         if new != text:
             store.put_text(key, new, "text/markdown; charset=utf-8")
             updated.append(name)
     return updated
 
 
-def ignored_instructions(config: dict, store, http=None, secrets: dict | None = None) -> str:
-    """Prompt addition for the cluster summary: issues whose ticket was closed as Ignored stay one sentence.
+def refresh_ticket_status(config: dict, store, http=None, secrets: dict | None = None) -> tuple[dict | None, str]:
+    """(ledger, Jira base URL) with the current status of its tickets; (None, "") when Jira is off.
 
-    In ``create`` mode the status of the tickets in the ledger is refreshed from Jira first (best effort),
-    so a ticket ignored since the last run is already known when the summary is generated.
-    """
+    In ``create`` mode the tickets are read from Jira first (best effort: the reports must never depend on
+    Jira), so a ticket moved to In Progress or closed as Ignored is known before the reports are written."""
     try:
         s = settings(config)
-        if s["jira_mode"] == "off":
-            return ""
-        layout = Layout.from_config(config)
-        lkey = ledger_key(layout, s)
-        ledger = _read_json(store, lkey) or {}
-        book = ledger.get("jira") or {}
-        recent = sorted((e for e in book.values() if e.get("key")), key=lambda e: str(e.get("last_seen")),
-                        reverse=True)[:100]
-        if s["jira_mode"] == "create" and recent:
-            try:
-                secrets = load_secrets(config) if secrets is None else secrets
-                states = JiraClient(s, secrets, http).states([e["key"] for e in recent])
-                for e in recent:
-                    if st := states.get(e["key"]):
-                        e["resolution"] = st["resolution"]
-                        e["status"] = ("ignored" if _is_ignored(st, s["jira"]["ignored_resolutions"])
-                                       else "done" if st["done"] else "open")
-                if states:
-                    store.put_text(lkey, json.dumps(ledger, indent=2, sort_keys=True), "application/json")
-            except Exception as exc:  # the summary must never depend on Jira availability
-                logger.warning("Jira status refresh skipped error_type=%s", type(exc).__name__)
-        ignored = [e for e in recent if e.get("status") == "ignored"][:30]
-        if not ignored:
-            return ""
-        listed = "; ".join(f"{e.get('identity') or e.get('finding', '')[:120]} ({e['key']})" for e in ignored)
-        return (" JIRA IGNORED: the team closed these issues as Ignored in Jira: " + listed + ". If you observe "
-                "one of them, do not analyse it anywhere (no executive-summary bullet, no dedicated section, no "
-                "recommendation); keep only its single row in `## Prioritized findings` with its usual Key. That "
-                "row is replaced after generation by one sentence saying the issue was skipped.")
-    except Exception as exc:
-        logger.warning("Ignored-ticket instructions skipped error_type=%s", type(exc).__name__)
-        return ""
+    except ValueError:  # reported by the notify step
+        return None, ""
+    if s["jira_mode"] == "off":
+        return None, ""
+    lkey = ledger_key(Layout.from_config(config), s)
+    ledger = _read_json(store, lkey) or {}
+    tickets = [e for e in (ledger.get("jira") or {}).values() if e.get("key")]
+    # Tickets not closed first: the last_seen of a tracked issue no longer moves.
+    tickets.sort(key=lambda e: (e.get("status") != "done", str(e.get("last_seen"))), reverse=True)
+    if s["jira_mode"] == "create" and tickets:
+        try:
+            secrets = load_secrets(config, slack=False) if secrets is None else secrets
+            states = JiraClient(s, secrets, http).states([e["key"] for e in tickets[:100]])
+            before = json.dumps(ledger, sort_keys=True)
+            for e in tickets:
+                if st := states.get(e["key"]):
+                    e.update(resolution=st["resolution"], status=_ledger_status(st, s["jira"]["ignored_resolutions"]))
+            if json.dumps(ledger, sort_keys=True) != before:
+                store.put_text(lkey, json.dumps(ledger, indent=2, sort_keys=True), "application/json")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Jira status refresh skipped error_type=%s", type(exc).__name__)
+    return ledger, s["jira"]["base_url"]
 
 
 # --------------------------------------------------------------------------- Slack skip logging
 SLACK_SKIP_TAG = "[SLACK_MESSAGE_SKIPPED]"
 SLACK_SUPPRESSED_TAG = "[SLACK_FINDINGS_SUPPRESSED]"
 COUNTS_ONLY_KEY = "_counts_only"  # ledger.slack entry of the daily "no P1 finding" counts message
+WORSENED_KEY = "worsened-tracked"  # tracked issues already announced as worse, with the announced priority
 
 
 def log_slack_skip(reason: str, message: str, *, environment: str | None = None, cluster: str | None = None,
@@ -1503,7 +1472,8 @@ def _slack_hashes(finding: dict, title: str) -> str:
 
 
 def slack_message(s: dict, log_date: str, findings: list[dict] | None, links: dict | None = None,
-                  jira_book: dict | None = None, docs: dict | None = None, mentions: bool = True) -> dict:
+                  jira_book: dict | None = None, docs: dict | None = None, mentions: bool = True,
+                  note: str = "") -> dict:
     """The daily Slack message of one environment/cluster.
 
     ``<cluster> — <day>`` and ``[<ENVIRONMENT>]:`` (large bold), the finding count of every priority (P0 line
@@ -1511,7 +1481,8 @@ def slack_message(s: dict, log_date: str, findings: list[dict] | None, links: di
     versions to prod), ``Details :`` with the
     titles of the P0 (with their Jira ticket) and P1 findings, then the link to the cluster summary (PDF when
     exported, else Markdown) and, below, the per-node detailed analyses. ``docs`` comes from
-    ``slack_documents``; without it the ``cluster summary`` entry of ``links`` is used."""
+    ``slack_documents``; without it the ``cluster summary`` entry of ``links`` is used. ``note``: small gray
+    line about tracked issues that got worse (``track.worsened_note``); they are not in the counts."""
     counts = finding_counts(findings)  # before the copy: keeps the counted-but-not-listed findings
     findings = list(findings or [])
     env = s["environment"].upper()
@@ -1551,6 +1522,8 @@ def slack_message(s: dict, log_date: str, findings: list[dict] | None, links: di
     if len(details) > len(shown):
         bullets.append(f"• +{len(details) - len(shown)} more in the cluster summary")
     blocks += _sections(bullets or ["No Critical(P0) or Warning(P1) finding."])
+    if note:
+        blocks.append(_gray(note))
     docs = docs or {}
     summary = docs.get("summary")
     if not summary and (links or {}).get("cluster summary"):
@@ -1572,10 +1545,10 @@ def slack_message(s: dict, log_date: str, findings: list[dict] | None, links: di
 
 def slack_payload(items: list[dict], s: dict, log_date: str, links: dict, other_items: list[dict] | None = None,
                   all_findings: list[dict] | None = None, jira_book: dict | None = None,
-                  docs: dict | None = None) -> dict:
+                  docs: dict | None = None, note: str = "", mentions: bool = True) -> dict:
     """Daily message when findings have a Slack priority (``slack_message``; counts of the day's findings)."""
     findings = all_findings if all_findings is not None else list(items) + list(other_items or [])
-    return slack_message(s, log_date, findings, links, jira_book, docs)
+    return slack_message(s, log_date, findings, links, jira_book, docs, mentions=mentions, note=note)
 
 
 def finding_counts(findings: list[dict] | None) -> dict[str, int]:
@@ -1586,10 +1559,10 @@ def finding_counts(findings: list[dict] | None) -> dict[str, int]:
 
 def slack_counts_payload(s: dict, log_date: str, links: dict, findings: list[dict] | None,
                          sources: list[str] | None = None, jira_book: dict | None = None,
-                         docs: dict | None = None) -> dict:
+                         docs: dict | None = None, note: str = "") -> dict:
     """Daily message sent when no finding has a Slack priority: same layout (``slack_message``), once per day,
     without mention (nothing to act on in the channel)."""
-    payload = slack_message(s, log_date, findings, links, jira_book, docs, mentions=False)
+    payload = slack_message(s, log_date, findings, links, jira_book, docs, mentions=False, note=note)
     if not sources and len(slack_blocks(payload)) < 50:
         payload["attachments"][-1]["blocks"].append(_gray(
             "No cluster summary or node report with a findings table was found for this day."))
@@ -1619,12 +1592,14 @@ def slack_documents(config: dict, store, layout: Layout, log_date: str, used: li
 
 
 def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_findings=None,
-           sources=None, docs=None) -> dict:
+           sources=None, docs=None, tracked=None) -> dict:
     """Slack step: one ``[SLACK_MESSAGE] {payload}`` or one ``[SLACK_MESSAGE_SKIPPED] {reason}`` log line.
 
     - no finding at a Slack priority: a counts-only message (finding count of each priority), once per day;
     - findings already sent (same day / ``SLACK_REPEAT_AFTER_DAYS``): logged with their fingerprint, last
-      sent date, next allowed date and the ledger to edit to send them again.
+      sent date, next allowed date and the ledger to edit to send them again;
+    - ``tracked`` issues that got worse add one small note. One that is worse than at the last message sends
+      the daily message once even when it would be skipped, without mention.
     """
     mode = s["slack_mode"]
     book = ledger.setdefault("slack", {})
@@ -1635,13 +1610,26 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_
         out["skipped"] = _skip(s, log_date, reason, message)
         return out
     ledger_uri = store.uri(ledger_key(layout, s))
+    from . import track
+    note = track.worsened_note(tracked or [])
+    worse = {i: t["priority"] for t in tracked or [] if track.worsened(t) for i in t["ids"]}
+    told = (book.get(WORSENED_KEY) or {}).get("issues") or {}
+    newly_worse = any(i not in told or p < told[i] for i, p in worse.items())  # "P0" < "P1"
+
+    def deliver(payload) -> bool:
+        if not _deliver(payload, out, s, log_date, store, layout, secrets, http):
+            return False
+        if worse or WORSENED_KEY in book:
+            book[WORSENED_KEY] = {"last_sent": log_date, "issues": worse}
+        return True
+
     if not items:
         counts = finding_counts(all_findings)
         out["counts"] = counts
         last = (book.get(COUNTS_ONLY_KEY) or {}).get("last_sent")
         payload = slack_counts_payload(s, log_date, links, all_findings, sources, jira_book=ledger.get("jira"),
-                                       docs=docs)
-        if last == log_date:
+                                       docs=docs, note=note)
+        if last == log_date and not newly_worse:
             out["counts_only"] = True
             out["suppressed"].append({"fingerprint": COUNTS_ONLY_KEY, "reason": "already_sent_for_day",
                                       "last_sent": last})
@@ -1653,7 +1641,7 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_
             out["_preview"], out["_preview_note"] = payload, (
                 "already sent earlier" if mode == "send" else "already exported earlier")
             return out
-        if not _deliver(payload, out, s, log_date, store, layout, secrets, http):
+        if not deliver(payload):
             return out
         out["counts_only"] = True
         book[COUNTS_ONLY_KEY] = {"last_sent": log_date, "mode": mode, "counts": counts}
@@ -1674,18 +1662,18 @@ def _slack(items, s, log_date, links, ledger, store, layout, secrets, http, all_
     out["items"] = [i["fingerprint"] for i in fresh]
     other_items = [item for item in (all_findings or []) if item["priority"] not in s["slack_priorities"]]
     if out["suppressed"]:
-        _log_suppressed(out["suppressed"], s, log_date, repeat, ledger_uri, nothing_sent=not fresh)
-    if not fresh:  # already sent/exported earlier: still preview what the channel received
+        _log_suppressed(out["suppressed"], s, log_date, repeat, ledger_uri, nothing_sent=not fresh and not newly_worse)
+    if not fresh and not newly_worse:  # already sent/exported earlier: still preview what the channel received
         out["skipped"] = _skip(s, log_date, "already_sent", _suppressed_message(out["suppressed"], s, log_date,
                                                                                 repeat, ledger_uri),
                                level="info", suppressed=out["suppressed"], ledger=ledger_uri)
         out["_preview"] = slack_payload(items, s, log_date, links, other_items, all_findings=all_findings,
-                                        jira_book=ledger.get("jira"), docs=docs)
+                                        jira_book=ledger.get("jira"), docs=docs, note=note)
         out["_preview_note"] = "already sent earlier" if mode == "send" else "already exported earlier"
         return out
     payload = slack_payload(fresh, s, log_date, links, other_items, all_findings=all_findings,
-                            jira_book=ledger.get("jira"), docs=docs)
-    if not _deliver(payload, out, s, log_date, store, layout, secrets, http):
+                            jira_book=ledger.get("jira"), docs=docs, note=note, mentions=bool(fresh))
+    if not deliver(payload):
         return out
     for item in fresh:
         book[item["fingerprint"]] = {"last_sent": log_date, "mode": mode, "finding": item["finding"][:200]}
@@ -1813,6 +1801,7 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
         result["slack"] = {"mode": "off", "skipped": _skip(s, log_date, reason, message)}
         _related(store, Layout.from_config(config), log_date, result, config)
         return result
+    from . import track
     from .providers import get_store
     layout = Layout.from_config(config)
     store = store or get_store(config)
@@ -1846,7 +1835,8 @@ def run(config: dict, log_date: str, store=None, http=None, secrets: dict | None
                 except Exception as exc:  # links only: never block the message
                     logger.warning("Slack document links unavailable error_type=%s", type(exc).__name__)
                     docs = None
-                result[name] = func(*args, all_findings=findings, sources=used, docs=docs)
+                result[name] = func(*args, all_findings=findings, sources=used, docs=docs,
+                                    tracked=track.load_items(store, layout.cluster_report(log_date, track.FILE)))
             else:
                 result[name] = func(*args)
         except Exception as exc:

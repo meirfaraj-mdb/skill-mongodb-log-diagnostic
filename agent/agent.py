@@ -50,6 +50,18 @@ def run_diagnostic_stage(
     return _run(stage, log_date, skip_existing)
 
 
+def track_issue(action: Literal["start", "ignore", "done", "list"], issue_id: str | None = None,
+                note: str | None = None, cluster: str | None = None, tool_context=None) -> dict:
+    """Mark an issue of the reports as on the way (start) or ignored (ignore), stop tracking it (done), or list them.
+
+    issue_id is the Track ID shown in the findings table (not needed for list); cluster is needed only when
+    the deployment covers several clusters.
+    """
+    _configure_gcp_runtime()
+    from agent.track import track_for_chat
+    return track_for_chat(action, issue_id, note, cluster, tool_context)
+
+
 def _root_model():
     """claude-sonnet-5 (unchanged default) or, with MONGODB_LOG_DIAG_ADK_PROVIDER=local, a local LiteLLM model."""
     from agent.adk_model import adk_provider, build_local_adk_model
@@ -60,6 +72,7 @@ def _root_model():
 def build_root_agent():
     """Construct lazily so local pipeline tests need not install Google ADK."""
     from google.adk.agents import LlmAgent
+    from agent.track import CHAT_INSTRUCTION
     return LlmAgent(
         name="mongodb_log_diagnostic",
         model=_root_model(),
@@ -70,8 +83,8 @@ def build_root_agent():
             "without Atlas API access, call run_existing_bucket_diagnostics and require a date. "
             "For recovery or backfill, call run_diagnostic_stage with exactly one requested stage. "
             "Do not claim a run completed until the tool returns. Summarize only tool results."
-        ),
-        tools=[run_daily_diagnostics, run_existing_bucket_diagnostics, run_diagnostic_stage],
+        ) + CHAT_INSTRUCTION,
+        tools=[run_daily_diagnostics, run_existing_bucket_diagnostics, run_diagnostic_stage, track_issue],
     )
 
 

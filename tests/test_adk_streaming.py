@@ -70,7 +70,7 @@ class StreamingAgentTests(unittest.TestCase):
     def test_default_is_stagewise_with_async_stage_tool(self):
         module = self.load()
         tools = module.root_agent["tools"]
-        self.assertEqual([t.__name__ for t in tools], ["run_diagnostic_stage"])
+        self.assertEqual([t.__name__ for t in tools], ["run_diagnostic_stage", "track_issue"])
         self.assertTrue(asyncio.iscoroutinefunction(tools[0]))
         instruction = module.root_agent["instruction"]
         order = [instruction.index(s) for s in ("download, extract, observability, report",)]
@@ -88,7 +88,7 @@ class StreamingAgentTests(unittest.TestCase):
         module = self.load()
         names = [t.__name__ for t in module.root_agent["tools"]]
         self.assertEqual(names, ["run_daily_diagnostics", "run_existing_bucket_diagnostics",
-                                 "run_diagnostic_stage"])
+                                 "run_diagnostic_stage", "track_issue"])
         self.assertTrue(all(asyncio.iscoroutinefunction(t) for t in module.root_agent["tools"]))
         self.assertIn("call run_daily_diagnostics", module.root_agent["instruction"])
 

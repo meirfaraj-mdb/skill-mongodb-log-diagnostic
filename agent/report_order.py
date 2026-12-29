@@ -9,6 +9,7 @@ coverage`` at the end). ``apply`` makes every node report use the same order:
  1. Executive summary
  2. Scope, inputs, data quality and historical comparison
  3. Prioritized findings          (with a ``Query hash`` column linked to the APPENDIX query forms)
+   then "Things that are already on the way" and "Things already ignored" when there are any (agent/track.py)
  4. Confirmed error findings
  5. Query and latency analysis
  6. Causal assessment
@@ -51,6 +52,8 @@ SLOTS = (
     (1, "Executive summary", r"^executive summary\b"),
     (2, "Scope, inputs, data quality and historical comparison", r"^scope\b"),
     (3, "Prioritized findings", r"^prioriti[sz]ed findings\b"),
+    (3.1, "Things that are already on the way", r"^things that are already on the way\b"),
+    (3.2, "Things already ignored", r"^things already ignored\b"),
     (4, "Confirmed error findings", r"^confirmed error"),
     (5, "Query and latency analysis", r"^query and latency\b"),
     (6, "Causal assessment", r"^causal assessment\b"),

@@ -160,6 +160,25 @@ async def run_diagnostic_stage(
     return await _run_off_loop(stage, log_date, skip_existing, tool_context)
 
 
+async def track_issue(
+    action: Literal["start", "ignore", "done", "list"],
+    issue_id: str | None = None,
+    note: str | None = None,
+    cluster: str | None = None,
+    tool_context=None,
+) -> dict:
+    """Mark an issue of the reports as on the way (start) or ignored (ignore), stop tracking it (done), or list them.
+
+    issue_id is the Track ID shown in the findings table, for example 8A3F21BC or high-cpu (not needed for list).
+    note is an optional short comment. cluster is needed only when the deployment covers several clusters.
+    """
+    def run() -> dict:
+        configure_gcp_runtime()
+        from agent.track import track_for_chat
+        return track_for_chat(action, issue_id, note, cluster, tool_context)
+    return await asyncio.to_thread(run)
+
+
 def _stagewise() -> bool:
     return os.environ.get("MONGODB_LOG_DIAG_ADK_STAGEWISE", "true").strip().lower() not in _FALSE
 
@@ -288,10 +307,12 @@ def build_root_agent():
 
     if _stagewise():
         instruction = _stagewise_instruction(_existing_bucket_mode())
-        tools = [run_diagnostic_stage]
+        tools = [run_diagnostic_stage, track_issue]
     else:
         instruction = _LEGACY_INSTRUCTION
-        tools = [run_daily_diagnostics, run_existing_bucket_diagnostics, run_diagnostic_stage]
+        tools = [run_daily_diagnostics, run_existing_bucket_diagnostics, run_diagnostic_stage, track_issue]
+    from agent.track import CHAT_INSTRUCTION
+    instruction += CHAT_INSTRUCTION
     logger.info("ADK tools=%s stagewise=%s", [t.__name__ for t in tools], _stagewise())
 
     return LlmAgent(

@@ -30,7 +30,8 @@ cluster summary contains no P0/P1 item. The cluster-summary prompt always asks f
 - `create` mode searches the agent's previous tickets before creating anything, whatever their status: `project = KEY AND labels = "mongodb-log-diagnostic" AND labels in ("mldiag-<fp>", "mldiag-<pre-hash fp>") ORDER BY created DESC`. The pre-hash fingerprint keeps tickets created by older versions. If the search fails, nothing is created.
 - Most recent ticket found:
   - **open**: no new ticket; while the issue is still present, a "still present" comment is added every `JIRA_COMMENT_EVERY_DAYS` days (default 10, `0` disables), counted from the last comment or the ticket creation.
-  - **closed as Ignored** (`JIRA_IGNORED_RESOLUTIONS`, default `Ignored`): never re-created. Its row is removed from the cluster summary and replaced by one sentence, `Skipped, closed as Ignored in Jira: <finding> (<KEY>).` Before the next summary is generated, the ledger statuses are refreshed from Jira and the model is told to keep those issues out of its analysis.
+  - **closed as Ignored** (`JIRA_IGNORED_RESOLUTIONS`, default `Ignored`): never re-created. The issue is listed only in the node reports, under *Things already ignored* ([tracked issues](tracked-issues.md)).
+  - **In Progress**: the issue moves to *Things that are already on the way* ([tracked issues](tracked-issues.md)); it is no longer a finding of the summary, so the "still present" comment stops too.
   - **closed otherwise**: a new ticket with `JIRA_DEDUPE_SCOPE=open` (default, regression), none with `all`.
 - A ledger at `<prefix>/notifications/<env>/<cluster>/ledger.json` keeps `json` mode from exporting the same issue again and remembers ignored tickets and the last comment date.
 - The ledger is **intentionally outside** the `<day>/` folders (unlike `notifications.json`, `jira-issues.json`
