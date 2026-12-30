@@ -215,6 +215,10 @@ def run_stage(event: dict, config: dict | None = None, retries: int | None = Non
         if not result["failed_clusters"]:
             result.pop("failed_clusters")
         handler._by_stage(result, stage)
+        if (failed_names or result.get("project_summary")) and not event.get("defer_cluster_summary"):
+            # The retries above may have changed a cluster.
+            from . import project_summary
+            project_summary.add(config, result)
     if not all_clusters:
         issues.extend(result_issues(result, stage, config.get("cluster_name") or None))
     for name in (result.get("skipped_shared_clusters") or {}) if isinstance(result, dict) else ():

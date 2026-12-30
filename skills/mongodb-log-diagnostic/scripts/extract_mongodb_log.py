@@ -135,6 +135,35 @@ FTDC_CONCURRENCY_RE = re.compile(
 )
 FTDC_CONCURRENCY_GAUGES = re.compile(r"\.(?:current[A-Za-z]+|out|available|isLagged|targetRateLimit)$")
 
+# WiredTiger cache gauges behind the three eviction triggers (not spillWiredTiger, a separate instance).
+# Names are joined with "/" in binary FTDC and with "." in JSON exports.
+FTDC_CACHE_RE = re.compile(r"(?:^|[./])wiredTiger[./]cache[./](maximum bytes configured|bytes currently in the cache"
+                           r"|tracked dirty bytes in the cache|bytes allocated for updates)$")
+FTDC_CACHE_RATIOS = {"fill": "bytes currently in the cache", "dirty": "tracked dirty bytes in the cache",
+                     "updates": "bytes allocated for updates"}
+
+
+def _ftdc_cache(timed_samples: list[tuple[float, str, dict[str, float]]]) -> dict[str, Any]:
+    """Cache fill, dirty and updates as % of the configured cache: peak, and maximum per minute (UTC)."""
+    minutes: dict[str, dict[str, dict[str, float]]] = collections.defaultdict(dict)
+    peaks: dict[str, dict[str, Any]] = {}
+    for _, timestamp, values in sorted(timed_samples, key=lambda item: item[0]):
+        compact, size = _compact_timestamp(timestamp), values.get("maximum bytes configured")
+        if not compact or not size:
+            continue
+        day, minute = compact[0], compact[1][:2] + "H" + compact[1][3:5]
+        for key, metric in FTDC_CACHE_RATIOS.items():
+            if metric not in values:
+                continue
+            percent = round(100.0 * values[metric] / size, 2)
+            if key not in peaks or percent > peaks[key]["max_percent"]:
+                peaks[key] = {"max_percent": percent, "at": timestamp}
+            if len(minutes) < 14 or day in minutes:  # 14 UTC days, same horizon as the log timeline
+                bucket = minutes[day].setdefault(minute, {})
+                bucket[key] = max(bucket.get(key, percent), percent)
+    return {"peaks": peaks, "occurrence_timestamps": {
+        day: [{minute: values} for minute, values in sorted(items.items())] for day, items in sorted(minutes.items())}}
+
 
 def _short_metric(name: str) -> str:
     """Drop the serverStatus. prefix so per-minute keys stay short but unambiguous."""
@@ -263,6 +292,7 @@ def analyze_ftdc(paths: list[Path] | None, event_window: Iterable[dict[str, Any]
         "filtered_outside_log_timeline": 0,
         "filtered_without_timestamp": 0,
         "concurrency": {"metrics_found": [], "peaks": {}, "occurrence_timestamps": {}},
+        "cache": {"peaks": {}, "occurrence_timestamps": {}},
     }
     if not paths:
         return {"status": "not_provided", **base}
@@ -295,6 +325,7 @@ def analyze_ftdc(paths: list[Path] | None, event_window: Iterable[dict[str, Any]
 
     samples = []
     concurrency_samples: list[tuple[float, str, dict[str, float]]] = []
+    cache_samples: list[tuple[float, str, dict[str, float]]] = []
     in_timeline_by_file: dict[str, int] = collections.defaultdict(int)
     filtered_outside = 0
     filtered_without_timestamp = 0
@@ -315,6 +346,9 @@ def analyze_ftdc(paths: list[Path] | None, event_window: Iterable[dict[str, Any]
         concurrency = {name: value for name, value in all_metrics.items() if FTDC_CONCURRENCY_RE.search(name)}
         if concurrency:
             concurrency_samples.append((record_epoch, timestamp, concurrency))
+        cache = {m.group(1): value for name, value in all_metrics.items() if (m := FTDC_CACHE_RE.search(name))}
+        if cache:
+            cache_samples.append((record_epoch, timestamp, cache))
         metrics = {name: value for name, value in all_metrics.items() if _is_resource_metric(name)}
         if not metrics:
             continue
@@ -370,6 +404,7 @@ def analyze_ftdc(paths: list[Path] | None, event_window: Iterable[dict[str, Any]
         "filtered_outside_log_timeline": filtered_outside,
         "filtered_without_timestamp": filtered_without_timestamp,
         "concurrency": _ftdc_concurrency(concurrency_samples),
+        "cache": _ftdc_cache(cache_samples),
     })
     return base
 

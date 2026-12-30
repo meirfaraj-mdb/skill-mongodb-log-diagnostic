@@ -45,6 +45,9 @@ These are configurable via `MONGODB_LOG_DIAG_RESOURCE_THRESHOLDS`.
 | `cpu_sustained_percent` / `cpu_sustained_minutes` | 70 / 20 | sustained CPU trigger |
 | `memory_percent` | 75 | system memory trigger |
 | `disk_queue_depth` (min `disk_min_points` points) | 10 (3) | disk saturation trigger |
+| `cache_fill_near_percent` / `cache_fill_limit_percent` | 90 / 95 | cache fill near / at `eviction_trigger` |
+| `cache_dirty_near_percent` / `cache_dirty_limit_percent` | 15 / 20 | dirty fill near / at `eviction_dirty_trigger` |
+| `cache_updates_near_percent` / `cache_updates_limit_percent` | 7.5 / 10 | updates near / at `eviction_updates_trigger` (FTDC only) |
 | `connection_memory_mb` | 1.0 | memory estimate per connection |
 | `avg_spike_ratio` / `avg_spike_min_delta_percent` / `avg_spike_min_delta_queue` | 2.0 / 15 / 3 | average spike vs day median (hourly/daily data) |
 | `workload_increase_ratio` / `workload_min_abs_increase` | 2.0 / 5 | opcounter / document-rate increase vs day median |
@@ -118,6 +121,17 @@ exceeded.
 | Cache fill | 95% (`eviction_trigger`) | **application threads** recruited | latency, tickets held longer |
 | Dirty fill | 5% (`eviction_dirty_target`) | worker threads write dirty pages | normal |
 | Dirty fill | 20% (`eviction_dirty_trigger`) | **application threads** evict dirty pages | severe degradation, including replication |
+| Updates | 2.5% (`eviction_updates_target`) | worker threads evict pages with updates | normal |
+| Updates | 10% (`eviction_updates_trigger`, half of the dirty trigger) | **application threads** recruited | latency on writes, even with a low dirty fill |
+
+**Pipeline check.** `resource_investigation.cache` compares the day with the three triggers and gives `ok`,
+`near_limit`, `limit_reached` or `no_data` for each. The pipeline writes the table of `### D — Cache`.
+- A limit reached is a **P0**, like CPU, memory and disk. Each period (`episodes`) is correlated with the log:
+  the biggest readers for fill, the biggest writers for dirty and updates.
+- Near a limit (`near_episodes`) is a warning, not a P0.
+- Atlas exposes `CACHE_FILL_RATIO` and `DIRTY_FILL_RATIO`. It has no measurement for the updates share: that limit
+  needs FTDC (`--ftdc`), else it is `no_data`, which is not the same as healthy.
+- The limits are the WiredTiger defaults. Set the thresholds above when a node uses other values.
 
 **Rules.**
 - A cache fill around 80% is the *expected* steady state, not a finding.
@@ -256,7 +270,7 @@ larger than cache.
 | CPU iowait high + queue depth > 10 + latency up | read vs write IOPS, cache activity | disk bottleneck | disk pressure |
 | Read IOPS near limit + "read into cache" high | scan ratios, working set vs cache | scans / working set > cache | query fix first, then RAM / IOPS |
 | Write IOPS periodic spikes every 60 s only | latency, queue | checkpoints (expected) | not a finding |
-| Cache ≥ 95% or dirty ≥ 20% + latency | write rate, bulk jobs, long txns | cache pressure | P1 (P0 if replication affected) |
+| Cache ≥ 95% or dirty ≥ 20% + latency | write rate, bulk jobs, long txns | cache pressure | P0 (rule `high_resource_usage`) |
 | Tickets depleted / queued | disk, CPU, cache | downstream symptom | symptom, cite root cause |
 | CPU high with all write paths slow | `concurrency.write_conflicts`, `hot_write_targets`, `timeline.writeConflicts`, FTDC `metrics.operation.writeConflicts` | hot-document contention (conflict retries) | query/schema finding (query rules §5, §7), not capacity |
 | Connections spike + kernel CPU | app pool config, auth rate | connection churn | client configuration finding |

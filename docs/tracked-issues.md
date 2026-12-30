@@ -14,7 +14,7 @@ Add `--cluster NAME` (or name the cluster in the chat) when the deployment cover
 
 ## Track ID
 The last column of the findings tables. It is the query hash, a fixed name (`high-cpu`, `high-memory`,
-`disk-pressure`, `write-contention`, `authentication-failures`, `authorization-failures`, `DuplicateKey`),
+`disk-pressure`, `cache-pressure`, `write-contention`, `authentication-failures`, `authorization-failures`, `DuplicateKey`),
 a CVE or an error name. `-` means the finding cannot be tracked. An ID that is not in the reports of the last
 7 days is refused. An error is tracked by its name, so for every collection of the cluster.
 

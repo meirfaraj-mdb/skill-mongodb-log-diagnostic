@@ -136,6 +136,15 @@ The project is organized around seven skills. Each new skill README gives a shor
 | Notification preview | PNG previews of the Slack message and Jira issues | [`skills/notification-preview/README.md`](skills/notification-preview/README.md) · [`SKILL.md`](skills/notification-preview/SKILL.md) |
 | Report PDF | PDF copies of all reports in `<day>/cluster/reports/pdf/`, with links between the PDFs (`MONGODB_LOG_DIAG_PDF_EXPORT`, default on) | [`skills/report-pdf/README.md`](skills/report-pdf/README.md) · [`SKILL.md`](skills/report-pdf/SKILL.md) |
 
+## Project summary
+
+When no cluster is selected and the project has more than one, the run ends with one short status page for the whole project:
+
+- `<prefix>/<day>/project/reports/project-summary.md`
+- `<prefix>/<day>/project/reports/project-summary.pdf` (skipped with `MONGODB_LOG_DIAG_PDF_EXPORT=false`)
+
+It gives the global status, then P0, CPU, memory, cache and disk for each cluster, with links to the cluster summaries. It is built from the stored results, with no extra model or Atlas call. Run `--stage cluster-summary` to write it again for a day already reported.
+
 ## Documentation map
 
 - [Architecture and Agent Specification](architecture_and_agent_spec.md) — architecture, deployment profiles, and configuration reference.

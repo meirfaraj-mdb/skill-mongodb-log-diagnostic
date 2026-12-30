@@ -6,7 +6,8 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from . import download_stage, extract_stage, observability_stage, report_parallel, report_stage, skills
+from . import (download_stage, extract_stage, observability_stage, project_summary, report_parallel, report_stage,
+               skills)
 from . import redaction
 from .common import logger
 from .providers import load_config
@@ -140,6 +141,8 @@ def run_all_clusters(event: dict, config: dict) -> dict:
     if failures:
         out["failed_clusters"] = failures
     _by_stage(out, stage)
+    if not (stage == "report" and event.get("defer_cluster_summary")):  # else written by stage cluster-summary
+        project_summary.add(config, out)
     if stage in ("all", "download"):
         # Flat list (each entry tagged with its cluster) for the per-log extract fan-out.
         out["download"] = {"log_date": log_date, "logs": all_logs}

@@ -11,6 +11,11 @@ A - CPU     normalized system CPU (sum of SYSTEM_NORMALIZED_CPU_* except GUEST, 
 B - Memory  system memory used > 75% (used / (used + available)); context from connections
             (~1 MB each), open cursors, global lock queue and errors in the same window.
 C - Disk    DISK_QUEUE_DEPTH > 10 on at least ``disk_min_points`` samples (pressure).
+D - Cache   WiredTiger cache versus the three eviction triggers at which application threads are recruited:
+            fill 95%, dirty 20%, updates 10% (``near_limit`` from 90% / 15% / 7.5%). Atlas has no updates
+            measurement: that limit is evaluated only from FTDC, else ``no_data`` (never "ok").
+            A limit reached triggers the rule like CPU, memory and disk (P0, episodes, correlation);
+            ``near_limit`` is reported in ``cache.level`` only.
 
 Evaluation basis depends on the metrics granularity:
 
@@ -77,15 +82,33 @@ OPCOUNTER_METRICS = ["OPCOUNTER_QUERY", "OPCOUNTER_GETMORE", "OPCOUNTER_INSERT",
 DOCUMENT_METRICS = ["DOCUMENT_METRICS_RETURNED", "DOCUMENT_METRICS_INSERTED", "DOCUMENT_METRICS_UPDATED",
                     "DOCUMENT_METRICS_DELETED"]
 WORKLOAD_METRICS = OPCOUNTER_METRICS + DOCUMENT_METRICS
+# (key, label, WiredTiger setting, ratio measurement, bytes measurement); thresholds: cache_<key>_limit_percent
+# (default WiredTiger trigger) and cache_<key>_near_percent.
+CACHE_LIMITS = (("fill", "Cache fill", "eviction_trigger", "CACHE_FILL_RATIO", "CACHE_USED_BYTES"),
+                ("dirty", "Dirty fill", "eviction_dirty_trigger", "DIRTY_FILL_RATIO", "CACHE_DIRTY_BYTES"),
+                ("updates", "Updates", "eviction_updates_trigger", None, None))
+CACHE_ACTIVITY = ["CACHE_BYTES_READ_INTO", "CACHE_BYTES_WRITTEN_FROM"]
+CACHE_METRICS = ["CACHE_FILL_RATIO", "DIRTY_FILL_RATIO", "CACHE_USED_BYTES", "CACHE_DIRTY_BYTES"] + CACHE_ACTIVITY
+CACHE_CONTEXT = CACHE_ACTIVITY + ["GLOBAL_LOCK_CURRENT_QUEUE_TOTAL", "SYSTEM_NORMALIZED_CPU_IOWAIT"]
+CACHE_AT_PEAK = CACHE_CONTEXT + ["TICKETS_AVAILABLE_READS", "TICKETS_AVAILABLE_WRITE"]
+CACHE_MAX_EPISODES, CACHE_MAX_NEAR = 20, 5  # highest peaks kept per limit: limit reached, near the limit
+# A finding about the WiredTiger cache (not the plan or authentication cache, nor "connections x 1 MB outside
+# the WiredTiger cache"). Same expression as resources.cache.report_keywords in priority-rules.json.
+CACHE_KEYWORDS = (r"(?<!outside the )\b(?:WiredTiger|WT) cache\b|\bhigh cache\b|\bdirty (?:fill|pages?|ratio|bytes|cache)\b"
+                  r"|\bcache (?:fill|pressure|limit|usage|utili[sz]ation|eviction|saturation|dirty|full|updates)\b"
+                  r"|\beviction\b|\bupdates (?:limit|share|ratio|trigger)\b")
 # Extra process measurements requested (besides the graph groups) so the rules can be evaluated.
 INVESTIGATION_METRICS = list(dict.fromkeys(
     CPU_COMPONENTS + MAX_CPU_COMPONENTS + ["SYSTEM_MEMORY_USED", "SYSTEM_MEMORY_AVAILABLE", "SYSTEM_MEMORY_FREE"]
-    + MAX_MEMORY + CPU_CONTEXT + MEMORY_CONTEXT + DISK_CONTEXT_PROCESS + WORKLOAD_METRICS))
+    + MAX_MEMORY + CPU_CONTEXT + MEMORY_CONTEXT + DISK_CONTEXT_PROCESS + WORKLOAD_METRICS + CACHE_METRICS))
 DISK_METRICS = ["DISK_QUEUE_DEPTH", "MAX_DISK_QUEUE_DEPTH", "DISK_PARTITION_IOPS_TOTAL",
                 "DISK_PARTITION_LATENCY_READ", "DISK_PARTITION_LATENCY_WRITE", "MAX_DISK_PARTITION_IOPS_TOTAL",
                 "MAX_DISK_PARTITION_LATENCY_READ", "MAX_DISK_PARTITION_LATENCY_WRITE"]
 DEFAULT_THRESHOLDS = {"cpu_peak_percent": 90.0, "cpu_sustained_percent": 70.0, "cpu_sustained_minutes": 20,
                       "memory_percent": 75.0, "disk_queue_depth": 10.0, "disk_min_points": 3,
+                      "cache_fill_limit_percent": 95.0, "cache_fill_near_percent": 90.0,
+                      "cache_dirty_limit_percent": 20.0, "cache_dirty_near_percent": 15.0,
+                      "cache_updates_limit_percent": 10.0, "cache_updates_near_percent": 7.5,
                       "connection_memory_mb": 1.0, "correlation_margin_minutes": 5, "top_groups": 10,
                       # Hourly/daily granularity: spike of the average series versus the day median.
                       "avg_spike_ratio": 2.0, "avg_spike_min_delta_percent": 15.0, "avg_spike_min_delta_queue": 3.0,
@@ -93,6 +116,8 @@ DEFAULT_THRESHOLDS = {"cpu_peak_percent": 90.0, "cpu_sustained_percent": 70.0, "
                       "workload_increase_ratio": 2.0, "workload_min_abs_increase": 5.0}
 SECTION_HEADING = "## High resource usage investigation"
 SECTION_RE = re.compile(r"(?im)^#{1,3}\s*High resource usage investigation\b")
+CACHE_HEADING = "### D — Cache"
+CACHE_TABLE = "| Cache limit | Peak | Near from | Limit | Peak time (UTC) | Status |"
 _DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$")
 # Samples of one hour or more are "coarse": averages hide peaks shorter than the sample.
 COARSE_STEP_SECONDS = 3600
@@ -282,8 +307,23 @@ def _error_groups(extract):
     return [g for g in groups if isinstance(g, dict)]
 
 
-def correlate(extract, start, end, top=10):
-    """Slow-operation and error groups with occurrences inside [start, end] (UTC).
+def _rank_cost(r):
+    return (r["cpu_nanos_total"] or 0) / 1e6 + (r["duration_ms_total"] or 0)
+
+
+def _rank_reads(r):
+    """Cache fill: who brings pages into the cache."""
+    return (r["storage_bytes_read_total"] or 0) / 1e6 + (r["docs_examined_total"] or 0) / 1e3, _rank_cost(r)
+
+
+def _rank_writes(r):
+    """Dirty and updates: who modifies pages. Bytes written alone prove nothing: a read that helps with eviction
+    writes other operations' pages."""
+    return (r.get("docs_written_total") or 0) + (r.get("index_keys_written_total") or 0), _rank_cost(r)
+
+
+def correlate(extract, start, end, top=10, rank=_rank_cost):
+    """Slow-operation and error groups with occurrences inside [start, end] (UTC), the ``top`` by ``rank``.
 
     ``unsampled_active_groups`` lists capped groups (``occurrences_truncated``) whose first/last
     seen span covers the window although none of their retained samples falls in it: they may
@@ -307,6 +347,9 @@ def correlate(extract, start, end, top=10):
             return round(sum(vals), 2) if vals else None
         reads = [_bytes_read(d.get("storage")) for _, d in hits]
         reads = [r for r in reads if r is not None]
+        written = {"docs_written_total": ("ninserted", "nModified", "nUpserted"),
+                   "index_keys_written_total": ("keysInserted", "keysDeleted")}
+        written = {k: n for k, fields in written.items() if (n := sum(total(f) or 0 for f in fields))}
         slow.append({"namespace": ns, "query_hash": g.get("query_hash"), "plan_summary": g.get("plan_summary"),
                      "app_names": (g.get("app_names") or [])[:5], "occurrences_in_window": len(hits),
                      "first_in_window_utc": min(t for t, _ in hits).isoformat(),
@@ -315,7 +358,7 @@ def correlate(extract, start, end, top=10):
                      "docs_examined_total": total("docs_examined"), "keys_examined_total": total("keys_examined"),
                      "n_returned_total": total("n_returned"),
                      "storage_bytes_read_total": round(sum(reads), 0) if reads else None,
-                     "collscan_group": bool(g.get("collscan_count")), "sort_stage_group": bool(g.get("sort_stage_count"))})
+                     "collscan_group": bool(g.get("collscan_count")), "sort_stage_group": bool(g.get("sort_stage_count")), **written})
     for g in _error_groups(extract):
         hits = [t for t, d in _occurrence_times(g.get("occurrence_timestamps")) if start <= t <= end
                 for _ in range(int(_num(d.get("occur")) or 1))]
@@ -324,7 +367,7 @@ def correlate(extract, start, end, top=10):
                            "sample_message": str(g.get("sample_message") or "")[:240],
                            "components": (g.get("components") or [])[:5], "severities": g.get("severities"),
                            "occurrences_in_window": len(hits)})
-    slow.sort(key=lambda r: ((r["cpu_nanos_total"] or 0) / 1e6 + (r["duration_ms_total"] or 0)), reverse=True)
+    slow.sort(key=rank, reverse=True)
     errors.sort(key=lambda r: r["occurrences_in_window"], reverse=True)
     return {"slow_operations": slow[:top], "slow_groups_in_window": len(slow),
             "slow_occurrences_in_window": sum(r["occurrences_in_window"] for r in slow),
@@ -442,6 +485,85 @@ def workload_in_window(series, start, end, th) -> dict:
     return out
 
 
+def _cache_sources(series, extract, step) -> dict:
+    """``{limit key: [(source, points in % of the configured cache, step seconds)]}``.
+
+    A missing Atlas ratio is derived from the bytes when the other ratio gives the configured size
+    (bytes / ratio); the size is never guessed from RAM."""
+    points = lambda name: (series.get(name) or {}).get("points") or {}  # noqa: E731
+    out: dict = {key: [] for key, *_ in CACHE_LIMITS}
+    size: dict = {}
+    for _, _, _, ratio, used in CACHE_LIMITS:
+        for t, pct in (points(ratio) if ratio else {}).items():
+            if pct > 0 and points(used).get(t):
+                size.setdefault(t, points(used)[t] / pct * 100.0)
+    for key, _, _, ratio, used in CACHE_LIMITS:
+        if ratio and points(ratio):
+            out[key].append((ratio, points(ratio), step))
+        elif used:
+            derived = {t: 100.0 * v / size[t] for t, v in points(used).items() if size.get(t)}
+            if derived:
+                out[key].append((f"{used} / configured cache size", derived, step))
+    ftdc = (((extract or {}).get("ftdc") or {}).get("cache") or {}).get("occurrence_timestamps")
+    for when, values in _occurrence_times(ftdc):
+        for key, *_ in CACHE_LIMITS:
+            if isinstance(values.get(key), (int, float)):
+                if not out[key] or out[key][-1][0] != "FTDC (max per minute)":
+                    out[key].append(("FTDC (max per minute)", {}, 60))
+                out[key][-1][1][when] = float(values[key])
+    return out
+
+
+def _analyze_cache(series, extract, th, step, tz_name, finish) -> dict:
+    """The three WiredTiger eviction triggers (per limit, the source with the highest peak). ``episodes``: limit
+    reached, investigated like a CPU episode; ``near_episodes``: close to the limit without reaching it."""
+    limits = {}
+    for (key, label, setting, *_), sources in zip(CACHE_LIMITS, _cache_sources(series, extract, step).values()):
+        limit, near = float(th[f"cache_{key}_limit_percent"]), float(th[f"cache_{key}_near_percent"])
+        entry = {"label": label, "setting": setting, "limit_percent": limit, "near_percent": near}
+        limits[key] = entry
+        if not sources:
+            entry.update(status="no_data", reason="Atlas has no such measurement; it needs FTDC (diagnostic.data)"
+                         if key == "updates" else "cache ratio measurements missing")
+            continue
+        source, points, src_step = max(sources, key=lambda s: max(s[1].values()))
+        peak_t = max(points, key=points.get)
+        peak = points[peak_t]
+        level = lambda v: "limit_reached" if v >= limit else "near_limit" if v >= near else "ok"  # noqa: E731
+        rank = _rank_reads if key == "fill" else _rank_writes
+
+        def group(name, floor, keep, cap):
+            peak_of = lambda run: max(v for _, v in run)  # noqa: E731
+            runs = [r for r in _runs(points, lambda v: v >= floor, src_step) if keep(peak_of(r))]
+            kept = sorted(sorted(runs, key=lambda r: -peak_of(r))[:cap], key=lambda r: r[0][0])
+            eps = [finish(_episode(r, src_step, tz_name, f"wiredtiger_cache_{key}_percent"), CACHE_CONTEXT, rank)
+                   for r in kept]
+            for ep in eps:
+                at = {n: _value_at(series, n, _ts(ep["peak_at_utc"])) for n in CACHE_AT_PEAK}
+                ep["at_peak"] = {n: round(v, 2) for n, v in at.items() if v is not None}
+            entry.update({name: eps, name + "_total": len(runs)})
+        entry.update(status=level(peak), source=source, max_percent=round(peak, 2), max_at_utc=peak_t.isoformat(),
+                     median_percent=round(_median(points.values()), 2),
+                     share_of_limit_percent=round(100.0 * peak / limit, 1) if limit > 0 else None,
+                     samples=len(points), samples_near_or_over=sum(v >= near for v in points.values()),
+                     samples_at_or_over_limit=sum(v >= limit for v in points.values()))
+        group("episodes", limit, lambda peak: True, CACHE_MAX_EPISODES)
+        group("near_episodes", near, lambda peak: peak < limit, CACHE_MAX_NEAR)
+    found = {e["status"] for e in limits.values()}
+    worst = next((s for s in ("limit_reached", "near_limit", "ok") if s in found), "no_data")
+    activity = {}
+    for name in CACHE_ACTIVITY:
+        pts = (series.get(name) or {}).get("points") or {}
+        if pts:
+            top = max(pts, key=pts.get)
+            activity[name] = {"median": round(_median(pts.values()), 2), "max": round(pts[top], 2),
+                              "max_at_utc": top.isoformat(), "units": (series[name] or {}).get("units")}
+    return {"status": {"limit_reached": "triggered", "no_data": "no_data"}.get(worst, "not_triggered"),
+            "level": worst, "limits": limits, "activity": activity,
+            "limits_not_evaluated": [k for k, e in limits.items() if e["status"] == "no_data"],
+            "basis": "default WiredTiger triggers; the values configured on the node are not read"}
+
+
 def analyze(metrics_payload, extract, config=None) -> dict:
     config = config or {}
     th = {**DEFAULT_THRESHOLDS, **(config.get("resource_thresholds") or {})}
@@ -472,11 +594,11 @@ def analyze(metrics_payload, extract, config=None) -> dict:
     from . import concurrency_findings as cf
     timeline = cf.timeline_minutes(extract or {})
 
-    def finish(episode, ctx_names):
+    def finish(episode, ctx_names, rank=_rank_cost):
         start, end = episode.pop("_start"), episode.pop("_end")
         episode["context_max_in_window"] = {n: round(v, 2) for n in ctx_names
                                             if (v := _window_max(series, n, start, end)) is not None}
-        episode["correlated"] = correlate(extract or {}, start - margin, end + margin, top)
+        episode["correlated"] = correlate(extract or {}, start - margin, end + margin, top, rank)
         if timeline:
             episode["contention"] = cf.episode_contention(
                 cf.window_stats(extract, start - margin, end + margin, config, timeline))
@@ -651,12 +773,19 @@ def analyze(metrics_payload, extract, config=None) -> dict:
     else:
         result["disk"] = {"status": "triggered" if any(p["pressure"] for p in partitions) else "not_triggered",
                           "partitions": partitions}
-    result["triggered"] = [k for k in ("cpu", "memory", "disk") if result[k]["status"] == "triggered"]
+    # D - Cache
+    result["cache"] = _analyze_cache(series, extract, th, step, tz_name, finish)
+    if coarse and result["cache"]["status"] != "no_data":
+        result["notes"].append("Cache: Atlas has no MAX_* cache series; ratios are averages over each sample, so "
+                               "a short approach to a limit may be hidden.")
+    result["triggered"] = [k for k in ("cpu", "memory", "disk", "cache") if result[k]["status"] == "triggered"]
     return result
 
 
 def episode_windows(analysis, margin_minutes=None):
-    """[(start, end)] of every triggered episode (with correlation margin), for occurrence trimming."""
+    """[(start, end)] of every triggered episode (with correlation margin), for occurrence trimming.
+
+    Cache periods that only came near a limit are left out: they can last all day."""
     margin = timedelta(minutes=float(margin_minutes if margin_minutes is not None else
                                      (analysis.get("thresholds") or {}).get("correlation_margin_minutes", 5)))
     out = []
@@ -665,8 +794,9 @@ def episode_windows(analysis, margin_minutes=None):
         if isinstance(obj, dict):
             if "start_utc" in obj and "end_utc" in obj:
                 out.append((_ts(obj["start_utc"]) - margin, _ts(obj["end_utc"]) + margin))
-            for v in obj.values():
-                visit(v)
+            for k, v in obj.items():
+                if k != "near_episodes":
+                    visit(v)
         elif isinstance(obj, list):
             for v in obj:
                 visit(v)
@@ -739,7 +869,8 @@ def _fmt_corr(corr):
         lines.append(f"  - Slow `{r['namespace']}` hash `{r.get('query_hash')}` ({r.get('plan_summary')}): "
                      f"{r['occurrences_in_window']} occurrence(s) {r['first_in_window_utc'][11:16]}–"
                      f"{r['last_in_window_utc'][11:16]} UTC, total {r.get('duration_ms_total')} ms, "
-                     f"docs examined {r.get('docs_examined_total')}")
+                     f"docs examined {r.get('docs_examined_total')}"
+                     + (f", docs written {r['docs_written_total']:g}" if r.get("docs_written_total") else ""))
     for r in corr.get("errors", [])[:3]:
         lines.append(f"  - Error/warning `{r['fingerprint'][:80]}`: {r['occurrences_in_window']} occurrence(s)")
     for r in corr.get("unsampled_active_groups", [])[:3]:
@@ -808,6 +939,87 @@ def _fmt_basis(ep):
     return f" [max basis; average max {avg.get('max', 'n/a')}; {conf}]"
 
 
+_CACHE_STATUS = {"limit_reached": "**limit reached**", "near_limit": "**near the limit**", "ok": "ok",
+                 "no_data": "not measured"}
+
+
+def _fmt_cache_peak(at: dict) -> list[str]:
+    label = {"CACHE_BYTES_READ_INTO": ("read into cache", 1e6, " MB/s"),
+             "CACHE_BYTES_WRITTEN_FROM": ("written from cache", 1e6, " MB/s"),
+             "TICKETS_AVAILABLE_READS": ("read tickets available", 1, ""),
+             "TICKETS_AVAILABLE_WRITE": ("write tickets available", 1, ""),
+             "GLOBAL_LOCK_CURRENT_QUEUE_TOTAL": ("global lock queue", 1, ""),
+             "SYSTEM_NORMALIZED_CPU_IOWAIT": ("CPU iowait", 1, "%")}
+    parts = [f"{text} {at[name] / div:,.4g}{unit}" for name, (text, div, unit) in label.items() if name in at]
+    return ["  - At peak: " + ", ".join(parts)] if parts else []
+
+
+def render_cache(analysis, investigation: str | None = None) -> str:
+    """``### D — Cache``: the three limits in one table, then ``investigation`` (the text of the model) or, without
+    it, each period at or close to a limit with its correlated operations."""
+    cache = analysis.get("cache") or {}
+    out = [CACHE_HEADING, ""]
+    if cache.get("status", "no_data") == "no_data":
+        return "\n".join(out + ["Not evaluated: no WiredTiger cache ratio collected for this node.", ""])
+    out += [CACHE_TABLE, "|---|---|---|---|---|---|"]
+    for e in cache["limits"].values():
+        peak = f"{e['max_percent']:g}%" if "max_percent" in e else "n/a"
+        when = str(e.get("max_at_utc") or "")[:16].replace("T", " ") or "—"
+        out.append(f"| {e['label']} (`{e['setting']}`) | {peak} | {e['near_percent']:g}% | {e['limit_percent']:g}% "
+                   f"| {when} | {_CACHE_STATUS[e['status']]} |")
+    out.append("")
+    if cache["status"] == "triggered":
+        out += ["**Threshold exceeded** (P0).", ""]
+    for e in cache["limits"].values():
+        if e["status"] == "no_data":
+            out.append(f"- {e['label']}: not measured. {e['reason']}.")
+        for name, level in (("episodes", "limit_reached"), ("near_episodes", "near_limit")):
+            if investigation:
+                break
+            for ep in e.get(name) or []:
+                out.append(f"- {e['label']} {_CACHE_STATUS[level]}: {ep['start_utc'][:16]}–{ep['end_utc'][11:16]} UTC "
+                           f"({ep.get('start_local') or ''}), {ep['duration_minutes']:g} min, peak {ep['peak']:g}%")
+                out.extend(_fmt_cache_peak(ep["at_peak"]) + _fmt_contention(ep) + _fmt_workload(ep)
+                           + _fmt_corr(ep["correlated"]))
+            more = e.get(name + "_total", 0) - len(e.get(name) or [])
+            if more > 0:
+                out.append(f"- {e['label']} {_CACHE_STATUS[level]}: {more} other period(s), with lower peaks.")
+    for name, a in cache["activity"].items():
+        unit = "/s" if "PER_SECOND" in str(a.get("units")) else ""
+        out.append(f"- {'Read into' if 'READ' in name else 'Written from'} cache: peak {a['max'] / 1e6:,.1f} MB{unit} at "
+                   f"{a['max_at_utc'][11:16]} UTC, median {a['median'] / 1e6:,.1f} MB{unit}")
+    if investigation:
+        out += ["", investigation]
+    out += ["", "Limits are the default WiredTiger triggers; from there application threads help with eviction, "
+            "which adds latency. A cache fill around 80% is normal."]
+    if analysis.get("coarse_granularity"):
+        out.append("Hourly or daily averages can hide a short approach to a limit.")
+    return "\n".join(out + [""])
+
+
+_CACHE_SECTION = re.compile(r"(?ims)^#{3,4}\s*D\s*[—–:.-]+\s*(?:WiredTiger\s+)?Cache\b[^\n]*\n(.*?)(?=^#{1,4}\s|\Z)")
+
+
+def set_cache_section(report_md: str, analysis) -> str:
+    """Put the computed limits at the head of the cache subsection, at the end of the resource section.
+
+    The investigation the model wrote is kept under them when a limit was reached; otherwise, or when the model
+    wrote none, the subsection is the computed one."""
+    m = SECTION_RE.search(report_md)
+    if not m:
+        return report_md
+    level = len(re.match(r"#+", report_md[m.start():]).group(0))
+    nxt = re.compile(r"(?m)^#{1,%d}\s" % level).search(report_md, m.end())
+    end = nxt.start() if nxt else len(report_md)
+    section = report_md[m.start():end]
+    if CACHE_TABLE in section:  # already done
+        return report_md
+    written = "\n\n".join(t for x in _CACHE_SECTION.finditer(section) if (t := x.group(1).strip()))
+    triggered = (analysis.get("cache") or {}).get("status") == "triggered"
+    return (report_md[:m.start()] + _CACHE_SECTION.sub("", section).rstrip() + "\n\n"
+            + render_cache(analysis, written if triggered else None).rstrip() + "\n\n" + report_md[end:])
+
+
 def render_markdown(analysis) -> str:
     th = analysis["thresholds"]
     out = [SECTION_HEADING, "",
@@ -872,4 +1084,5 @@ def render_markdown(analysis) -> str:
                 out.extend(_fmt_workload(ep))
                 out.extend(_fmt_corr(ep["correlated"]))
         out.append("")
+    out.append(render_cache(analysis))
     return "\n".join(out).rstrip() + "\n"

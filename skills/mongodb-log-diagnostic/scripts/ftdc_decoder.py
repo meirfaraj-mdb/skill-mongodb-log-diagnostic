@@ -206,7 +206,9 @@ def _decode_metric_block(buffer: bytes) -> MetricBlock:
                 delta, offset = _uvarint(buffer, offset)
                 if delta == 0:
                     zeros_left, offset = _uvarint(buffer, offset)
-            attribute.values.append(attribute.values[-1] + delta)
+            # Deltas are unsigned 64-bit: a gauge that goes down is stored as 2**64 - n.
+            value = (attribute.values[-1] + delta) & 0xFFFFFFFFFFFFFFFF
+            attribute.values.append(value - (1 << 64) if value >> 63 else value)
     return MetricBlock(attributes=attributes, num_deltas=num_deltas)
 
 

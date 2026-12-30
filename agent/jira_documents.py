@@ -8,7 +8,7 @@
 
   - cluster summary -> ``Prioritized findings``;
   - each node report of the finding's nodes -> the query form of the finding's query hash in the APPENDIX
-    (query findings), ``High resource usage investigation`` (CPU / memory / disk findings), else the
+    (query findings), ``High resource usage investigation`` (CPU / memory / disk / cache findings), else the
     node's ``Prioritized findings``.
 
   Anchors are computed from the stored Markdown with the same algorithms as the renderers (GitHub-style for
@@ -31,12 +31,13 @@ import urllib.parse
 from collections import Counter
 
 from .common import Layout, browser_url, logger
+from .resource_investigation import CACHE_KEYWORDS
 
 RESOURCE_FILE = "resource-investigation.json"
 MAX_NODE_DOCUMENTS = 6
 MAX_EPISODE_ROWS = 20
 
-_RESOURCE = re.compile(r"\b(?:cpu|memory|ram|disk|iops|queue depth|resource|swap|high load|saturat\w*)\b", re.I)
+_RESOURCE = re.compile(r"\b(?:cpu|memory|ram|disk|iops|queue depth|resource|swap|high load|saturat\w*)\b|" + CACHE_KEYWORDS, re.I)
 _FINDINGS = re.compile(r"prioriti[sz]ed findings", re.I)
 _RESOURCE_SECTION = re.compile(r"high resource usage investigation", re.I)
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -98,7 +99,7 @@ def with_anchor(url: str, anchor: str | None, pdf: bool) -> str:
 # --------------------------------------------------------------------------- item classification
 
 def is_resource_item(item: dict) -> bool:
-    """CPU / memory / disk finding (title or key; the Evidence column carries a CPU metric for every slow query)."""
+    """CPU / memory / disk / cache finding (title or key; the Evidence column carries a CPU metric for every slow query)."""
     return bool(_RESOURCE.search(" ".join(str(item.get(k) or "") for k in ("finding", "key"))))
 
 
@@ -209,6 +210,11 @@ def _triggered(analysis) -> bool:
 
 # --------------------------------------------------------------------------- resource episodes
 
+_CACHE_RESOURCE = {"fill": "Cache fill", "dirty": "Cache dirty", "updates": "Cache updates"}
+_CACHE_WRITES = ("Cache dirty", "Cache updates")  # only writes fill these: a slow read is a victim, not the cause
+_WRITE_METRIC = re.compile(r"INSERT|UPDATE|DELETE", re.I)
+
+
 def episodes(analysis: dict) -> list[tuple[str, dict]]:
     """Triggered episodes ``[(resource, episode)]``; overlapping CPU peak/sustained windows count once."""
     raw: list[tuple[str, dict]] = []
@@ -223,6 +229,8 @@ def episodes(analysis: dict) -> list[tuple[str, dict]]:
     for part in (analysis.get("disk") or {}).get("partitions") or []:
         raw += [(f"Disk {part.get('partition') or ''}".strip(), ep) for ep in part.get("episodes") or []
                 if isinstance(ep, dict)]
+    for name, limit in ((analysis.get("cache") or {}).get("limits") or {}).items():
+        raw += [(_CACHE_RESOURCE[name], ep) for ep in limit.get("episodes") or [] if isinstance(ep, dict)]
     kept: list[tuple[str, dict]] = []
     for res, ep in sorted(raw, key=lambda r: -(r[1].get("duration_minutes") or 0)):
         s, e = str(ep.get("start_utc") or ""), str(ep.get("end_utc") or "")
@@ -253,12 +261,20 @@ def probable_cause(resource: str, ep: dict) -> dict:
     cont = ep.get("contention") or {}
     at = ep.get("at_peak") or {}
     contributing: list[str] = []
+    writes = resource in _CACHE_WRITES
+    if writes:
+        slow = [s for s in slow if s.get("docs_written_total") or s.get("index_keys_written_total")]
+        up = [r for r in work.get("increased") or [] if _WRITE_METRIC.search(str(r.get("metric")))]
+        if work.get("increased"):
+            work = {**work, "increased": up, "verdict": "volume_increase" if up else None}  # more reads only
 
     def query(s, kind, what):
         h = str(s.get("query_hash") or "?").upper()
         ev = (f"{_num(s.get('occurrences_in_window'))} op(s) in the window, total {_num(s.get('duration_ms_total'))} ms, "
               f"docs examined {_num(s.get('docs_examined_total'))}")
-        if resource.startswith("Disk") and s.get("storage_bytes_read_total"):
+        if writes:
+            ev += f", docs written {_num(s.get('docs_written_total') or 0)}"
+        elif resource.startswith(("Disk", "Cache")) and s.get("storage_bytes_read_total"):
             ev += f", {s['storage_bytes_read_total'] / 1e6:,.0f} MB read from disk"
         return {"key": f"query:{h}", "kind": kind, "hash": h, "namespace": s.get("namespace"),
                 "cause": f"{what} on {_mono(s.get('namespace'))} (query hash {_mono(h)}, {s.get('plan_summary') or 'plan n/a'})",
@@ -267,7 +283,9 @@ def probable_cause(resource: str, ep: dict) -> dict:
     conn_share = at.get("connection_memory_share_percent")
     if cont.get("verdict") == "hot_document_contention_likely":
         primary = {"key": "contention", "kind": "contention", "cause": "Write contention on a hot document "
-                   "(write-conflict retries burn CPU)", "evidence": str(cont.get("reason") or "")}
+                   "(write-conflict retries burn CPU)" if not writes else "Write contention on a hot document", "evidence": str(cont.get("reason") or "")}
+    elif slow and writes:
+        primary = query(slow[0], "write", "Write-heavy operation")
     elif slow and slow[0].get("collscan_group"):
         primary = query(slow[0], "query", "Unindexed scan (COLLSCAN)")
     elif resource == "Memory" and conn_share is not None and conn_share >= 10:
@@ -285,12 +303,15 @@ def probable_cause(resource: str, ep: dict) -> dict:
                    "more expensive ones)", "evidence": detail or "operation counters above the day median"}
     elif slow:
         primary = query(slow[0], "query", "Expensive query")
-    elif corr.get("unsampled_active_groups"):
+    elif corr.get("unsampled_active_groups") and not writes:
         g = corr["unsampled_active_groups"][0]
         primary = {"key": f"possible:{str(g.get('query_hash') or '?').upper()}", "kind": "possible",
                    "cause": f"Possibly {_mono(g.get('namespace'))} (query hash {_mono(str(g.get('query_hash') or '?').upper())}): "
                             "active around the window, no retained sample inside it",
                    "evidence": f"{_num(g.get('count'))} records in the group"}
+    elif writes:
+        primary = {"key": "unknown", "kind": "unknown", "cause": "Not identified from the logs: no slow write in the "
+                   "window", "evidence": "check bulk loads, TTL deletes, long transactions and index builds at that time"}
     else:
         primary = {"key": "unknown", "kind": "unknown", "cause": "Not identified from the logs: no slow operation or "
                    "error in the window", "evidence": "check scheduled jobs, backups, index builds and Atlas "
@@ -314,6 +335,8 @@ def probable_cause(resource: str, ep: dict) -> dict:
 _NEXT_STEP = {
     "query": "Fix query hash {hash} on {ns} first (index candidate in the node report), then validate with "
              "explain(\"executionStats\"); re-check the resource metrics on the next day.",
+    "write": "Split the writes of query hash {hash} on {ns} into smaller batches or spread them over time, and check "
+             "for long transactions; re-check the cache limits on the next day.",
     "contention": "Review the application write pattern on the hot document (counters, status flags) before adding "
                   "CPU or tuning individual queries.",
     "connections": "Reduce the client connection count (driver maxPoolSize, idle connection reuse) before adding RAM.",
@@ -344,7 +367,7 @@ def resource_section(nodes: list[tuple[str, str]], analyses: dict) -> str:
             rows.append(f"|{node}|{res}|{window}|{_num(ep.get('peak'))}{unit}|{c['cause']}|{evidence}|")
     out = ["", "", "h3. High resource usage: probable cause of each episode"]
     if not rows:
-        out.append("No triggered CPU / memory / disk episode in the per-node analysis"
+        out.append("No triggered CPU / memory / disk / cache episode in the per-node analysis"
                    + (f" (resource analysis missing for {', '.join(missing)}: metrics not collected)" if missing else "")
                    + ". See the node reports for the evidence behind this finding.")
         return "\n".join(out)

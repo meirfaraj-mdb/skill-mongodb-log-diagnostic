@@ -416,7 +416,7 @@ def _contention_decisions(findings, rules: dict) -> list[dict]:
 
 
 def _resource_decisions(analysis, rules: dict) -> list[dict]:
-    """One decision per resource (CPU / memory / disk) whose rule triggered in resource_investigation."""
+    """One decision per resource (CPU / memory / disk / cache) whose rule triggered in resource_investigation."""
     rule = rules["rules"].get("high_resource_usage", {})
     if not rule.get("enabled") or not isinstance(analysis, dict):
         return []
@@ -430,6 +430,12 @@ def _resource_decisions(analysis, rules: dict) -> list[dict]:
             peak = max((p.get("max_queue_depth") or 0 for p in parts), default=None)
             episodes = [e for p in parts for e in p.get("episodes") or []]
             detail = f"disk queue depth peak {peak} on {', '.join(str(p.get('partition')) for p in parts)}"
+        elif kind == "cache":
+            hit = [e for e in (sec.get("limits") or {}).values() if e.get("status") == "limit_reached"]
+            episodes = sorted((ep for e in hit for ep in e.get("episodes") or []), key=lambda ep: ep["start_utc"])
+            peak = {e["label"]: e["max_percent"] for e in hit}
+            detail = ", ".join(f"{e['label'].lower()} peak {e['max_percent']:g}% (limit {e['limit_percent']:g}%) at "
+                               f"{str(e.get('max_at_utc'))[:16]} UTC" for e in hit)
         else:
             episodes = [e for k, v in sec.items() if k.endswith("episodes") or "_episodes_" in k
                         or k.startswith("episodes_") for e in (v if isinstance(v, list) else [])]
@@ -725,7 +731,8 @@ def audit(report_md: str, decisions: dict, rules: dict) -> list[str]:
     resources = rules["rules"].get("high_resource_usage", {}).get("resources") or {}
     for d in decisions.get("high_resource_usage", []):
         spec = resources.get(d.get("resource")) or {}
-        if spec.get("report_keywords") and not any(re.search(spec["report_keywords"], r, re.I)
+        text = _title if spec.get("headline_only") else str
+        if spec.get("report_keywords") and not any(re.search(spec["report_keywords"], text(r), re.I)
                                                    and d["priority"] in r for r in rows):
             warnings.append(f"high_resource_usage: no {d['priority']} findings row for {d['label']}")
     for rule_id, d, spec in _typed_decisions(decisions, rules):
@@ -754,6 +761,16 @@ def _headline(text: str) -> str:
         return cells[0] if cells else ""
     m = _P_TOKEN.search(text)
     return text[m.end():] if m else text
+
+
+def _title(text: str) -> str:
+    """``_headline``, skipping the Key column (one word, e.g. ``cache-n0``) of the cluster summary table."""
+    title = _headline(text)
+    if text.lstrip().startswith("|") and title.strip() and " " not in title.strip():
+        cells = [c for c in text.strip().strip("|").split("|") if c.strip()]
+        after = cells[cells.index(title) + 1:]
+        return after[0] if after else title
+    return title
 
 
 def _is_slow_query_line(text: str, decisions: dict) -> bool:
@@ -793,7 +810,8 @@ def _resource_priorities(text: str, decisions: dict, rules: dict) -> set[str]:
         spec = resources.get(d.get("resource")) or {}
         if d.get("priority") not in _RANK or not spec.get("report_keywords"):
             continue
-        m = re.search(spec["report_keywords"], scope, re.I)
+        # headline_only: the word is too common in the evidence of other findings (e.g. "dirty fill" of a lag row).
+        m = re.search(spec["report_keywords"], _title(scope) if spec.get("headline_only") else scope, re.I)
         if m and m.start() < first_slow:
             found.add(d["priority"])
     return found

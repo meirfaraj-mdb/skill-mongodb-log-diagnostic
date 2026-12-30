@@ -31,6 +31,7 @@ from datetime import date, datetime, timedelta, timezone
 from . import notifications as n
 from . import priority_rules
 from .common import Layout, logger
+from .resource_investigation import CACHE_KEYWORDS
 
 IN_PROGRESS, IGNORED = "in_progress", "ignored"
 ACTIONS = {"start": IN_PROGRESS, "ignore": IGNORED}
@@ -60,6 +61,9 @@ _FIXED = tuple((name, re.compile(pattern, re.I), usage) for name, pattern, usage
     ("authorization-failures", r"authori[sz]ation (?:failure|error)|unauthori[sz]ed|not authori[sz]ed", False),
     ("DuplicateKey", r"duplicate[- ]?key|\bE11000\b", False),
 ))
+_CACHE = re.compile(CACHE_KEYWORDS, re.I)
+# "Cache pressure with disk reads" is about the cache; "High memory usage, WiredTiger cache 60%" is not.
+_NOT_CACHE = re.compile("|".join(p.pattern for name, p, _ in _FIXED), re.I)
 
 
 class TrackError(ValueError):
@@ -95,6 +99,9 @@ def ids_of(item: dict) -> list[str]:
     # A fixed name counts only when it is what the finding is about: "High CPU driven by a COLLSCAN" is,
     # "COLLSCAN causing high CPU" is a query finding.
     starts = [m.start() for m in (priority_rules._SLOW_QUERY_MARKER.search(title), n._HEX.search(title)) if m]
+    if m := _CACHE.search(title):
+        if m.start() < min([*starts, *(o.start() for o in [_NOT_CACHE.search(title)] if o)], default=len(title) + 1):
+            return ["cache-pressure"]
     for name, pattern, needs_usage in _FIXED:
         m = pattern.search(title)
         if m and m.start() < min(starts, default=len(title) + 1) and (not needs_usage or _USAGE.search(title)):

@@ -343,14 +343,15 @@ def _add_appendices(report_md: str, store, layout, log_date: str, host_dir: str,
 
 RESOURCE_INSTRUCTIONS = (
     "Per-node metrics are supplied. Include a section titled exactly `## High resource usage investigation` "
-    "(before any appendix) with subsections `### A — CPU`, `### B — Memory`, `### C — Disk`. Base it on the "
+    "(before any appendix) with subsections `### A — CPU`, `### B — Memory`, `### C — Disk`, `### D — Cache`. Base it on the "
     "`resource_investigation` document (deterministic rule results; thresholds inside) and on the "
     "occurrence_timestamps of `current` (extractionOccurence.json, UTC). Rules: A) normalized system CPU > 90%, "
     "or > 70% for more than 20 minutes; B) system memory used > 75% — explain using connections (about 1 MB "
     "each, outside the WiredTiger cache: always quote connections × 1 MB and its share of RAM from `at_peak`, "
     "see `memory.connection_memory_rule`), open cursors, global lock/operation queue, and errors/slow "
     "operations at the same time; C) disk "
-    "pressure when DISK_QUEUE_DEPTH > 10 on several samples. Read `evaluation_basis` and each episode's `basis`: "
+    "pressure when DISK_QUEUE_DEPTH > 10 on several samples; D) WiredTiger cache at one of its three eviction "
+    "triggers (fill 95%, dirty 20%, updates 10%): application threads then help with eviction. Read `evaluation_basis` and each episode's `basis`: "
     "with minute/second granularity every rule uses the average series (SYSTEM_NORMALIZED_CPU_*, DISK_QUEUE_DEPTH) "
     "and MAX_* is context only; with hourly/daily granularity (`coarse_granularity` true, old log days) the peak rules "
     "use the MAX_* series, each episode's `confidence` says whether an average spike confirms sustained load "
@@ -371,7 +372,15 @@ RESOURCE_INSTRUCTIONS = (
     "hot_document_contention_likely the first-ranked cause is write contention on one document (conflict "
     "retries burn CPU and hold write tickets), so say so, refer to the write contention section, and do not "
     "recommend a larger tier or an index as the fix. `correlated.unsampled_active_groups` are capped groups "
-    "that may have run in the window without a retained sample: mention them as a data limitation."
+    "that may have run in the window without a retained sample: mention them as a data limitation. "
+    "Cache: the pipeline adds the table of the three limits to `### D — Cache`, so do not repeat it. When "
+    "`cache.status` is triggered, investigate every entry of `limits.*.episodes` like a CPU episode and use `at_peak` "
+    "(cache read/write rate, tickets, queue, iowait). Fill: look for the operations that read the most into the cache "
+    "(scans, poor targeting, working set larger than the cache). Dirty and updates come from writes only: look at "
+    "`docs_written_total` and `index_keys_written_total`, bulk loads, TTL deletes, long transactions and slow disk "
+    "writes; a read is a victim there, not the cause. When it is not triggered, write one line; `near_episodes` are a "
+    "warning, not a P0. A limit with status no_data was not measured: never call it healthy. Never propose changing "
+    "the eviction triggers."
 )
 
 
@@ -515,7 +524,8 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
     analysis = None
     if metrics_payload is not None and config.get("resource_investigation_enabled", True):
         analysis = ri.analyze(metrics_payload, current, config)
-        logger.info("Resource investigation node=%s triggered=%s", host_dir, analysis["triggered"])
+        logger.info("Resource investigation node=%s triggered=%s cache=%s not_evaluated=%s", host_dir,
+                    analysis["triggered"], analysis["cache"]["level"], analysis["cache"]["limits_not_evaluated"])
     findings = None
     if config.get("concurrency_findings_enabled", True):
         from . import concurrency_findings
@@ -743,6 +753,8 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
         logger.warning("Model omitted the resource investigation section node=%s; adding deterministic fallback",
                        host_dir)
         report_md = report_md.rstrip() + "\n\n" + ri.render_markdown(analysis)
+    elif analysis is not None:
+        report_md = ri.set_cache_section(report_md, analysis)  # computed limits + investigation
     if findings and findings.get("contention_detected") and not CONTENTION_SECTION_RE.search(report_md):
         from . import concurrency_findings
         logger.warning("Model omitted the write contention section node=%s; adding deterministic fallback", host_dir)
