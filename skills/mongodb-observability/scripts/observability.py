@@ -6,8 +6,7 @@ The endpoint is cluster-scoped; a per-node result is obtained with ``processIds`
 """
 from __future__ import annotations
 
-import json
-import time
+import threading
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPDigestAuthHandler, HTTPPasswordMgrWithDefaultRealm, Request, build_opener
@@ -39,13 +38,11 @@ def atlas_query_shape_url(config: dict) -> str:
 
 
 def _atlas_opener(config: dict):
-    pm = HTTPPasswordMgrWithDefaultRealm()
-    # The Atlas API uses Digest auth. Register against the origin and also the URL
-    # because custom Atlas base URLs are supported for test/proxy environments.
-    username, password = config["atlas_public_key"], config["atlas_private_key"]
-    pm.add_password(None, "https://cloud.mongodb.com", username, password)
-    pm.add_password(None, _atlas_base(config), username, password)
-    return build_opener(HTTPDigestAuthHandler(pm))
+    """This thread's keep-alive session (Digest auth). Both origins are registered because custom Atlas base URLs
+    are supported for test/proxy environments."""
+    from agent.atlas_http import session
+    return session(("https://cloud.mongodb.com", _atlas_base(config)),
+                   config["atlas_public_key"], config["atlas_private_key"])
 
 
 def _process_id(host: str, port: int | str | None) -> str:
@@ -76,6 +73,7 @@ CLUSTER_COPY_NOTE = ("Cluster-wide Query Shape Insights copied to this node beca
                      "returned no data. Summaries do not identify the process that ran them: do not attribute "
                      "these shapes to this node.")
 _CLUSTER_WIDE_CACHE: dict = {}
+_CLUSTER_WIDE_LOCK = threading.Lock()  # nodes are collected at the same time: one call per cluster/window
 
 
 def _qsi_summaries(payload) -> list:
@@ -92,8 +90,8 @@ def _qsi_get(config, params):
         "Accept": f"application/vnd.atlas.{api_version}+json",
         "User-Agent": "mongodb-log-diagnostic-observability/1.0",
     })
-    with _atlas_opener(config).open(request, timeout=int(config.get("http_timeout_seconds", 120))) as response:
-        return json.load(response)
+    from agent.atlas_http import get_json
+    return get_json(_atlas_opener(config), request, config)
 
 
 def _alt_process_ids(process_id, process):
@@ -186,9 +184,10 @@ def collect_query_shapes(config: dict, host: str | None = None, process_id: str 
         if not _qsi_summaries(payload) and (fallback or payload is None):
             # 2) Failed or empty per host: get all hosts once per cluster/window (cached).
             cache_key = (config.get("group_id"), config.get("cluster_name"), base_params[0][1], base_params[1][1])
-            if cache_key not in _CLUSTER_WIDE_CACHE:
-                _CLUSTER_WIDE_CACHE[cache_key] = _qsi_get(config, base_params)
-            cluster_wide = _CLUSTER_WIDE_CACHE[cache_key]
+            with _CLUSTER_WIDE_LOCK:
+                if cache_key not in _CLUSTER_WIDE_CACHE:
+                    _CLUSTER_WIDE_CACHE[cache_key] = _qsi_get(config, base_params)
+                cluster_wide = _CLUSTER_WIDE_CACHE[cache_key]
             count = len(_qsi_summaries(cluster_wide))
             diagnostics["cluster_wide_summaries"] = count
             ptype = str(diagnostics.get("process_type") or "")
@@ -374,6 +373,7 @@ def collect_query_plans(config, host):
 def _api_pages(config, url, source):
     """Bounded pagination, same-origin HTTPS only; never persist raw API errors or auth headers."""
     from urllib.parse import urljoin, urlsplit
+    from agent.atlas_http import get_json
     origin = urlsplit(url)
     if origin.scheme != "https":
         raise ValueError("Observability API must use HTTPS")
@@ -391,9 +391,7 @@ def _api_pages(config, url, source):
         parsed = urlsplit(next_url)
         if (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc):
             raise ValueError("Refusing cross-origin API pagination")
-        with opener.open(Request(next_url, headers={"Accept": accept}),
-                         timeout=int(config.get("http_timeout_seconds", 120))) as response:
-            payload = json.load(response)
+        payload = get_json(opener, Request(next_url, headers={"Accept": accept}), config)
         pages.append(payload)
         links = payload.get("links", []) if isinstance(payload, dict) else []
         next_link = next((x.get("href") for x in links if x.get("rel") == "next"), None)
@@ -448,7 +446,7 @@ def collect_api(config, host, process_id, kind, source, log_date=None, now=None,
     hours = round((end - start).total_seconds() / 3600, 2)
     if kind == "metrics":
         return _collect_measurements(config, host, base, source, start, end,
-                                     basis=basis, extra_window=extra, now=now)
+                                     basis=basis, extra_window=extra, now=now, process=process)
     else:
         params = {"since": int(start.timestamp() * 1000),
                   "duration": int((end - start).total_seconds() * 1000)}
@@ -464,21 +462,41 @@ METRIC_GRANULARITIES = {"PT1M", "PT5M", "PT1H", "P1D"}
 FINE_GRANULARITY_RETENTION = timedelta(hours=48)
 
 
+# (project, cluster, process type) -> names Atlas returns neither with nor without ``m``.
+_NOT_RETURNED: dict = {}
+
+
+def _keep_measurements(pages, names):
+    """(pages with only the measurements in ``names``, set of the names found)."""
+    wanted, kept, found = set(names), [], set()
+    for page in pages:
+        if isinstance(page, dict):
+            rows = [m for m in page.get("measurements") or [] if isinstance(m, dict) and m.get("name") in wanted]
+            found.update(m["name"] for m in rows)
+            if rows:
+                kept.append({**page, "measurements": rows})
+    return kept, found
+
+
 def _iso_z(value):
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _collect_measurements(config, host, base, source, start, end, basis="requested_api_window",
-                          extra_window=None, now=None):
-    """Request only the measurements needed by the configured per-node graph groups.
+                          extra_window=None, now=None, process=None):
+    """Keep only the measurements needed by the configured per-node graph groups.
 
-    Atlas accepts at most 10 repeated ``m`` values per request and rejects the whole request
-    when any value is invalid, so names are validated against the documented list and sent in
+    More than 10 names: one request without ``m`` returns every measurement of the process, and the
+    needed ones are kept by name.  Names missing from that answer are then requested explicitly; those
+    Atlas does not return either are not asked again for the same cluster and process type.
+
+    Explicit names: Atlas accepts at most 10 repeated ``m`` values per request and rejects the whole
+    request when any value is invalid, so names are validated against the documented list and sent in
     batches.  A rejected batch (HTTP 400, or 404 INVALID_METRIC_NAME) is retried one metric at a
     time so one metric that is unavailable on this process/tier does not discard the others.
     """
     from urllib.error import HTTPError
-    from agent.metrics_catalog import plan_measurement_requests
+    from agent.metrics_catalog import MAX_M_PER_REQUEST, plan_measurement_requests
 
     granularity = str(config.get("metrics_granularity") or "PT5M").upper()
     if granularity not in METRIC_GRANULARITIES:
@@ -503,7 +521,19 @@ def _collect_measurements(config, host, base, source, start, end, basis="request
         url = base + "/measurements?" + urlencode(window + [("m", name) for name in names])
         return _api_pages(config, url, source)
 
-    for batch in plan["batches"]:
+    batches, asked, memo = plan["batches"], [], None
+    if len(batches) > 1:
+        try:
+            got, truncated = fetch([])
+        except (HTTPError, TimeoutError) as exc:
+            if getattr(exc, "code", None) == 429:
+                raise
+        else:
+            pages, found = _keep_measurements(got, plan["requested"])
+            memo = (config.get("group_id"), config.get("cluster_name"), (process or {}).get("typeName"))
+            asked = [n for n in plan["requested"] if n not in found and n not in _NOT_RETURNED.get(memo, ())]
+            batches = [asked[i:i + MAX_M_PER_REQUEST] for i in range(0, len(asked), MAX_M_PER_REQUEST)]
+    for batch in batches:
         try:
             got, cut = fetch(batch)
             pages.extend(got)
@@ -521,6 +551,8 @@ def _collect_measurements(config, host, base, source, start, end, basis="request
                     errors.append({"metrics": [name], "status": single.code, "error_type": type(single).__name__})
     if errors and not pages:
         raise RuntimeError("All measurement requests failed")
+    if memo and found and asked and all(e["status"] in (400, 404) for e in errors):
+        _NOT_RETURNED.setdefault(memo, set()).update(set(asked) - _keep_measurements(pages, asked)[1])
     window_meta = {"since": start.isoformat(), "until": end.isoformat(),
                    "hours": round((end - start).total_seconds() / 3600, 2),
                    "granularity": granularity, **(extra_window or {})}
@@ -551,11 +583,11 @@ def _collect_disk_measurements(config, base, window, source, names_wanted):
     """Per-partition disk measurements (avg + max DISK_QUEUE_DEPTH, IOPS, latency).
 
     ``GET .../processes/{processId}/disks`` lists the partitions, then
-    ``GET .../disks/{partitionName}/measurements`` is called with the same window/granularity.
-    Documented ``m`` values go in batches of at most 10. ``MAX_DISK_QUEUE_DEPTH`` (Atlas UI
+    ``GET .../disks/{partitionName}/measurements`` is called with the same window/granularity, without
+    ``m`` (all measurements), and the wanted series are kept by name.  Documented names missing from that
+    answer are then requested with ``m`` in batches of at most 10. ``MAX_DISK_QUEUE_DEPTH`` (Atlas UI
     "Max Disk Queue Depth") has no documented ``m`` value and Atlas answers 404 for it, so it is
-    never sent as ``m``: the partition is requested once without ``m`` (all measurements) and the
-    series is kept by name.  If Atlas does not return it, the error lists the names it returned.
+    never sent as ``m``.  If Atlas does not return it, the error lists the names it returned.
     Failures are recorded, never raised: disk data is optional.
     """
     from agent.metrics_catalog import ATLAS_DISK_MEASUREMENTS, MAX_M_PER_REQUEST
@@ -573,38 +605,33 @@ def _collect_disk_measurements(config, base, window, source, names_wanted):
                 partitions.append(name)
     documented = [n for n in names_wanted if n in ATLAS_DISK_MEASUREMENTS]
     extra = [n for n in names_wanted if n not in ATLAS_DISK_MEASUREMENTS]
-    batches = [documented[i:i + MAX_M_PER_REQUEST] for i in range(0, len(documented), MAX_M_PER_REQUEST)]
 
     def fetch(prefix, params):
         return _api_pages(config, prefix + urlencode(window + params), source)[0]
 
     for name in partitions[:4]:
         prefix = base + "/disks/" + quote(name, safe="") + "/measurements?"
-        got, failed = [], []
-        for batch in batches:
+        got, failed, missing = [], [], documented
+        try:
+            pages = fetch(prefix, [])  # no m -> every measurement of the partition
+        except Exception as exc:
+            if extra:
+                failed.append({"step": "disk_measurements", "partitionName": name, "metrics": extra,
+                               "error_type": type(exc).__name__, "status": getattr(exc, "code", None)})
+        else:
+            got, found = _keep_measurements(pages, names_wanted)
+            missing = [n for n in documented if n not in found]
+            returned = sorted({m.get("name") for pg in pages if isinstance(pg, dict)
+                               for m in pg.get("measurements") or [] if isinstance(m, dict) and m.get("name")})
+            failed.extend({"step": "disk_measurements", "partitionName": name, "metrics": [metric],
+                           "error_type": "NotReturned", "status": None, "returned": returned}
+                          for metric in extra if metric not in found)
+        for batch in [missing[i:i + MAX_M_PER_REQUEST] for i in range(0, len(missing), MAX_M_PER_REQUEST)]:
             try:
                 got.extend(fetch(prefix, [("m", m) for m in batch]))
             except Exception as exc:
                 failed.append({"step": "disk_measurements", "partitionName": name, "metrics": batch,
                                "error_type": type(exc).__name__, "status": getattr(exc, "code", None)})
-        if extra:  # undocumented names: no m -> every measurement of the partition, keep these by name
-            try:
-                pages = [pg for pg in fetch(prefix, []) if isinstance(pg, dict)]
-            except Exception as exc:
-                pages = None
-                failed.append({"step": "disk_measurements", "partitionName": name, "metrics": extra,
-                               "error_type": type(exc).__name__, "status": getattr(exc, "code", None)})
-            returned = sorted({m.get("name") for pg in pages or [] for m in pg.get("measurements", [])
-                               if isinstance(m, dict) and m.get("name")})
-            for metric in extra if pages is not None else []:
-                kept = [{**pg, "measurements": [m for m in pg.get("measurements", [])
-                                                if isinstance(m, dict) and m.get("name") == metric]}
-                        for pg in pages]
-                if any(pg["measurements"] for pg in kept):
-                    got.extend(kept)
-                else:
-                    failed.append({"step": "disk_measurements", "partitionName": name, "metrics": [metric],
-                                   "error_type": "NotReturned", "status": None, "returned": returned})
         if got:
             out.append({"partitionName": name, "data": got})
         errors.extend(failed)

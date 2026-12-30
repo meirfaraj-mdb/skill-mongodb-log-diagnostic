@@ -10,6 +10,7 @@ import importlib.util
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 
 logger = logging.getLogger("mongodb_log_agent")  # same logger as agent.common (configured there)
@@ -50,6 +51,7 @@ EXPECTED_SKILL_FILES: dict[str, dict[str, str]] = {
 }
 
 _inventory_logged = False
+_load_lock = threading.RLock()  # never hand a half-imported module to another thread
 
 
 def skills_dir() -> Path:
@@ -66,6 +68,11 @@ def diagnostic_skill_dir() -> Path:
 
 def load_skill_module(skill: str, module: str):
     """Import scripts/<module>.py from a skill without installing it."""
+    with _load_lock:
+        return _load_skill_module(skill, module)
+
+
+def _load_skill_module(skill: str, module: str):
     name = f"skill_{skill.replace('-', '_')}_{module}"
     if name in sys.modules:
         return sys.modules[name]

@@ -32,11 +32,35 @@ choose_atlas_storage() {
   [[ -n "$PREFIX" && "$PREFIX" != *'..'* && "$PREFIX" != *' '* ]] || die "Use a non-empty, safe prefix."
 }
 
+# The Python environment is kept between runs: packages already installed with the same requirements are not checked
+# again. A new python3 version, or --refresh-env, builds it again.
+prepare_python_env() {  # prepare_python_env DIR
+  local version='import sys; print(sys.version)'
+  PIP_STAMP="$1/.installed"  # created with the packages; an environment without it is kept and checked once
+  if [[ "${REFRESH_ENV:-no}" == yes || ! -x "$1/bin/python" ||
+        "$("$1/bin/python" -c "$version" 2>/dev/null)" != "$(python3 -c "$version")" ]]; then
+    python3 -m venv --clear "$1"
+    source "$1/bin/activate"
+    python -m pip install --upgrade pip
+  else
+    source "$1/bin/activate"
+    note "Reusing $1 (--refresh-env builds it again)"
+  fi
+}
+
+pip_install() {  # pip_install ARGS...: like "python -m pip install", once per set of requirements
+  local arg key="$*"
+  for arg in "$@"; do [[ ! -f "$arg" ]] || key+=" $(cksum < "$arg")"; done
+  if grep -qxF -- "$key" "$PIP_STAMP" 2>/dev/null; then return 0; fi
+  python -m pip install "$@" || return 1
+  printf '%s\n' "$key" >> "$PIP_STAMP"
+}
+
 prepare_atlas_storage() {
   case "$STORAGE_PROVIDER" in
     local) return ;;
     s3)
-      python -m pip install 'boto3>=1.34'
+      pip_install 'boto3>=1.34'
       [[ -z "$STORAGE_AWS_PROFILE" ]] || export AWS_PROFILE="$STORAGE_AWS_PROFILE"
       export AWS_DEFAULT_REGION="$STORAGE_AWS_REGION" AWS_REGION="$STORAGE_AWS_REGION"
       note "Checking AWS credentials and S3 access"
@@ -51,7 +75,7 @@ PY
       ;;
     gcs)
       command -v gcloud >/dev/null || die "gcloud is required for GCS. Install Google Cloud CLI and rerun."
-      python -m pip install 'google-cloud-storage>=2.14' 'google-auth>=2.27'
+      pip_install 'google-cloud-storage>=2.14' 'google-auth>=2.27'
       export GOOGLE_CLOUD_PROJECT="$STORAGE_GCP_PROJECT"
       note "Checking Google Application Default Credentials for GCS"
       if ! gcloud auth application-default print-access-token >/dev/null 2>&1; then

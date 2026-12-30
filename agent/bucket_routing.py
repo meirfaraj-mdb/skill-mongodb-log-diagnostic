@@ -104,6 +104,10 @@ class SplitBucketStore:
             raise NotImplementedError("open_read")
         return opener(physical)
 
+    def size(self, key):
+        store, physical = self._route(key)
+        return store.size(physical)
+
     def get_text(self, key):
         store, physical = self._route(key)
         return store.get_text(physical)

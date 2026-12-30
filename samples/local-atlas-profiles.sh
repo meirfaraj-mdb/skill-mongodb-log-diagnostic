@@ -49,6 +49,11 @@ Usage: samples/macos-local-atlas-folder-test.sh [options]
   --batch                generate the reports with the provider Batch API: about 50% cheaper, but
                          the script waits for the batch (often minutes, up to hours). Anthropic and
                          Vertex only; ignored by local models (or export MONGODB_LOG_DIAG_LLM_BATCH=true)
+  --collect-all          with a day count: download, extract and observe every day completely. Without it,
+                         only what the report of the last day reads is collected: its own day, the day
+                         before, the same day one week earlier, and 2 days of query statistics.
+                         Already stored files are kept (or export MONGODB_LOG_DIAG_COLLECT_ALL=true)
+  --refresh-env          build the Python environment again instead of reusing the one of the last run
   -h, --help             show this help
 
 Profiles live in $LOCALSAMPLE_PROFILES_DIR (default ~/.localsample.profiles).

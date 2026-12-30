@@ -53,7 +53,29 @@ Observability reruns reuse what is already stored: a node's `metrics/metrics.jso
 
 ### Dates
 
-Enter `YYYY-MM-DD`, a day count `N` (the last N days ending yesterday, oldest first), or leave it blank/`yesterday`. Every day is downloaded and extracted. Reports and notifications run for the last day only.
+Enter `YYYY-MM-DD`, a day count `N` (the last N days ending yesterday), or leave it blank/`yesterday`. Reports and notifications run for the last day only.
+
+With a day count, only what that report reads is collected:
+
+| Day                                      | Collected                                         |
+| ---------------------------------------- | ------------------------------------------------- |
+| Report day                               | logs, metrics, query statistics, index advice     |
+| The day before                           | logs, query statistics                            |
+| Two days before                          | query statistics                                  |
+| Same day one week earlier                | logs                                              |
+| The other days                           | nothing                                           |
+
+Run the script with `--collect-all` to collect every day completely (or export `MONGODB_LOG_DIAG_COLLECT_ALL=true`). It is also what happens when the report provider is `none`. Files already stored are kept. To see the plan without collecting anything: `python -m agent.collect --days 2026-12-22 2026-12-28 2026-12-29 --observability --dry-run`.
+
+### Speed
+
+`python -m agent.collect` runs the download, the extraction and the observability of all clusters and days at the same time:
+
+* 8 logs are downloaded at once (`MONGODB_LOG_DIAG_DOWNLOAD_CONCURRENCY`), and a log is extracted as soon as its cluster is downloaded.
+* 4 nodes call the metrics APIs at once (`MONGODB_LOG_DIAG_OBSERVABILITY_CONCURRENCY`), on open connections. All measurements of a node come in one call.
+* When Atlas answers 429 (rate limit), every call waits as long as Atlas asks, then continues. No metric is lost unless it still fails after 8 attempts.
+* The extractor uses up to 12 CPUs on a Mac with more than 8 CPUs and at least 16 GB (`MONGODB_LOG_DIAG_EXTRACT_WORKERS`).
+* The Python environment is kept between runs. `--refresh-env` builds it again.
 
 ### Reruns
 
@@ -79,9 +101,9 @@ Reports, in more detail:
 
 ### Retries and failures
 
-The script never stops on a failed step. Each stage (download, extract, observability, report, notify) runs through `python -m agent.resilient_run`:
+The script never stops on a failed step. The report and notify stages run through `python -m agent.resilient_run`; `python -m agent.collect` applies the same rules to the download, extraction and observability of each cluster and day:
 
-* A step that raises (Atlas 429/5xx, network, model timeout, an unexpected result) is retried `MONGODB_LOG_DIAG_STEP_RETRIES` times (default `2`), waiting `MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS` (default `15`, growing per attempt). A retry reuses what is already stored (see Reruns above).
+* A step that raises (Atlas 429/5xx, network, model timeout, an unexpected result) is retried `MONGODB_LOG_DIAG_STEP_RETRIES` times (default `2`), waiting `MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS` (default `5`, growing per attempt). A retry reuses what is already stored (see Reruns above).
 * With an empty cluster name, only the clusters that failed are retried; the other clusters keep their result.
 * A report step that finished with partial node reports (model error) or without a cluster summary is re-run up to the same number of times. Each re-run regenerates only those node reports and then the summary.
 * What still fails, and partial results (failed host downloads, extracts, node reports, observability errors, notifications, a missing cluster summary), are recorded and listed once at the end:

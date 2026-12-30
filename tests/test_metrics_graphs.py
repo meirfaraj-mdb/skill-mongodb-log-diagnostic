@@ -92,13 +92,15 @@ class CollectorTests(unittest.TestCase):
         with patch.object(collector, "_api_pages", return_value=([{"measurements": []}], False)) as api:
             result = collector.collect_api(self.cfg, "node", "node:27017", "metrics", "atlas_api")
         plan = catalog.plan_measurement_requests(extra=INVESTIGATION_METRICS)
-        # measurement batches + one disk-partition listing (no partitions returned -> no disk calls)
-        self.assertEqual(api.call_count, len(plan["batches"]) + 1)
+        # one call without m, the batches of the names it did not return, one disk-partition listing
+        # (no partitions returned -> no disk calls)
+        self.assertEqual(api.call_count, 1 + len(plan["batches"]) + 1)
+        self.assertNotIn("m", parse_qs(urlsplit(api.call_args_list[0].args[1]).query))
         self.assertTrue(api.call_args_list[-1].args[1].endswith("/processes/node%3A27017/disks"))
         self.assertIn("SYSTEM_NORMALIZED_CPU_USER", plan["requested"])
         self.assertIn("SYSTEM_MEMORY_AVAILABLE", plan["requested"])
         seen = []
-        for call in api.call_args_list[:-1]:
+        for call in api.call_args_list[1:-1]:
             url = call.args[1]
             self.assertIn("/processes/node%3A27017/measurements?", url)
             query = parse_qs(urlsplit(url).query)
@@ -305,7 +307,7 @@ class CpuAndDiskQueueTests(unittest.TestCase):
         disk_calls = [parse_qs(urlsplit(u).query).get("m") for u in calls if "/disks/data/measurements" in u]
         self.assertNotIn(["MAX_DISK_QUEUE_DEPTH"], disk_calls)  # undocumented: never sent as m (Atlas 404)
         self.assertIn(None, disk_calls)  # read from the no-m response instead
-        self.assertTrue(any(m and "DISK_QUEUE_DEPTH" in m for m in disk_calls))
+        self.assertFalse(any(m and "DISK_QUEUE_DEPTH" in m for m in disk_calls))  # already in that response
         names = {m["name"] for pg in result["disk_measurements"][0]["data"] for m in pg["measurements"]}
         self.assertTrue({"DISK_QUEUE_DEPTH", "MAX_DISK_QUEUE_DEPTH"} <= names)
         self.assertEqual(result["disk_errors"], [])

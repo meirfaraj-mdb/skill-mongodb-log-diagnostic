@@ -60,6 +60,9 @@ class GCSStore:
     def exists(self, key: str) -> bool:
         return bool(self.bucket.blob(key).exists())
 
+    def size(self, key: str) -> int:
+        return int(self.bucket.get_blob(key).size)
+
     def list_keys(self, prefix: str) -> list[str]:
         return [b.name for b in self.client.list_blobs(self.bucket_name, prefix=prefix)]
 

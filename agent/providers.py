@@ -95,6 +95,7 @@ _ENV_FIELDS.update({
     "trend_ratio_threshold": "TREND_RATIO_THRESHOLD",
     "query_stats_skip_existing": "QUERY_STATS_SKIP_EXISTING",
     "metrics_skip_existing": "METRICS_SKIP_EXISTING",
+    "download_concurrency": "DOWNLOAD_CONCURRENCY", "observability_concurrency": "OBSERVABILITY_CONCURRENCY",
     "report_skip_existing": "REPORT_SKIP_EXISTING",
     "mongodb_server_version": "MONGODB_SERVER_VERSION",
     "query_shape_split_to_nodes": "QUERY_SHAPE_SPLIT_TO_NODES",
@@ -139,7 +140,7 @@ _INT_FIELDS = {"http_timeout_seconds", "max_retries", "slow_ms", "expected_node_
                "report_max_tokens", "report_max_input_chars", "vertex_timeout_seconds",
                "llm_batch_poll_seconds", "llm_batch_timeout_seconds",
                "local_llm_num_ctx", "local_llm_timeout_seconds", "local_llm_gpu_layers", "local_llm_threads"}
-_INT_FIELDS.update({"mongodb_timeout_ms", "mongodb_max_time_ms", "observability_max_rows",
+_INT_FIELDS.update({"download_concurrency", "observability_concurrency", "mongodb_timeout_ms", "mongodb_max_time_ms", "observability_max_rows",
                     "index_stats_max_collections", "index_review_lookback_days", "observability_history_days",
                     "query_shape_window_hours", "query_stats_max_summaries",
                     "observability_api_max_pages", "trend_increase_pct", "trend_min_abs_increase",
@@ -293,9 +294,18 @@ class LocalStore:
         return self._p(key).is_file()
 
     def list_keys(self, prefix):
-        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*")
-                      if p.is_file() and not p.name.endswith(".meta.json")
-                      and str(p.relative_to(self.root)).startswith(prefix))
+        # Walk only the folder of the prefix: the root holds every cluster and day ever stored.
+        root, found = str(self.root), []
+        for folder, _, names in os.walk(self.root / prefix.rpartition("/")[0]):
+            for name in names:
+                path = os.path.join(folder, name)
+                key = os.path.relpath(path, root)
+                if key.startswith(prefix) and not name.endswith(".meta.json") and os.path.isfile(path):
+                    found.append(key)
+        return sorted(found)
+
+    def size(self, key):
+        return self._p(key).stat().st_size
 
     def download(self, key, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)

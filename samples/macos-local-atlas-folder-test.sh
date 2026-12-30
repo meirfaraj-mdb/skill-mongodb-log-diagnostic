@@ -43,6 +43,8 @@ prompt() {
 source "$PROJECT_ROOT/samples/local-atlas-profiles.sh"
 ASSUME_YES=no; PROFILE_NAME=""   # only from the command line, never from the environment
 FORCE_REPORT=no                  # --force-report: regenerate reports already stored for the day
+COLLECT_ALL=no                   # --collect-all: every day with all its data, not only what the report reads
+REFRESH_ENV=no                   # --refresh-env: build the Python environment again
 BATCH=no                         # --batch: reports through the provider Batch API (cheaper, slower)
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -51,6 +53,8 @@ while [[ $# -gt 0 ]]; do
     --yes|-y) ASSUME_YES=yes; shift ;;
     --force-report) FORCE_REPORT=yes; shift ;;
     --batch) BATCH=yes; shift ;;
+    --collect-all) COLLECT_ALL=yes; shift ;;
+    --refresh-env) REFRESH_ENV=yes; shift ;;
     --list-profiles) profile_list; exit 0 ;;
     --copy-profile) [[ $# -ge 3 && -n "$2" && -n "$3" ]] || die "--copy-profile needs BASE and NAME."
       profile_copy "$2" "$3"; exit 0 ;;
@@ -216,7 +220,7 @@ LOG_DATES=()
 while IFS= read -r day; do LOG_DATES+=("$day"); done <<< "$DATE_PLAN"
 REPORT_DATE="${LOG_DATES[${#LOG_DATES[@]}-1]}"
 if [[ "$LOG_DATE" =~ ^[0-9]+$ ]]; then
-  note "Processing ${#LOG_DATES[@]} days through $REPORT_DATE; reporting only $REPORT_DATE"
+  note "${#LOG_DATES[@]} days through $REPORT_DATE; reporting only $REPORT_DATE"
 else
   note "Processing and reporting $REPORT_DATE"
 fi
@@ -524,26 +528,24 @@ else
 fi
 
 note "Creating Python environment"
-python3 -m venv .venv-local-atlas-folder
-source .venv-local-atlas-folder/bin/activate
-python -m pip install --upgrade pip
+prepare_python_env .venv-local-atlas-folder
 # Faster log decoding for the extractor (optional; results are identical without it).
-python -m pip install 'msgspec>=0.18' || note "msgspec unavailable; extractor uses orjson or stdlib json"
+pip_install 'msgspec>=0.18' || note "msgspec unavailable; extractor uses orjson or stdlib json"
 # Metric graphs (report APPENDIX 1) and Slack/Jira preview images at the end of the cluster summary.
-python -m pip install 'matplotlib>=3.8' || note "matplotlib unavailable; graphs and notification previews are skipped"
+pip_install 'matplotlib>=3.8' || note "matplotlib unavailable; graphs and notification previews are skipped"
 python - <<'PYCODE'
 import sys; sys.path.insert(0, "skills/mongodb-log-diagnostic/scripts")
 import extract_mongodb_log as m
 print(f"Extractor parser {m.VERSION}, JSON reader: {m.JSON_BACKEND}")
 PYCODE
 prepare_atlas_storage
-[[ ! -f skills/mongodb-log-diagnostic/requirements.txt ]] || python -m pip install -r skills/mongodb-log-diagnostic/requirements.txt
+[[ ! -f skills/mongodb-log-diagnostic/requirements.txt ]] || pip_install -r skills/mongodb-log-diagnostic/requirements.txt
 if [[ "$ENABLE_OBSERVABILITY" == yes ]]; then
-  python -m pip install 'pymongo>=4.6' 'requests>=2.31'
+  pip_install 'pymongo>=4.6' 'requests>=2.31'
 fi
 case "$REPORT_PROVIDER" in
   bedrock)
-    python -m pip install -r requirements-aws.txt
+    pip_install -r requirements-aws.txt
     [[ -z "$AWS_PROFILE_NAME" ]] || export AWS_PROFILE="$AWS_PROFILE_NAME"
     export AWS_REGION="$BEDROCK_REGION" AWS_DEFAULT_REGION="$BEDROCK_REGION"
     note "Checking AWS identity used for Bedrock (region: $BEDROCK_REGION)"
@@ -557,7 +559,7 @@ PYCODE
     ;;
   vertex)
     command -v gcloud >/dev/null || die "gcloud is required for Vertex reports. Install Google Cloud CLI, then rerun."
-    python -m pip install 'google-auth>=2.27' 'requests>=2.31'
+    pip_install 'google-auth>=2.27' 'requests>=2.31'
     note "Authenticating Application Default Credentials for Vertex"
     gcloud config set project "$GCP_PROJECT"
     if ! gcloud auth application-default print-access-token >/dev/null 2>&1; then
@@ -565,13 +567,13 @@ PYCODE
     fi
     ;;
   anthropic)
-    python -m pip install 'anthropic>=0.49'
+    pip_install 'anthropic>=0.49'
     ;;
   local)
     if [[ "$LOCAL_LLM_API" == embedded ]]; then
       # llama.cpp in-process (Metal on Apple Silicon). The first install compiles it: Xcode command line tools.
       note "Installing the in-process model runtime (llama-cpp-python; first time compiles llama.cpp)"
-      python -m pip install -r requirements-local-llm.txt || die "Could not install llama-cpp-python (see above; xcode-select --install may be needed)."
+      pip_install -r requirements-local-llm.txt || die "Could not install llama-cpp-python (see above; xcode-select --install may be needed)."
       # Fetch the model now (once, then cached), not after download and extraction.
       note "Preparing local model $LOCAL_LLM_MODEL (first time downloads several GB)"
       MONGODB_LOG_DIAG_LOCAL_LLM_MODEL="$LOCAL_LLM_MODEL" MONGODB_LOG_DIAG_LOCAL_LLM_NUM_CTX="$LOCAL_LLM_NUM_CTX" python - <<'PYCODE' || die "Local model is not usable (see above)."
@@ -770,7 +772,7 @@ fi
 
 show_atlas_storage_target
 # Every stage is retried (MONGODB_LOG_DIAG_STEP_RETRIES, default 2; delay MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS,
-# default 15 s) and a failure never stops the run: each issue is recorded and listed once at the end.
+# default 5 s) and a failure never stops the run: each issue is recorded and listed once at the end.
 ISSUES_FILE="$(mktemp "${TMPDIR:-/tmp}/mldiag-issues.XXXXXX")"
 export MONGODB_LOG_DIAG_ISSUES_FILE="$ISSUES_FILE"
 print_issue_summary() {
@@ -783,16 +785,22 @@ run_stage() {  # run_stage <stage> <date> [extra args]: retried, never fails the
   python -m agent.resilient_run --stage "$1" --log-date "$2" --issues "$ISSUES_FILE" "${@:3}" || \
     printf '{"log_date": "%s", "stage": "%s", "issue": "runner exited with status %s"}\n' "$2" "$1" "$?" >> "$ISSUES_FILE"
 }
-for CURRENT_DATE in "${LOG_DATES[@]}"; do
-  note "Processing $CURRENT_DATE"
-  note "Downloading from Atlas into the selected bucket"
-  run_stage download "$CURRENT_DATE"
-  note "Extracting one node/log at a time"
-  run_stage extract "$CURRENT_DATE"
+# Download, extraction and observability overlap, for every cluster and day (agent/collect.py). With a report, only
+# the days and data it reads are collected; --collect-all, or no report provider, collects every day.
+collect_args=(--days "${LOG_DATES[@]}" --report-day "$REPORT_DATE" --issues "$ISSUES_FILE")
+if [[ "$COLLECT_ALL" == yes || "$REPORT_PROVIDER" == none ]]; then collect_args+=(--collect-all); fi
+# One extractor uses up to 8 CPUs by default: use more on a larger Mac (about 110 MB of memory per process).
+if [[ -z "${MONGODB_LOG_DIAG_EXTRACT_WORKERS:-}" ]]; then
+  cpus="$(sysctl -n hw.ncpu 2>/dev/null || printf 0)"; memory="$(sysctl -n hw.memsize 2>/dev/null || printf 0)"
+  if (( cpus > 8 && memory >= 16 * 1024 * 1024 * 1024 )); then
+    export MONGODB_LOG_DIAG_EXTRACT_WORKERS="$(( cpus < 12 ? cpus : 12 ))"
+  fi
+fi
+note "Collecting from Atlas into the selected bucket"
+(
   if [[ "$ENABLE_OBSERVABILITY" == yes ]]; then
-    note "Collecting observability one node at a time"
-    # The unchanged provider loads general settings and keys-only Atlas credentials.
-    # These stage-specific choices are local to this invocation, not put in the secret.
+    # These stage-specific choices are local to this subshell, not put in the secret.
+    collect_args+=(--observability)
     export MONGODB_LOG_DIAG_OBSERVABILITY_ENABLED=true
     export MONGODB_LOG_DIAG_QUERY_SHAPE_SOURCE="$QUERY_SHAPE_SOURCE"
     export MONGODB_LOG_DIAG_QUERY_SHAPE_WINDOW_HOURS=24
@@ -801,59 +809,9 @@ for CURRENT_DATE in "${LOG_DATES[@]}"; do
     if [[ -n "$MONGODB_URI_TEMPLATE" ]]; then
       export MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE="$MONGODB_URI_TEMPLATE"
     fi
-    python - "$CURRENT_DATE" <<'PYCODE' || printf '{"log_date": "%s", "stage": "observability", "issue": "observability step exited with status %s"}\n' "$CURRENT_DATE" "$?" >> "$ISSUES_FILE"
-import json
-import os
-import sys
-from agent import resilient_run
-from agent.providers import load_config
-from agent import skills
-
-cfg = load_config()
-source = os.environ["MONGODB_LOG_DIAG_QUERY_SHAPE_SOURCE"]
-index_stats = os.environ["MONGODB_LOG_DIAG_INDEX_STATS_ENABLED"] == "true"
-if cfg["input_mode"] != "atlas_api":
-    raise SystemExit("Live observability requires atlas_api mode in this sample")
-if source not in {"atlas_api", "mongodb", "bucket"}:
-    raise SystemExit("Unsupported query-shape source")
-if (index_stats or source == "mongodb") and not os.environ.get("MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"):
-    raise SystemExit("Direct MongoDB collection requires a URI template")
-cfg.update({
-    "observability_enabled": True,
-    "deployment_type": "atlas",
-    "query_shape_source": source,
-    "query_shape_window_hours": int(os.environ["MONGODB_LOG_DIAG_QUERY_SHAPE_WINDOW_HOURS"]),
-    "index_stats_enabled": index_stats,
-})
-if os.environ.get("MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"):
-    cfg["mongodb_uri_template"] = os.environ["MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE"]
-log_date = sys.argv[1] or skills.atlas_logs().previous_day(cfg["timezone"])
-# Retried; a cluster that still fails does not stop the others (issues are listed at the end of the run).
-out, issues = resilient_run.run_stage({"stage": "observability", "log_date": log_date}, config=cfg)
-resilient_run.append_issues(os.environ.get("MONGODB_LOG_DIAG_ISSUES_FILE"), log_date, issues)
-result = (out or {}).get("observability") or {}
-# Empty cluster name: one observability result per cluster under result["clusters"].
-per_cluster = result.get("clusters") if "clusters" in result else None
-results = list(per_cluster.values()) if per_cluster is not None else [result]
-if per_cluster is not None and result.get("failed_clusters"):
-    result = {**result, "status": "partial"}
-elif per_cluster is not None:
-    result = {**result, "status": "completed" if all(r.get("status") == "completed" for r in results) else "partial"}
-# Do not print MongoDB URI, Atlas keys, or per-node exception text.
-nodes = [node for r in results for node in r.get("nodes", [])]
-failed = sum(bool(node.get("errors")) for node in nodes)
-# Metrics already stored for the complete day are reused (MONGODB_LOG_DIAG_METRICS_SKIP_EXISTING=false refetches).
-reused = sum((node.get("artifacts", {}).get("metrics") or {}).get("status") == "skipped_existing" for node in nodes)
-print(json.dumps({"status": result.get("status"), "nodes": len(nodes), "nodes_with_errors": failed,
-                  "metrics_reused": reused, **({"clusters": sorted(per_cluster)} if per_cluster is not None else {})}))
-if result.get("status") != "completed" or failed:
-    print("Observability incomplete: continuing; the issues are listed at the end of the run")
-PYCODE
-    unset MONGODB_LOG_DIAG_OBSERVABILITY_ENABLED MONGODB_LOG_DIAG_QUERY_SHAPE_SOURCE \
-      MONGODB_LOG_DIAG_QUERY_SHAPE_WINDOW_HOURS MONGODB_LOG_DIAG_INDEX_STATS_ENABLED \
-      MONGODB_LOG_DIAG_MONGODB_URI_TEMPLATE
   fi
-done
+  python -m agent.collect "${collect_args[@]}"
+) || printf '{"log_date": "%s", "stage": "collect", "issue": "collection exited with status %s"}\n' "$REPORT_DATE" "$?" >> "$ISSUES_FILE"
 if [[ "$REPORT_PROVIDER" != none ]]; then
   report_args=()
   if [[ "$FORCE_REPORT" == yes ]]; then

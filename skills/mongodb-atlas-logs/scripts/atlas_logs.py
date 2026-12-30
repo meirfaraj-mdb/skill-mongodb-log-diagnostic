@@ -13,7 +13,9 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -68,9 +70,17 @@ class AtlasClient:
         self.api_version = config["api_version"]
         self.timeout = int(config.get("http_timeout_seconds", 120))
         self.max_retries = int(config.get("max_retries", 5))
-        pm = HTTPPasswordMgrWithDefaultRealm()
-        pm.add_password(None, "https://cloud.mongodb.com", config["atlas_public_key"], config["atlas_private_key"])
-        self.opener = build_opener(HTTPDigestAuthHandler(pm))
+        self._password = HTTPPasswordMgrWithDefaultRealm()
+        self._password.add_password(None, "https://cloud.mongodb.com", config["atlas_public_key"],
+                                    config["atlas_private_key"])
+        self._local = threading.local()
+
+    @property
+    def opener(self):
+        """One opener per thread: the Digest handler counts the 401 answers in progress and fails above five."""
+        if not hasattr(self._local, "opener"):
+            self._local.opener = build_opener(HTTPDigestAuthHandler(self._password))
+        return self._local.opener
 
     @staticmethod
     def _retry_delay(attempt, retry_after=None):
@@ -369,8 +379,11 @@ def target_hosts(config: dict, client=None) -> list[dict]:
     list_clusters() and calls this once per cluster.
     """
     validate_config(config)
-    client = client or AtlasClient(config)
     cluster = (config.get("cluster_name") or "").strip()
+    cache = config.get("target_hosts_cache")  # optional dict of a caller that runs several stages and days
+    if cache is not None and cluster in cache:
+        return cache[cluster]
+    client = client or AtlasClient(config)
     identity = None
     if cluster and not config.get("hostnames"):
         identity = cluster_identity(client, config["group_id"], cluster)
@@ -383,13 +396,27 @@ def target_hosts(config: dict, client=None) -> list[dict]:
         raise NoMatchingHosts(f"No hosts matched cluster {cluster or '(all)'!r} among {len(processes)} "
                               "project processes. Check cluster_name, host_selector or hostnames.")
     logger.info("Cluster %s: %d of %d project processes selected", cluster or "(all)", len(targets), len(processes))
+    if cache is not None:
+        cache[cluster] = targets
     return targets
+
+
+DOWNLOADS = 8  # logs downloaded at the same time in this process
+_slots: dict[int, threading.BoundedSemaphore] = {}
+_slots_lock = threading.Lock()
+
+
+def _download_slots(limit: int) -> threading.BoundedSemaphore:
+    """Shared by every archive_logs call of the process, so clusters in parallel do not multiply the limit."""
+    with _slots_lock:
+        return _slots.setdefault(limit, threading.BoundedSemaphore(limit))
 
 
 def archive_logs(config: dict, log_date: str | None = None, sink=None, exists=None, client=None) -> dict:
     """Download each target host log for `log_date` and hand it to `sink(entry, fileobj, metadata)`.
 
-    `exists(entry) -> bool` (optional) lets the caller skip logs already archived.
+    `exists(entry) -> bool` (optional) lets the caller skip logs already archived. Up to
+    ``download_concurrency`` logs (default 8) are downloaded at once: `sink` and `exists` run in threads.
     """
     if sink is None:
         raise ValueError("sink is required (use local_dir_sink() for local output)")
@@ -399,21 +426,20 @@ def archive_logs(config: dict, log_date: str | None = None, sink=None, exists=No
     start, end = day_window(log_date, config["timezone"])
     group_id, cluster = config["group_id"], config.get("cluster_name") or ""
 
-    logs, skipped, failed = [], [], []
-    for process in target_hosts(config, client):
-        host = process.get("hostname")
-        if not host:
-            continue
-        for log_name in log_names_for_process(process, config):
+    limit = max(1, int(config.get("download_concurrency") or DOWNLOADS))
+    slots = _download_slots(limit)
+
+    def one(job):
+        """(log entry or None, skipped path or None, failure or None)"""
+        process, host, log_name = job
+        with slots:
             host_dir = safe_filename(host)
             entry = {"host": host, "host_dir": host_dir, "log_name": log_name, "log_date": log_date,
                      "process_type": process.get("typeName"),
                      "relative_path": f"{log_date}/{host_dir}/mongodb/{log_name}.gz"}
             if exists is not None and exists(entry):
                 logger.info("Already archived, skipping %s", entry["relative_path"])
-                skipped.append(entry["relative_path"])
-                logs.append({**entry, "status": "skipped_existing"})
-                continue
+                return {**entry, "status": "skipped_existing"}, entry["relative_path"], None
             metadata = {"cluster": cluster, "host": host, "log-name": log_name,
                         "start-date": str(start), "end-date": str(end)}
             response = None
@@ -438,14 +464,23 @@ def archive_logs(config: dict, log_date: str | None = None, sink=None, exists=No
                         if response is not None:
                             response.close()
                             response = None
-                logs.append({**entry, "status": "downloaded", "location": location,
-                             "elapsed_seconds": round(time.perf_counter() - started, 3)})
+                return {**entry, "status": "downloaded", "location": location,
+                        "elapsed_seconds": round(time.perf_counter() - started, 3)}, None, None
             except Exception as error:
                 logger.exception("Download failed host=%s log=%s", host, log_name)
-                failed.append({"host": host, "log_name": log_name, "error": str(error)[:500]})
+                return None, None, {"host": host, "log_name": log_name, "error": str(error)[:500]}
             finally:
                 if response is not None:
                     response.close()
+
+    jobs = [(process, process["hostname"], log_name) for process in target_hosts(config, client)
+            if process.get("hostname") for log_name in log_names_for_process(process, config)]
+    if min(limit, len(jobs)) > 1:
+        with ThreadPoolExecutor(min(limit, len(jobs)), thread_name_prefix="atlas-log") as pool:
+            results = list(pool.map(one, jobs))  # keeps the node order
+    else:
+        results = [one(job) for job in jobs]
+    logs, skipped, failed = ([r[i] for r in results if r[i] is not None] for i in range(3))
     if not logs:
         raise RuntimeError(json.dumps({"log_date": log_date, "failed": failed}))
     return {"log_date": log_date, "cluster": cluster, "logs": logs, "skipped_existing": skipped, "failed": failed}

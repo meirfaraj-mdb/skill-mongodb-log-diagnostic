@@ -7,6 +7,7 @@ Multiple raw log names can coexist per node.
 """
 from __future__ import annotations
 
+import threading
 import time
 
 from . import skills
@@ -37,14 +38,23 @@ class _ProgressReader:
 def run(config: dict, log_date: str | None = None, skip_existing: bool = True, store=None, client=None) -> dict:
     atlas = skills.atlas_logs()
     layout = Layout.from_config(config)
-    if store is None:
-        from .providers import get_store
-        store = get_store(config)
+    from .providers import get_store
+    shared, local, building = store, threading.local(), threading.Lock()
+
+    def current_store():
+        """The caller's store, or one cloud client per download thread."""
+        if shared is not None:
+            return shared
+        if not hasattr(local, "store"):
+            with building:  # creating a boto3 client is not thread-safe
+                local.store = get_store(config)
+        return local.store
 
     def key_for(entry):
         return layout.raw_log(entry["log_date"], entry["host_dir"], entry["log_name"])
 
     def sink(entry, fileobj, metadata):
+        store = current_store()
         key = key_for(entry)
         target = store.uri(key)
         # Log only safe, allowlisted response headers, never auth headers or URLs.
@@ -69,8 +79,9 @@ def run(config: dict, log_date: str | None = None, skip_existing: bool = True, s
                     target, reader.total, length, time.monotonic() - started)
         return location
 
-    exists = (lambda entry: store.exists(key_for(entry))) if skip_existing else None
+    exists = (lambda entry: current_store().exists(key_for(entry))) if skip_existing else None
     result = atlas.archive_logs(config, log_date, sink=sink, exists=exists, client=client)
+    store = current_store()
     for entry in result["logs"]:
         entry["key"] = key_for(entry)
         logger.info("Atlas log %s: %s", entry["status"], store.uri(entry["key"]))

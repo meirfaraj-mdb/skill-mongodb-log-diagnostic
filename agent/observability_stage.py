@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from .common import Layout, logger
 from . import skills
@@ -180,8 +182,38 @@ def _reusable_metrics(text, config, log_date, source) -> tuple[bool, str]:
     return True, "complete"
 
 
+NODES = 4  # nodes collected at the same time in this process
+_slots: dict[int, threading.BoundedSemaphore] = {}
+_slots_lock = threading.Lock()
+
+
+def _node_slots(limit: int) -> threading.BoundedSemaphore:
+    """Shared by every collection of the process, so clusters in parallel do not multiply the limit."""
+    with _slots_lock:
+        return _slots.setdefault(limit, threading.BoundedSemaphore(limit))
+
+
+class _OneAtATime:
+    """Storage calls of the node threads, one at a time: the cloud clients are not all thread-safe, and the time
+    goes into the API calls."""
+
+    def __init__(self, store):
+        self._store, self._lock = store, threading.Lock()
+
+    def __getattr__(self, name):
+        value = getattr(self._store, name)
+        if not callable(value):
+            return value
+
+        def call(*args, **kwargs):
+            with self._lock:
+                return value(*args, **kwargs)
+        return call
+
+
 def collect_nodes(config, log_date, store, nodes):
-    """One snapshot per kind/node; existing_bucket is strictly read-only.
+    """One snapshot per kind/node; existing_bucket is strictly read-only. Up to ``observability_concurrency``
+    nodes (default 4) at once. ``observability_kinds`` (optional) limits the artifacts collected.
 
     API collectors receive ``log_date`` so their windows match the log day in the
     configured project timezone (not a rolling window at collection time).
@@ -189,13 +221,24 @@ def collect_nodes(config, log_date, store, nodes):
     from .observability_contract import (ARTIFACTS, QueryShapeWindowUnavailable, artifact_key,
                                          resolve_source)
     layout = Layout.from_config(config)
+    kinds = [k for k in ARTIFACTS if k in (config.get("observability_kinds") or ARTIFACTS)]
+    limit = max(1, int(config.get("observability_concurrency") or NODES))
+    parallel, slots = min(limit, len(nodes)), _node_slots(limit)
+    if parallel > 1:
+        store = _OneAtATime(store)
     collector = None
-    results = []
     cluster_key, cluster_uri = None, None
-    for info in nodes:
+    cluster_lock = threading.Lock()
+
+    def one(info):
+        with slots:
+            return collect_node(info)
+
+    def collect_node(info):
+        nonlocal collector, cluster_key, cluster_uri
         host, host_dir = info["host"], info["host_dir"]
         receipt = {"host": host, "host_dir": host_dir, "artifacts": {}, "errors": []}
-        for kind in ARTIFACTS:
+        for kind in kinds:
             source = None
             try:
                 source = resolve_source(config, kind)
@@ -231,11 +274,12 @@ def collect_nodes(config, log_date, store, nodes):
                     collector = collector or skills.observability()
                     data = _call_collector(collector, config, info, kind, source, log_date)
                     cluster_wide = data.pop("cluster_wide", None) if isinstance(data, dict) else None
-                    if cluster_wide and cluster_key is None:
-                        # Stored once per day: never duplicated as another node's evidence.
-                        cluster_key = layout.cluster_query_stats(log_date)
-                        cluster_uri = store.put_text(cluster_key, json.dumps(cluster_wide, default=str, indent=2),
-                                                     "application/json")
+                    with cluster_lock:
+                        if cluster_wide and cluster_key is None:
+                            # Stored once per day: never duplicated as another node's evidence.
+                            cluster_key = layout.cluster_query_stats(log_date)
+                            cluster_uri = store.put_text(cluster_key, json.dumps(cluster_wide, default=str, indent=2),
+                                                         "application/json")
                     receipt["artifacts"][kind] = {"status": "collected", "source": source,
                                                   "uri": store.put_text(key, json.dumps(data, default=str, indent=2), "application/json")}
                     if kind == "query_stats" and isinstance(data, dict) and data.get("scope") == "cluster":
@@ -261,7 +305,13 @@ def collect_nodes(config, log_date, store, nodes):
                 # Raw driver/API messages can contain credentials and query literals.
                 logger.warning("Observability failed node=%s kind=%s error_type=%s", host_dir, kind, type(exc).__name__)
                 receipt["errors"].append({"kind": kind, "error_type": type(exc).__name__})
-        results.append(receipt)
+        return receipt
+
+    if parallel > 1:
+        with ThreadPoolExecutor(parallel, thread_name_prefix="observability-node") as pool:
+            results = list(pool.map(one, nodes))  # keeps the node order
+    else:
+        results = [one(info) for info in nodes]
     errors = any(item["errors"] for item in results)
     output = {"status": "partial" if errors else "reused_existing_bucket" if config.get("input_mode") == "existing_bucket" else "completed",
             "nodes": results, "log_date": log_date,

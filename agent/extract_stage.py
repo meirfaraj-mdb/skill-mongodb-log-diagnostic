@@ -18,7 +18,7 @@ import sys
 import tempfile
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .common import EXTRACT_FILES, WORK_DIR, Layout, logger
@@ -433,6 +433,49 @@ def _node_plan(nodes: int) -> tuple[int, int]:
     return parallel, workers
 
 
+SMALL_LOG_BYTES = 2 * 1024 * 1024  # compressed: about one 16 MiB chunk, which a single process reads anyway
+
+
+class _WorkerGate:
+    """Worker processes of all extractors of this process, whatever the cluster or day. A small log uses one CPU,
+    so several run at once; large logs keep the number of nodes and workers of :func:`_node_plan`."""
+
+    def __init__(self):
+        self._cond, self._used, self._plan = threading.Condition(), 0, (1, 1)
+
+    def plan(self, nodes: int) -> tuple[int, int, int]:
+        """(large logs of this cluster at once, workers of each, workers of the whole process). Read from the free
+        memory only when nothing runs, so clusters extracted together do not count each other's memory."""
+        with self._cond:
+            if not self._used:
+                self._plan = _node_plan(max(nodes, AUTO_NODES))
+            parallel, workers = self._plan
+        return max(1, min(parallel, nodes)), workers, parallel * workers
+
+    @contextmanager
+    def take(self, weight: int, capacity: int):
+        with self._cond:
+            while self._used and self._used + weight > capacity:
+                self._cond.wait()
+            self._used += weight
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._used -= weight
+                self._cond.notify_all()
+
+
+_gate = _WorkerGate()
+
+
+def _is_small(store, entry) -> bool:
+    try:
+        return sum(store.size(key) for key in entry["source_keys"]) < SMALL_LOG_BYTES
+    except Exception:  # noqa: BLE001 - unknown size: treated as a large log
+        return False
+
+
 def _select_nodes(store, layout: Layout, log_date: str, logs: list[dict] | None) -> list[dict]:
     """Node groups of one cluster for the day, in a stable order."""
     discovered = discover_logs(store, layout, log_date)
@@ -468,19 +511,26 @@ def run(config: dict, log_date: str, logs: list[dict] | None = None,
         return {"log_date": log_date, "extracts": [], "failed": []}
     slow_ms = float(config.get("slow_ms", 1000))
     results, failed = [], []
-    parallel, workers = _node_plan(len(nodes))
-    local = threading.local()
+    parallel, workers, capacity = _gate.plan(len(nodes))
+    local, building = threading.local(), threading.Lock()
+    automatic = (os.environ.get("MONGODB_LOG_DIAG_EXTRACT_NODE_CONCURRENCY", "auto").strip().lower() or "auto") == "auto"
+    threads = min(len(nodes), max(parallel, workers)) if automatic else parallel
 
     def extract_node(entry):
         node_store = store
-        if parallel > 1 and own_store:  # one cloud client per thread
+        if threads > 1 and own_store:  # one cloud client per thread
             if not hasattr(local, "store"):
-                local.store = get_store(config)
+                with building:  # creating a boto3 client is not thread-safe
+                    local.store = get_store(config)
             node_store = local.store
-        return extract_one(node_store, layout, log_date, entry, slow_ms, skill_dir, skip_existing, workers=workers)
+        small = automatic and _is_small(node_store, entry)
+        with _gate.take(capacity // workers if small else workers, capacity):
+            return extract_one(node_store, layout, log_date, entry, slow_ms, skill_dir, skip_existing,
+                               workers=1 if small else workers)
 
-    logger.info("Extracting %d node(s): %d at a time, up to %d worker process(es) each", len(nodes), parallel, workers)
-    with ThreadPoolExecutor(parallel, thread_name_prefix="extract-node") as pool:
+    logger.info("Extracting %d node(s): %d large log(s) at a time with up to %d worker process(es) each, or %d small "
+                "ones", len(nodes), parallel, workers, workers)
+    with ThreadPoolExecutor(threads, thread_name_prefix="extract-node") as pool:
         futures = [pool.submit(extract_node, entry) for entry in nodes]
         for entry, future in zip(nodes, futures):  # results keep the node order
             try:

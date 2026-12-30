@@ -5,7 +5,7 @@ like ``python -m agent.handler`` but never aborts the caller:
 
 * every attempt that raises (Atlas 429/5xx, network, LLM timeout, missing key in a result...) is
   retried ``MONGODB_LOG_DIAG_STEP_RETRIES`` times (default 2) with a growing delay
-  (``MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS``, default 15 s); later attempts reuse what earlier
+  (``MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS``, default 5 s; the HTTP clients already wait and retry); later attempts reuse what earlier
   ones stored (downloads, extracts, metrics and reports are skipped when already present);
 * in all-clusters mode a cluster that still fails is retried on its own, so one bad cluster
   never blocks the others;
@@ -150,7 +150,7 @@ def run_stage(event: dict, config: dict | None = None, retries: int | None = Non
     from . import handler
     from .providers import load_config
     retries = _int_env("MONGODB_LOG_DIAG_STEP_RETRIES", 2) if retries is None else retries
-    delay = float(_int_env("MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS", 15)) if delay is None else delay
+    delay = float(_int_env("MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS", 5)) if delay is None else delay
     stage = event.get("stage") or "all"
     config = config or load_config()
     issues: list[dict] = []
