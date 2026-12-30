@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GCP_REQUIREMENTS = ROOT / "requirements-gcp.txt"
 ADK_REQUIREMENTS = ROOT / "google_adk_agent" / "requirements.txt"
+AWS_REQUIREMENTS = ROOT / "requirements-aws.txt"
+SAMPLE_SCRIPT = ROOT / "samples" / "macos-local-atlas-folder-test.sh"
 _NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
@@ -38,6 +40,15 @@ class RequirementsSyncTest(unittest.TestCase):
 
     def test_pdf_export_dependency_is_packaged_for_agent_engine(self):
         self.assertIn("reportlab", _package_names(ADK_REQUIREMENTS))
+
+    def test_sample_script_installs_the_packages_every_report_provider_needs(self):
+        # Packages in both cloud lists do not depend on the provider: the script must install them before choosing one.
+        needed = _package_names(AWS_REQUIREMENTS) & _package_names(GCP_REQUIREMENTS)
+        self.assertLessEqual({"matplotlib", "reportlab"}, needed)
+        script = SAMPLE_SCRIPT.read_text(encoding="utf-8")
+        common = script[script.index('note "Creating Python environment"'):script.index('case "$REPORT_PROVIDER" in\n  bedrock)\n    pip_install')]
+        installed = {name.lower() for name in re.findall(r"^pip_install '([A-Za-z0-9._-]+)", common, re.M)}
+        self.assertFalse(needed - installed, f"not installed by {SAMPLE_SCRIPT.name}: {sorted(needed - installed)}")
 
 
 if __name__ == "__main__":

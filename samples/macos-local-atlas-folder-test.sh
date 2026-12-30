@@ -533,6 +533,8 @@ prepare_python_env .venv-local-atlas-folder
 pip_install 'msgspec>=0.18' || note "msgspec unavailable; extractor uses orjson or stdlib json"
 # Metric graphs (report APPENDIX 1) and Slack/Jira preview images at the end of the cluster summary.
 pip_install 'matplotlib>=3.8' || note "matplotlib unavailable; graphs and notification previews are skipped"
+# PDF copies of the reports and the project summary (skills/report-pdf, MONGODB_LOG_DIAG_PDF_EXPORT).
+pip_install 'reportlab>=4.0' || note "reportlab unavailable; the PDF copies of the reports are skipped"
 python - <<'PYCODE'
 import sys; sys.path.insert(0, "skills/mongodb-log-diagnostic/scripts")
 import extract_mongodb_log as m
