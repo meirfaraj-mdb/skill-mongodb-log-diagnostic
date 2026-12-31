@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from agent import handler, project_summary as ps, report_pdf_export, resilient_run  # noqa: E402
-from agent.common import Layout  # noqa: E402
+from agent.common import Layout, shift  # noqa: E402
 from agent.providers import LocalStore, get_store  # noqa: E402
 from tests.test_metrics_graphs import measurement  # noqa: E402
 
@@ -41,7 +41,7 @@ class ProjectSummary(unittest.TestCase):
         self.config = {"prefix": "p", "cluster_name": "", "group_id": "5f0000000000000000000001", "timezone": "UTC",
                        "bucket": str(self.root), "storage_provider": "local", "input_mode": "atlas_api"}
 
-    def cluster(self, name, findings="", nodes=None, tracked=None, report=True, failed=()):
+    def cluster(self, name, findings="", nodes=None, tracked=None, report=True, failed=(), DAY=DAY):
         layout = Layout.from_config(handler.cluster_config(self.config, name))
         nodes = nodes or {"n0": metrics()}
         for node, payload in nodes.items():
@@ -67,7 +67,9 @@ class ProjectSummary(unittest.TestCase):
     @staticmethod
     def row(text, name):
         line = next(x for x in text.splitlines() if x.startswith("|") and name in x)
-        return [re.sub(r"\*\*|\[([^\]]*)\]\([^)]*\)", r"\1", c).strip() for c in line.strip("|").split("|")]
+        cells = [re.sub(r"\*\*|\[([^\]]*)\]\([^)]*\)", r"\1", c).strip() for c in line.strip("|").split("|")]
+        return [re.sub("^(%s) " % "|".join(ps.SIGNS.values()), lambda m: next(k[0] for k, v in ps.SIGNS.items() if v == m[1]) + ":", c)
+                for c in cells]  # signs as letters: C(ritical), W(arning), U(nknown), O(K)
 
     def test_each_cluster_and_the_global_status(self):
         self.cluster("calm")
@@ -76,13 +78,15 @@ class ProjectSummary(unittest.TestCase):
                      nodes={"n0": metrics(cpu=96, memory=82, disk=14)})
         out, text = self.page(["calm", "dirty", "busy"], skipped_shared_clusters={"free": "M0"})
         self.assertEqual(out["clusters"], {"calm": "OK", "dirty": "Warning", "busy": "Critical"})
-        self.assertIn("**Global status: Critical.** 3 clusters: 1 critical, 1 warning, 1 OK.", text)
-        self.assertEqual(self.row(text, "busy"), ["busy", "Critical", "1", "High (96%)", "High (82%)",
-                                                 "OK (cache fill 80.0% of 95%)", "High (queue 14.0)"])
-        self.assertEqual(self.row(text, "dirty")[5], "Near limit (dirty fill 17.0% of 20%)")
-        self.assertIn("Cache dirty fill 17.0% of 20% on `n1`", text)
+        self.assertIn("**Global status: Critical.** 3 clusters: 1 critical, 1 warning, 1 OK. **1 P0**, **1 P1**.", text)
+        self.assertEqual(self.row(text, "busy"), ["busy", "C:Critical", "1", "1", "C:96%", "C:82%",
+                                                 "O:cache fill 80.0% (limit 95%)", "C:queue 14.0"])
+        self.assertEqual(self.row(text, "dirty")[6], "W:dirty fill 17.0% (limit 20%)")
+        self.assertIn("Cache dirty fill 17.0% (limit 20%) on `n1`", text)
         self.assertIn("P0: High CPU usage on n0", text)
-        self.assertNotIn("- **[calm]", text)
+        self.assertNotIn("**[calm]", text)
+        self.assertNotIn("Other", text)  # a P1 is counted, not described
+        self.assertNotIn("## P0 evolution", text)  # one day only
         self.assertIn("Not scanned (shared tiers have no logs or metrics): free", text)
         self.assertIn("Cache limits not measured (updates): all clusters", text)
 
@@ -115,8 +119,8 @@ class ProjectSummary(unittest.TestCase):
         out, text = self.page({"a": {}, "noreport": {}, "gone": {"status": "skipped_no_data"},
                                "bad": {"status": "failed", "error": "x"}})
         self.assertEqual(set(out["clusters"].values()), {"Unknown"})
-        self.assertEqual(self.row(text, "| [a]")[3:], ["not measured"] * 4)
-        self.assertEqual(self.row(text, "noreport")[2], "not available")
+        self.assertEqual(self.row(text, "| [a]")[4:], ["U:not measured"] * 4)
+        self.assertEqual(self.row(text, "noreport")[2:4], ["not available"] * 2)
         self.assertIn("The run failed", text)
         self.assertIn("No stored data for this day", text)
 
@@ -127,6 +131,74 @@ class ProjectSummary(unittest.TestCase):
         out, text = self.page(["a", "b"])
         self.assertEqual(out["clusters"], {"a": "Critical", "b": "OK"})
         self.assertEqual(self.row(text, "| [a]")[2], "1 (1 in progress)")
+
+    def test_status_follows_p1_and_a_limit_reached_without_report(self):
+        self.cluster("p1", "| P1 | COLLSCAN on shop.orders | x |\n| P1 | COLLSCAN on shop.users | x |\n")
+        self.cluster("hot", nodes={"n0": metrics(cpu=97)}, report=False)
+        self.cluster("ok")
+        out, text = self.page(["p1", "hot", "ok"])
+        self.assertEqual(out["clusters"], {"p1": "Warning", "hot": "Critical", "ok": "OK"})
+        self.assertEqual((out["p0"], out["p1"]), (0, 2))
+        self.assertEqual(self.row(text, "[p1]")[3], "2")
+
+    def week(self):
+        """a: 1 P0 more each day; b: no report two days before."""
+        for back in range(4):
+            day = shift(DAY, -back)
+            self.cluster("a", "".join(f"| P0 | COLLSCAN on `shop.c{c}` | x |\n" for c in "wxyz"[:4 - back]), DAY=day)
+            if back != 2:
+                self.cluster("b", DAY=day)
+
+    def test_p0_evolution(self):
+        self.week()
+        out, text = self.page(["a", "b"])
+        table = text[text.index("## P0 evolution"):text.index("## What needs")]
+        self.assertIn("| Cluster | Sat 24 Oct | Sun 25 Oct | Mon 26 Oct | Tue 27 Oct |", table)  # days without any report: not shown
+        self.assertIn("| **All clusters** | 1 | 2 * | 3 | 4 |", table)
+        self.assertIn("| a | 1 | 2 | 3 | 4 |", table)
+        self.assertIn("| b | 0 | - | 0 | 0 |", table)
+        self.assertIn("not zero", text)
+
+    def test_change_needs_two_complete_days(self):
+        from agent.project_pdf import change
+        self.assertEqual([change([1, 3]), change([3, 3]), change([None, 3]), change([3]), change([1, 3], [False, True])],
+                         [2, 0, None, None, None])
+
+    def test_pdf_content(self):
+        self.week()
+        self.config["group_name"] = "Shop <prod> & co"
+        out, _ = self.page(["a", "b"])
+        self.assertEqual((out["pdf_status"], out["pdf_pages"]), ("ok", 1))
+        from pypdf import PdfReader
+        page = PdfReader(str(self.root / PDF)).pages[0]
+        text = page.extract_text()
+        for expected in ("GLOBAL STATUS", "P1 FINDINGS", "+1 since the day before", "P0 evolution", "Shop <prod> & co",
+                         "shop.cw", "and 1 more", "How to read this page"):
+            self.assertIn(expected, text)
+        drawn = page.get_contents().get_data().decode("latin-1")
+        rgb = lambda h: " ".join(f"{int(h[i:i + 2], 16) / 255:.6f}".rstrip("0").lstrip("0") for i in (1, 3, 5))  # noqa: E731
+        from agent import project_pdf
+        for color in (project_pdf.RED, project_pdf.GREEN):
+            self.assertIn(rgb(color) + " rg", drawn)
+
+    def test_many_clusters_and_long_names_fit(self):
+        for i in range(45):
+            for back in (0, 1):
+                self.cluster(f"c{i:02d}-" + "very-long-name" * 4, "| P0 | " + "Long finding " * 40 + "| x |\n", DAY=shift(DAY, -back))
+        out, _ = self.page([p.name for p in (self.root / "p").iterdir() if p.name.startswith("c")])
+        self.assertEqual(out["pdf_status"], "ok", out)
+
+    def test_reported_days_are_listed(self):
+        import contextlib
+        import io
+        self.week()
+        targets = [(c, handler.cluster_config(self.config, c)) for c in "ab"]
+        with mock.patch.object(handler, "cluster_targets", return_value=targets), \
+                mock.patch("agent.providers.load_config", return_value=self.config), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            ps.main(["--days", shift(DAY, -2), DAY])
+        self.assertEqual(printed.getvalue().splitlines(), ["  2026-10-25: 1 of 2 cluster(s) reported; no report: b",
+                                                          "  2026-10-27: 2 of 2 cluster(s) reported"])
 
     def test_partly_measured_cluster_says_how_many_nodes(self):
         self.cluster("a", nodes={"n0": metrics(), "mongos": metrics(fill=None)})
@@ -139,7 +211,7 @@ class ProjectSummary(unittest.TestCase):
         layout = Layout.from_config(handler.cluster_config(self.config, "a"))
         self.store.put_text(layout.report(DAY, "n0", "mongodb", "resource-investigation.json"),
                             json.dumps({"cpu": {"status": "no_data"}}), "x")
-        self.assertEqual(self.row(self.page(["a", "b"])[1], "[a]")[5], "Limit reached (dirty fill 22.0% of 20%)")
+        self.assertEqual(self.row(self.page(["a", "b"])[1], "[a]")[6], "C:dirty fill 22.0% (limit 20%)")
 
     def test_pdf_disabled_or_failing_keeps_the_markdown(self):
         self.cluster("a")

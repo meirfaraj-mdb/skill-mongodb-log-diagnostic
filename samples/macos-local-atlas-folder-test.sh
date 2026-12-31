@@ -3,7 +3,8 @@
 #        local model such as Gemma, run inside this script: no server needed)
 #        -> optional P0 Jira / P1 Slack notifications (each: off | json | create/send).
 # Usage: samples/macos-local-atlas-folder-test.sh [--profile NAME [--yes]] [--list-profiles]
-#        [--copy-profile BASE NAME] [--delete-profile NAME] [--force-report] [--batch] [--help]
+#        [--copy-profile BASE NAME] [--delete-profile NAME] [--force-report] [--all-reports] [--batch]
+#        [--collect-all] [--refresh-env] [--help]
 #        (profiles: samples/local-atlas-profiles.sh)
 set -euo pipefail
 umask 077  # credential file contains Atlas API keys
@@ -43,6 +44,7 @@ prompt() {
 source "$PROJECT_ROOT/samples/local-atlas-profiles.sh"
 ASSUME_YES=no; PROFILE_NAME=""   # only from the command line, never from the environment
 FORCE_REPORT=no                  # --force-report: regenerate reports already stored for the day
+ALL_REPORTS=no                   # --all-reports: a report for every day of the day count, not only the last one
 COLLECT_ALL=no                   # --collect-all: every day with all its data, not only what the report reads
 REFRESH_ENV=no                   # --refresh-env: build the Python environment again
 BATCH=no                         # --batch: reports through the provider Batch API (cheaper, slower)
@@ -53,6 +55,7 @@ while [[ $# -gt 0 ]]; do
     --yes|-y) ASSUME_YES=yes; shift ;;
     --force-report) FORCE_REPORT=yes; shift ;;
     --batch) BATCH=yes; shift ;;
+    --all-reports) ALL_REPORTS=yes; shift ;;
     --collect-all) COLLECT_ALL=yes; shift ;;
     --refresh-env) REFRESH_ENV=yes; shift ;;
     --list-profiles) profile_list; exit 0 ;;
@@ -220,7 +223,11 @@ LOG_DATES=()
 while IFS= read -r day; do LOG_DATES+=("$day"); done <<< "$DATE_PLAN"
 REPORT_DATE="${LOG_DATES[${#LOG_DATES[@]}-1]}"
 if [[ "$LOG_DATE" =~ ^[0-9]+$ ]]; then
-  note "${#LOG_DATES[@]} days through $REPORT_DATE; reporting only $REPORT_DATE"
+  if [[ "$ALL_REPORTS" == yes ]]; then
+    note "${#LOG_DATES[@]} days through $REPORT_DATE; reporting every day (--all-reports)"
+  else
+    note "${#LOG_DATES[@]} days through $REPORT_DATE; reporting only $REPORT_DATE"
+  fi
 else
   note "Processing and reporting $REPORT_DATE"
 fi
@@ -527,6 +534,9 @@ else
   save_folder_test_choices
 fi
 
+if [[ "$ALL_REPORTS" == yes && "$REPORT_PROVIDER" == none ]]; then
+  note "--all-reports: no report provider was chosen, so no report is written; every day is only collected"
+fi
 note "Creating Python environment"
 prepare_python_env .venv-local-atlas-folder
 # Faster log decoding for the extractor (optional; results are identical without it).
@@ -788,9 +798,9 @@ run_stage() {  # run_stage <stage> <date> [extra args]: retried, never fails the
     printf '{"log_date": "%s", "stage": "%s", "issue": "runner exited with status %s"}\n' "$2" "$1" "$?" >> "$ISSUES_FILE"
 }
 # Download, extraction and observability overlap, for every cluster and day (agent/collect.py). With a report, only
-# the days and data it reads are collected; --collect-all, or no report provider, collects every day.
+# the days and data it reads are collected; --collect-all, --all-reports, or no report provider, collects every day.
 collect_args=(--days "${LOG_DATES[@]}" --report-day "$REPORT_DATE" --issues "$ISSUES_FILE")
-if [[ "$COLLECT_ALL" == yes || "$REPORT_PROVIDER" == none ]]; then collect_args+=(--collect-all); fi
+if [[ "$COLLECT_ALL" == yes || "$ALL_REPORTS" == yes || "$REPORT_PROVIDER" == none ]]; then collect_args+=(--collect-all); fi
 # One extractor uses up to 8 CPUs by default: use more on a larger Mac (about 110 MB of memory per process).
 if [[ -z "${MONGODB_LOG_DIAG_EXTRACT_WORKERS:-}" ]]; then
   cpus="$(sysctl -n hw.ncpu 2>/dev/null || printf 0)"; memory="$(sysctl -n hw.memsize 2>/dev/null || printf 0)"
@@ -828,7 +838,21 @@ if [[ "$REPORT_PROVIDER" != none ]]; then
     note "Batch API: about 50% cheaper, but the script waits until the provider finishes (often minutes, up to hours)"
     report_args+=(--batch)
   fi
+  if [[ "$ALL_REPORTS" == yes ]]; then
+    # Oldest first, so that the project status page of the last day has the P0 of every day. No Jira issue or Slack
+    # message for the past days.
+    for day in "${LOG_DATES[@]}"; do
+      [[ "$day" != "$REPORT_DATE" ]] || continue
+      note "Reports of $day"
+      MONGODB_LOG_DIAG_NOTIFY_AFTER_REPORT=false run_stage report "$day" ${report_args[@]+"${report_args[@]}"}
+    done
+    note "Reports of $REPORT_DATE"
+  fi
   run_stage report "$REPORT_DATE" ${report_args[@]+"${report_args[@]}"}
+  if [[ "$ALL_REPORTS" == yes ]]; then
+    note "Reports stored for each day"
+    python -m agent.project_summary --days "${LOG_DATES[@]}" || true
+  fi
   # One cluster/reports/ folder per cluster (empty cluster name: <prefix>/<cluster>/<day>/cluster/reports/).
   python - "$REPORT_DATE" "$CLUSTER_SUMMARY_SOURCE" <<'PYCODE' || true
 import sys

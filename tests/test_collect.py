@@ -160,7 +160,7 @@ class ScriptTest(unittest.TestCase):
     def block(self, **values):
         script = (ROOT / "samples/macos-local-atlas-folder-test.sh").read_text()
         block = script[script.index("collect_args=("):script.index('if [[ "$REPORT_PROVIDER" != none ]]; then\n  report_args=()')]
-        values = {"COLLECT_ALL": "no", "REPORT_PROVIDER": "anthropic", "ENABLE_OBSERVABILITY": "yes", "REPORT_DATE": "2026-12-29",
+        values = {"COLLECT_ALL": "no", "ALL_REPORTS": "no", "REPORT_PROVIDER": "anthropic", "ENABLE_OBSERVABILITY": "yes", "REPORT_DATE": "2026-12-29",
                   "ISSUES_FILE": "/dev/null", "QUERY_SHAPE_SOURCE": "atlas_api", "INDEX_STATS_ENABLED": "no",
                   "MONGODB_URI_TEMPLATE": "", **values}
         head = "set -euo pipefail\nnote() { :; }\nyes_no_to_bool() { [[ $1 == yes ]] && echo true || echo false; }\n" \
@@ -173,7 +173,25 @@ class ScriptTest(unittest.TestCase):
         self.assertNotIn("--collect-all", self.block())
         self.assertIn("--days 2026-12-28 2026-12-29 --report-day 2026-12-29", self.block())
         self.assertIn("--collect-all", self.block(COLLECT_ALL="yes"))
+        self.assertIn("--collect-all", self.block(ALL_REPORTS="yes"))
         self.assertIn("--collect-all", self.block(REPORT_PROVIDER="none"))
+
+    def reports(self, **values):
+        script = (ROOT / "samples/macos-local-atlas-folder-test.sh").read_text()
+        start = script.index('if [[ "$REPORT_PROVIDER" != none ]]; then\n  report_args=()')
+        block = script[start:script.index("  # One cluster/reports/ folder per cluster", start)] + "fi\n"
+        values = {"REPORT_PROVIDER": "anthropic", "REPORT_DATE": "2026-12-29", "ALL_REPORTS": "no", "FORCE_REPORT": "no",
+                  "BATCH": "no", **values}
+        head = "set -euo pipefail\nnote() { :; }\npython() { echo \"$* notify=${MONGODB_LOG_DIAG_NOTIFY_AFTER_REPORT-default}\"; }\n" \
+               'run_stage() { python "$@"; }\nLOG_DATES=(2026-12-27 2026-12-28 2026-12-29)\n' + "".join(f"{k}='{v}'\n" for k, v in values.items())
+        return subprocess.run(["bash", "-c", head + block], capture_output=True, text=True, check=True).stdout.splitlines()
+
+    def test_all_reports_option(self):
+        self.assertEqual(self.reports(), ["report 2026-12-29 notify=default"])
+        self.assertEqual(self.reports(ALL_REPORTS="yes", FORCE_REPORT="yes"), [
+            "report 2026-12-27 --force-report notify=false", "report 2026-12-28 --force-report notify=false",
+            "report 2026-12-29 --force-report notify=default",
+            "-m agent.project_summary --days 2026-12-27 2026-12-28 2026-12-29 notify=default"])
 
     def test_observability_settings_stay_in_the_collection(self):
         self.assertRegex(self.block(), r"--observability obs=true\nafter=\n")

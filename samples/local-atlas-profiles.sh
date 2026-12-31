@@ -49,6 +49,9 @@ Usage: samples/macos-local-atlas-folder-test.sh [options]
   --batch                generate the reports with the provider Batch API: about 50% cheaper, but
                          the script waits for the batch (often minutes, up to hours). Anthropic and
                          Vertex only; ignored by local models (or export MONGODB_LOG_DIAG_LLM_BATCH=true)
+  --all-reports          with a day count: write the reports of every day, not only the last one (8 days = 8 times
+                         the model calls; days already reported are kept). Collects every day completely.
+                         Notifications are sent for the last day only
   --collect-all          with a day count: download, extract and observe every day completely. Without it,
                          only what the report of the last day reads is collected: its own day, the day
                          before, the same day one week earlier, and 2 days of query statistics.

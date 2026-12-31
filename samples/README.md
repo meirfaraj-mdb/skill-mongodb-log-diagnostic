@@ -14,6 +14,7 @@
 ./samples/macos-local-atlas-folder-test.sh --copy-profile prod staging   # new "staging" from "prod"
 ./samples/macos-local-atlas-folder-test.sh --delete-profile prod
 ./samples/macos-local-atlas-folder-test.sh --force-report   # regenerate reports already stored
+./samples/macos-local-atlas-folder-test.sh --all-reports    # with a day count: a report for every day
 ```
 
 Run it from any directory; it switches to the repository root itself.
@@ -55,7 +56,9 @@ Observability reruns reuse what is already stored: a node's `metrics/metrics.jso
 
 Enter `YYYY-MM-DD`, a day count `N` (the last N days ending yesterday), or leave it blank/`yesterday`. Reports and notifications run for the last day only.
 
-With a day count, only what that report reads is collected:
+With a day count, `--all-reports` writes the reports of every day, oldest first, so the project status page shows the P0 evolution of the whole period. It makes as many times the model calls as there are days; days already reported are kept on a rerun. Notifications are sent for the last day only. The first days have fewer comparisons, because the logs before the period are not collected. At the end, the script lists how many clusters have a report for each day.
+
+Without it, only what the report of the last day reads is collected:
 
 | Day                                      | Collected                                         |
 | ---------------------------------------- | ------------------------------------------------- |
@@ -65,7 +68,7 @@ With a day count, only what that report reads is collected:
 | Same day one week earlier                | logs                                              |
 | The other days                           | nothing                                           |
 
-Run the script with `--collect-all` to collect every day completely (or export `MONGODB_LOG_DIAG_COLLECT_ALL=true`). It is also what happens when the report provider is `none`. Files already stored are kept. To see the plan without collecting anything: `python -m agent.collect --days 2026-12-22 2026-12-28 2026-12-29 --observability --dry-run`.
+Run the script with `--collect-all` to collect every day completely without reporting them (or export `MONGODB_LOG_DIAG_COLLECT_ALL=true`). `--all-reports` includes it. It is also what happens when the report provider is `none`. Files already stored are kept. To see the plan without collecting anything: `python -m agent.collect --days 2026-12-22 2026-12-28 2026-12-29 --observability --dry-run`.
 
 ### Speed
 
