@@ -6,8 +6,9 @@ Output, next to the cluster folders:
 * ``<prefix>/<day>/project/reports/project-summary.pdf`` (needs reportlab; ``MONGODB_LOG_DIAG_PDF_EXPORT=false`` skips it)
 
 Written after the clusters of an all-clusters run, from the files each cluster already stored: no model call and
-no Atlas call. The P0 evolution counts the P0 findings in the stored reports of the last 8 days; a day without a
-report is shown as missing, never as 0. CPU, memory, cache and disk come from ``resource-investigation.json`` of each node (or from its
+no Atlas call. Three statuses: **hardware** (CPU, memory, cache, disk against their limits), **workload** (P0 critical,
+P1 warning) and **global** (hardware and P0 only: a P1 never changes it). The evolutions read the stored reports and
+metrics of the last 8 days; a day without data is shown as missing, never as 0 or OK. CPU, memory, cache and disk come from ``resource-investigation.json`` of each node (or from its
 ``metrics.json`` when that file is missing or older than the cache check), P0 findings from the cluster summary.
 A value that was not measured is shown as ``not measured``, never as OK. Never fails the run.
 """
@@ -26,6 +27,7 @@ STAGES = ("all", "report", "cluster-summary", "cluster-summary-md")
 CRITICAL, WARNING, UNKNOWN, OK = "Critical", "Warning", "Unknown", "OK"
 RESOURCES = ("cpu", "memory", "cache", "disk")
 TITLES = {"cpu": "CPU", "memory": "Memory", "cache": "Cache", "disk": "Disk"}
+LEVELS = {0: OK, 1: WARNING, 2: CRITICAL, None: UNKNOWN}
 MAX_P0 = 3  # P0 titles shown per cluster
 HISTORY_DAYS = 8  # of the evolution: the report day and the week before it
 # Markdown signs (the PDF draws its own). The usual warning sign is yellow: the red triangle stands for Critical.
@@ -112,16 +114,22 @@ def _p0(config, store, layout, day, name) -> dict:
             "p1": sum(i.get("priority") == "P1" for i in [*items, *going]), "partial": len(manifest.get("failed") or [])}
 
 
+def hardware_status(row: dict) -> str:
+    """Of the four resources of a cluster; OK only when all of them were measured."""
+    levels = [row[r]["level"] for r in RESOURCES]
+    return CRITICAL if 2 in levels else WARNING if 1 in levels else UNKNOWN if None in levels else OK
+
+
 def cluster_status(name: str, config: dict, store, day: str, run_status: str | None = None) -> dict:
     layout = Layout.from_config(config)
-    out = {"cluster": name, "status": UNKNOWN, "nodes": 0, "note": _RUN_STATUS.get(run_status or "", ""),
+    out = {"cluster": name, "status": UNKNOWN, "hardware": UNKNOWN, "workload": UNKNOWN, "nodes": 0, "note": _RUN_STATUS.get(run_status or "", ""),
            "p0": {"known": False, "open": [], "in_progress": []}, "p1": 0, "report": None, "report_pdf": None,
            **{r: _resource(r, {}) for r in RESOURCES}}
     if run_status in ("skipped_no_data", "skipped_no_hosts"):
         return out
     try:
         analyses = _analyses(config, store, layout, day)
-        out.update({r: _resource(r, analyses) for r in RESOURCES}, nodes=len(analyses))
+        out.update({r: _resource(r, analyses) for r in RESOURCES}, nodes=len(analyses), hourly=_hourly(analyses))
         out["p0"] = _p0(config, store, layout, day, name)
         out["p1"] = out["p0"]["p1"]
         from . import notifications as n, report_pdf_export as pdf
@@ -134,13 +142,11 @@ def cluster_status(name: str, config: dict, store, day: str, run_status: str | N
     except Exception as exc:  # noqa: BLE001 - one unreadable cluster must not hide the others
         logger.warning("Project summary: cluster %s not readable error_type=%s", name, type(exc).__name__)
         out["note"] = out["note"] or "stored results could not be read"
-    levels = [out[r]["level"] for r in RESOURCES]
-    if out["p0"]["open"] or out["p0"]["in_progress"] or (not out["p0"]["known"] and 2 in levels):
-        out["status"] = CRITICAL  # a resource over its limit is a P0 finding, also before the report is written
-    elif any(levels) or out["p1"]:
-        out["status"] = WARNING
-    elif run_status != "failed" and out["p0"]["known"] and None not in levels and not out["note"]:
-        out["status"] = OK
+    p0 = bool(out["p0"]["open"] or out["p0"]["in_progress"])
+    complete = out["p0"]["known"] and not out["p0"].get("partial") and not out["note"]  # a P0 cannot be hidden
+    out["hardware"] = hardware_status(out)
+    out["workload"] = CRITICAL if p0 else WARNING if out["p1"] else OK if complete else UNKNOWN
+    out["status"] = (CRITICAL if p0 else out["hardware"] if out["hardware"] in (CRITICAL, WARNING) or complete else UNKNOWN)
     if not out["note"]:
         if not out["p0"]["known"]:
             out["note"] = "no report for this day"
@@ -149,34 +155,96 @@ def cluster_status(name: str, config: dict, store, day: str, run_status: str | N
     return out
 
 
-def history(clusters: list[tuple], day: str, rows: list[dict]) -> dict | None:
-    """P0 per day and cluster: ``{"days", "clusters": {name: [count | None]}, "total", "complete"}``, oldest first;
-    None with fewer than two days reported. ``clusters``: [(name, config, store)]."""
+def history(clusters: list[tuple], day: str, rows: list[dict], config: dict | None = None) -> tuple[dict | None, dict | None]:
+    """(P0 per day, resources per day) of the last 8 days, oldest first; None with fewer than two days of data.
+    ``clusters``: [(name, config, store)].
+
+    P0: ``{"days", "clusters": {name: [count | None]}, "total", "complete"}``.
+    Resources: ``{"days", "hourly", "clusters": {name: [{"status", "issues", "hourly"} | None]}, "limits", "peaks": {resource: [{"value",
+    "level"} | None]}}``, a peak is the highest of all the clusters (cache: in % of its closest limit)."""
     days = [shift(day, -n) for n in range(HISTORY_DAYS - 1, 0, -1)]
 
     def past(cluster):  # each cluster has its own storage client
-        (name, config, store), out = cluster, []
-        layout = Layout.from_config(config)
+        (name, cfg, store), counts, used = cluster, [], []
+        layout = Layout.from_config(cfg)
         for d in days:
-            try:
-                found = _p0(config, store, layout, d, name)
-            except Exception as exc:  # noqa: BLE001 - shown as missing
-                logger.warning("Project summary: %s of %s not readable error_type=%s", d, name, type(exc).__name__)
-                found = {"known": False}
-            out.append(len(found["open"]) + len(found["in_progress"]) if found["known"] else None)
-        return name, out
-    with ThreadPoolExecutor(8, thread_name_prefix="p0-history") as pool:
-        counts = dict(pool.map(past, clusters))
-    for r in rows:
-        counts[r["cluster"]].append(len(r["p0"]["open"]) + len(r["p0"]["in_progress"]) if r["p0"]["known"] else None)
-    days.append(day)
+            for out, read in ((counts, lambda: _p0_count(_p0(cfg, store, layout, d, name))),
+                              (used, lambda: _resources(_analyses(cfg, store, layout, d)))):
+                try:
+                    out.append(read())
+                except Exception as exc:  # noqa: BLE001 - shown as missing
+                    logger.warning("Project summary: %s of %s not readable error_type=%s", d, name, type(exc).__name__)
+                    out.append(None)
+        return name, counts, used
+    with ThreadPoolExecutor(8, thread_name_prefix="project-history") as pool:
+        found = list(pool.map(past, clusters))
+    today = {r["cluster"]: r for r in rows}
+    p0 = {name: [*counts, _p0_count(today[name]["p0"])] for name, counts, _ in found}
+    used = {name: [*past_days, _measured(today[name])] for name, _, past_days in found}
+    return _p0_history([*days, day], p0), _resource_history([*days, day], used, config or {})
+
+
+def _p0_count(p0: dict) -> int | None:
+    return len(p0["open"]) + len(p0["in_progress"]) if p0["known"] else None
+
+
+def _measured(row: dict) -> dict | None:
+    return row if any(row[r]["level"] is not None for r in RESOURCES) else None
+
+
+def _resources(analyses: dict) -> dict | None:
+    return _measured({**{r: _resource(r, analyses) for r in RESOURCES}, "hourly": _hourly(analyses)})
+
+
+def _hourly(analyses: dict) -> bool:
+    """Atlas keeps the 5-minute metrics 48 hours: older days are judged on hourly data, on the highest value inside
+    each hour. Their peaks cannot be compared with those of a recent day."""
+    return any((a or {}).get("coarse_granularity") for a in analyses.values())
+
+
+def _first_day(columns: list) -> int | None:
+    """The days before the first one with data are not shown; None: nothing to compare."""
+    return next(i for i, c in enumerate(columns) if c) if sum(map(bool, columns)) >= 2 else None
+
+
+def _p0_history(days: list[str], counts: dict) -> dict | None:
     known = [[v for v in column if v is not None] for column in zip(*counts.values())]
-    if sum(map(bool, known)) < 2:
+    first = _first_day(known)
+    if first is None:
         return None
-    first = next(i for i, column in enumerate(known) if column)  # the days before the first report are not shown
     return {"days": days[first:], "clusters": {name: v[first:] for name, v in counts.items()},
             "total": [sum(column) if column else None for column in known[first:]],
             "complete": [len(column) == len(counts) for column in known[first:]]}
+
+
+def _resource_history(days: list[str], used: dict, config: dict) -> dict | None:
+    from .resource_investigation import DEFAULT_THRESHOLDS
+    first = _first_day([[row for row in column if row] for column in zip(*used.values())])
+    if first is None:
+        return None
+    limits = {**DEFAULT_THRESHOLDS, **(config.get("resource_thresholds") or {})}
+
+    def highest(resource, column):
+        found = [row[resource] for row in column if row and row[resource]["level"] is not None]
+        worst = max(found, key=lambda x: (x["level"], x["rank"])) if found else None
+        return {"value": worst["rank"], "level": worst["level"]} if worst else None
+    return {"days": days[first:],
+            "hourly": [any(row and row.get("hourly") for row in column) for column in zip(*used.values())][first:],
+            "clusters": {name: [row and {"status": hardware_status(row), "hourly": bool(row.get("hourly")),
+                                         "issues": [TITLES[r] for r in RESOURCES if row[r]["level"]]}
+                                for row in line[first:]] for name, line in used.items()},
+            "limits": {"cpu": limits["cpu_peak_percent"], "memory": limits["memory_percent"], "cache": 100.0,
+                       "disk": limits["disk_queue_depth"]},
+            "peaks": {r: [highest(r, column) for column in list(zip(*used.values()))[first:]] for r in RESOURCES}}
+
+
+def resource_change(line: list) -> str | None:
+    """``worse``, ``better`` or ``same`` than the day before; None when one of the two days is not fully measured, or
+    when only one of them has hourly metrics."""
+    if len(line) < 2 or any(d is None or d["status"] == UNKNOWN for d in line[-2:]) or line[-1]["hourly"] != line[-2]["hourly"]:
+        return None
+    before, now = (((OK, WARNING, CRITICAL).index(d["status"]), len(d["issues"])) for d in line[-2:])
+    return "same" if now == before else "worse" if now > before else "better"
 
 
 # ----------------------------------------------------------------------------- rendering
@@ -188,10 +256,26 @@ def _p0_cell(p0: dict) -> str:
     return (f"**{total}**" if total else "0") + more
 
 
-def global_status(rows: list[dict]) -> tuple[str, str]:
-    counts = {s: sum(r["status"] == s for r in rows) for s in (CRITICAL, WARNING, UNKNOWN, OK)}
+def global_status(rows: list[dict], key: str = "status") -> tuple[str, str]:
+    """(worst, counts) of the clusters; ``key``: ``status`` (global), ``hardware`` or ``workload``."""
+    counts = {s: sum(r[key] == s for r in rows) for s in (CRITICAL, WARNING, UNKNOWN, OK)}
     worst = next(s for s, c in counts.items() if c)
     return worst, ", ".join(f"{c} {s if s == OK else s.lower()}" for s, c in counts.items() if c)
+
+
+def usage_labels(usage: dict, label) -> list[str]:
+    """Days of the resource evolution, ``~`` before those with hourly metrics when the others have finer ones."""
+    mixed = not all(usage["hourly"])
+    return [("~" if hourly and mixed else "") + label(d) for d, hourly in zip(usage["days"], usage["hourly"])]
+
+
+def limit_label(resource: str, limits: dict) -> str:
+    return "% of the closest limit" if resource == "cache" else \
+        f"limit {limits[resource]:g}" + ("" if resource == "disk" else "%")
+
+
+def peak_label(resource: str, value: float) -> str:
+    return f"{value:.0f}" + ("" if resource == "disk" else "%")
 
 
 def _details(row: dict) -> list[str]:
@@ -214,12 +298,13 @@ def _details(row: dict) -> list[str]:
 
 def _sorted(rows: list[dict]) -> list[dict]:
     order = {CRITICAL: 0, WARNING: 1, UNKNOWN: 2, OK: 3}
-    return sorted(rows, key=lambda r: (order[r["status"]], r["cluster"]))
+    return sorted(rows, key=lambda r: (order[r["status"]], order[r["workload"]], r["cluster"]))
 
 
-def _notes(rows: list[dict], skipped: dict | None, trend: dict | None) -> list[str]:
-    out = ["**Critical**: at least one P0 (or a resource over its limit, when there is no report). **Warning**: no P0, but a "
-           "P1, a high resource or the cache near a limit. **OK**: none of these. **Unknown**: nothing found, but part of the data is missing.",
+def _notes(rows: list[dict], skipped: dict | None, trend: dict | None, usage: dict | None) -> list[str]:
+    out = ["**Global status**: critical with a resource over its limit or a P0, warning with the cache near a limit. P1 findings do not change it.",
+           "**Hardware**: CPU, memory, cache and disk only. **Workload**: findings of the reports, critical with a P0, warning with a P1. "
+           "**Unknown**: nothing found, but part of the data is missing.",
            "CPU, memory, cache and disk: highest peak of the day on the worst node. Cache is the closest of three limits "
            "(defaults: fill 95%, dirty 20%, updates 10%). Disk is the I/O queue depth, not free space."]
     if trend:
@@ -227,6 +312,11 @@ def _notes(rows: list[dict], skipped: dict | None, trend: dict | None) -> list[s
                    + ("" if all(trend["complete"]) else " \\*: some clusters have no report for that day, the total is partial."))
     else:
         out.append("P0 evolution: shown once at least two of the last 8 days have reports.")
+    out.append("Resource evolution: highest peak of all the clusters, then the hardware status of each cluster; \"-\" means no metrics for that day. "
+               "Cache turns orange sooner for dirty fill and updates (by default from 75% of their limit) than for cache fill (95%)."
+               + (" ~: day judged on hourly metrics (Atlas keeps finer ones for 48 hours), so its CPU, memory and disk peaks can look "
+                  "higher than on recent days, and its cache peaks lower." if any(usage["hourly"]) and not all(usage["hourly"]) else "")
+               if usage else "Resource evolution: shown once at least two of the last 8 days have metrics.")
     unseen = [r["cluster"] for r in rows if r["cache"]["missing"]]
     if unseen:  # clusters without any cache value already say "not measured"
         what = sorted({m for r in rows for m in r["cache"]["missing"]})
@@ -249,7 +339,7 @@ def _links(rows: list[dict], base: str, pdf: bool = False) -> dict:
 
 
 def render(rows: list[dict], day: str, project: str, base: str, skipped: dict | None = None,
-           trend: dict | None = None) -> str:
+           trend: dict | None = None, usage: dict | None = None) -> str:
     """Markdown of the page; ``base``: folder of the page, links are relative to it."""
     from .project_pdf import day_label, total_p0
     worst, counts = global_status(rows)
@@ -258,14 +348,16 @@ def render(rows: list[dict], day: str, project: str, base: str, skipped: dict | 
     def name(row):
         return f"[{row['cluster']}]({links[row['cluster']]})" if row["cluster"] in links else row["cluster"]
     p1 = sum(r["p1"] for r in rows)
-    out = [f"# Project status {day}", "", f"{SIGNS[worst]} **Global status: {worst}.** {len(rows)} clusters: {counts}. "
-           f"**{total_p0(rows)} P0**, **{p1} P1**.", "",
-           "| Cluster | Status | P0 | P1 | CPU | Memory | Cache | Disk |", "|---|---|---|---|---|---|---|---|"]
-    levels = {0: OK, 1: WARNING, 2: CRITICAL, None: UNKNOWN}
+    out = [f"# Project status {day}", "", f"{SIGNS[worst]} **Global status: {worst}.** {len(rows)} clusters: {counts}.", ""]
+    for title, key, more in (("Hardware", "hardware", ""), ("Workload", "workload", f" **{total_p0(rows)} P0**, **{p1} P1**.")):
+        worst, counts = global_status(rows, key)
+        out.append(f"- {SIGNS[worst]} **{title}: {worst}.** {counts}.{more}")
+    out += ["", "| Cluster | Global status | Workload | P0 | P1 | CPU | Memory | Cache | Disk |", "|---" * 9 + "|"]
     for row in rows:
-        out.append(f"| {name(row)} | {SIGNS[row['status']]} {row['status']} | {_p0_cell(row['p0'])} | "
+        out.append(f"| {name(row)} | {SIGNS[row['status']]} {row['status']} | {SIGNS[row['workload']]} {row['workload']} | "
+                   f"{_p0_cell(row['p0'])} | "
                    f"{row['p1'] if row['p0']['known'] else 'not available'} | "
-                   + " | ".join(f"{SIGNS[levels[row[r]['level']]]} {row[r]['text']}" for r in RESOURCES) + " |")
+                   + " | ".join(f"{SIGNS[LEVELS[row[r]['level']]]} {row[r]['text']}" for r in RESOURCES) + " |")
     if trend:
         def line(title, values, marks=None):
             return f"| {title} | " + " | ".join("-" if v is None else f"{v}{'' if not marks or marks[i] else ' *'}"
@@ -273,18 +365,33 @@ def render(rows: list[dict], day: str, project: str, base: str, skipped: dict | 
         out += ["", "## P0 evolution", "", "| Cluster | " + " | ".join(map(day_label, trend["days"])) + " |",
                 "|---" * (len(trend["days"]) + 1) + "|", line("**All clusters**", trend["total"], trend["complete"]),
                 *(line(r["cluster"], trend["clusters"][r["cluster"]]) for r in rows)]
+    if usage:
+        head = "| " + " | ".join(usage_labels(usage, day_label)) + " |"
+        moves = {r["cluster"]: resource_change(usage["clusters"][r["cluster"]]) for r in rows}
+        last = any(moves.values())  # no column when no day can be compared with the one before
+        out += ["", "## Resource evolution", "", "| Highest peak " + head, "|---" * (len(usage["days"]) + 1) + "|"]
+        for r in RESOURCES:
+            out.append(f"| {TITLES[r]} ({limit_label(r, usage['limits'])}) | " + " | ".join(
+                "-" if p is None else f"{SIGNS[LEVELS[p['level']]]} {peak_label(r, p['value'])}" for p in usage["peaks"][r]) + " |")
+        out += ["", "| Hardware status " + head + (" Since the day before |" if last else ""),
+                "|---" * (len(usage["days"]) + 1 + last) + "|"]
+        for r in rows:
+            line = usage["clusters"][r["cluster"]]
+            out.append(f"| {r['cluster']} | " + " | ".join(
+                "-" if d is None else f"{SIGNS[d['status']]} {', '.join(d['issues']) or d['status']}" for d in line)
+                + (f" | {moves[r['cluster']] or '-'} |" if last else " |"))
     todo = [(r, d) for r in rows if (d := _details(r))]
     if todo:
         out += ["", "## What needs attention", "",
                 *(f"- {SIGNS[r['status']]} **{name(r)}**: {' '.join(d)}" for r, d in todo)]
-    out += ["", "## How to read this page", "", *(f"- {t}" for t in _notes(rows, skipped, trend))]
+    out += ["", "## How to read this page", "", *(f"- {t}" for t in _notes(rows, skipped, trend, usage))]
     if project:
         out.append(f"- Project: {project}.")
     return "\n".join(out) + "\n"
 
 
 # ----------------------------------------------------------------------------- entry point
-def _write_pdf(config, store, key: str, rows, day, project, base, skipped, trend) -> dict:
+def _write_pdf(config, store, key: str, rows, day, project, base, skipped, trend, usage) -> dict:
     from . import project_pdf, report_pdf_export as export
     if not export.enabled(config):
         return {"pdf_status": "disabled"}
@@ -296,8 +403,8 @@ def _write_pdf(config, store, key: str, rows, day, project, base, skipped, trend
     with tempfile.TemporaryDirectory(prefix="project-pdf-") as tmp:
         local = Path(tmp) / f"{NAME}.pdf"
         pages = project_pdf.build(local, rows=rows, day=day, project=project, links=_links(rows, base, pdf=True),
-                                  status=global_status(rows)[0], trend=trend, details={r["cluster"]: _details(r) for r in rows},
-                                  notes=_notes(rows, skipped, trend), source_name=f"{NAME}.md")
+                                  trend=trend, usage=usage, details={r["cluster"]: _details(r) for r in rows},
+                                  notes=_notes(rows, skipped, trend, usage), source_name=f"{NAME}.md")
         return {"pdf": store.upload(str(local), key, export.CONTENT_TYPE, {"source": f"{NAME}.md"}),
                 "pdf_status": "ok", "pdf_pages": pages}
 
@@ -314,12 +421,12 @@ def run(config: dict, result: dict, store=None) -> dict | None:
     configs = {name: handler.cluster_config(config, name) for name in clusters}
     stores = [(name, cfg, store or get_store(cfg)) for name, cfg in configs.items()]
     rows = [cluster_status(name, cfg, own, day, (clusters[name] or {}).get("status")) for name, cfg, own in stores]
-    trend = history(stores, day, rows)
+    trend, usage = history(stores, day, rows, config)
     base = f"{Layout.from_config(config).day(day)}/{FOLDER}"
     store = store or get_store(config)
     project = " \u00b7 ".join(filter(None, (str(config.get(k) or "") for k in ("group_name", "group_id"))))
-    args = (rows, day, project, base, result.get("skipped_shared_clusters"), trend)
-    out = {"status": global_status(rows)[0], "clusters": {r["cluster"]: r["status"] for r in rows},
+    args = (rows, day, project, base, result.get("skipped_shared_clusters"), trend, usage)
+    out = {**{k: global_status(rows, k)[0] for k in ("status", "hardware", "workload")}, "clusters": {r["cluster"]: r["status"] for r in rows},
            "p0": sum(len(r["p0"]["open"]) + len(r["p0"]["in_progress"]) for r in rows), "p1": sum(r["p1"] for r in rows),
            "markdown": store.put_text(f"{base}/{NAME}.md", render(*args), "text/markdown; charset=utf-8")}
     try:

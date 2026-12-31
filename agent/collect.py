@@ -29,7 +29,9 @@ def plan(days: list[str], report_day: str, config: dict, everything: bool = Fals
     """``{"day", "logs": bool, "observability": None | "all" | [kinds]}`` of the days to collect, report day first.
 
     The report compares the logs with the day before and the same day one week earlier, and the query statistics
-    with the ``observability_history_days`` previous days. Metrics and index advice are read for its own day only."""
+    with the ``observability_history_days`` previous days. Metrics and index advice are read for its own day only, but
+    the project status page (no cluster selected) shows the resources of the week before: metrics of these days too."""
+    from .project_summary import HISTORY_DAYS
     from .report_stage import BASELINES
     days = sorted(set(days), reverse=True)
     if everything:
@@ -38,8 +40,9 @@ def plan(days: list[str], report_day: str, config: dict, everything: bool = Fals
     history = config.get("observability_history_days")
     history = 2 if history is None else int(history)
     stats = {shift(report_day, -n) for n in range(1, history + 1)}
-    out = [{"day": d, "logs": d in logs,
-            "observability": ALL if d == report_day else ["query_stats"] if d in stats else None} for d in days]
+    usage = set() if config.get("cluster_name") else {shift(report_day, -n) for n in range(1, HISTORY_DAYS)}
+    kinds = lambda d: [k for k, wanted in (("metrics", usage), ("query_stats", stats)) if d in wanted] or None  # noqa: E731
+    out = [{"day": d, "logs": d in logs, "observability": ALL if d == report_day else kinds(d)} for d in days]
     return [p for p in out if p["logs"] or p["observability"]]
 
 
@@ -207,7 +210,8 @@ def main(argv=None) -> int:
     for step in steps:
         what = ["logs"] if step["logs"] else []
         if args.observability and step["observability"]:
-            what.append("all observability data" if step["observability"] == ALL else "query statistics")
+            what += ["all observability data"] if step["observability"] == ALL else \
+                [{"query_stats": "query statistics"}.get(k, k) for k in step["observability"]]
         print(f"  {step['day']}: {', '.join(what)}")
     if not args.dry_run:
         Run(config, args.issues, args.observability)(steps)

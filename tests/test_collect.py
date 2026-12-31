@@ -20,13 +20,19 @@ DAYS = [f"2026-12-{d}" for d in range(22, 30)]
 
 class PlanTest(unittest.TestCase):
     def test_only_what_the_report_reads(self):
-        steps = {s["day"]: (s["logs"], s["observability"]) for s in collect.plan(DAYS, "2026-12-29", {})}
+        steps = {s["day"]: (s["logs"], s["observability"]) for s in collect.plan(DAYS, "2026-12-29", {"cluster_name": "a"})}
         self.assertEqual(steps, {"2026-12-29": (True, "all"), "2026-12-28": (True, ["query_stats"]),
                                  "2026-12-27": (False, ["query_stats"]), "2026-12-22": (True, None)})
 
+    def test_a_project_also_needs_the_metrics_of_the_week(self):
+        steps = {s["day"]: (s["logs"], s["observability"]) for s in collect.plan(["2026-12-21", *DAYS], "2026-12-29", {})}
+        self.assertEqual(steps, {"2026-12-29": (True, "all"), "2026-12-28": (True, ["metrics", "query_stats"]),
+                                 "2026-12-27": (False, ["metrics", "query_stats"]), "2026-12-22": (True, ["metrics"]),
+                                 **{f"2026-12-{d}": (False, ["metrics"]) for d in range(23, 27)}})
+
     def test_history_setting(self):
         for history, expected in ((0, {"2026-12-29"}), (4, {f"2026-12-{d}" for d in range(25, 30)})):
-            steps = collect.plan(DAYS, "2026-12-29", {"observability_history_days": history})
+            steps = collect.plan(DAYS, "2026-12-29", {"observability_history_days": history, "cluster_name": "a"})
             self.assertEqual({s["day"] for s in steps if s["observability"]}, expected)
 
     def test_everything(self):
@@ -59,13 +65,13 @@ class RunTest(unittest.TestCase):
                 done.append((event["log_date"], config["cluster_name"], event["stage"], config.get("observability_kinds")))
             return {}, []
         self.run_units(collect.plan(DAYS, "2026-12-29", {}), stage)
-        self.assertEqual(len(done), 2 * (3 * 2 + 3))
+        self.assertEqual(len(done), 2 * (3 * 2 + 8))
         order = [d[:3] for d in done]
         for day in ("2026-12-29", "2026-12-28", "2026-12-22"):
             for c in "ab":
                 self.assertLess(order.index((day, c, "download")), order.index((day, c, "extract")))
         self.assertGreater(peak[0], 3)
-        self.assertIn(("2026-12-27", "a", "observability", ["query_stats"]), done)
+        self.assertIn(("2026-12-27", "a", "observability", ["metrics", "query_stats"]), done)
         self.assertIn(("2026-12-29", "a", "observability", None), done)
 
     def test_failure_is_recorded_and_the_rest_continues(self):

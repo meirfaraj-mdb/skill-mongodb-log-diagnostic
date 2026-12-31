@@ -78,10 +78,12 @@ class ProjectSummary(unittest.TestCase):
                      nodes={"n0": metrics(cpu=96, memory=82, disk=14)})
         out, text = self.page(["calm", "dirty", "busy"], skipped_shared_clusters={"free": "M0"})
         self.assertEqual(out["clusters"], {"calm": "OK", "dirty": "Warning", "busy": "Critical"})
-        self.assertIn("**Global status: Critical.** 3 clusters: 1 critical, 1 warning, 1 OK. **1 P0**, **1 P1**.", text)
-        self.assertEqual(self.row(text, "busy"), ["busy", "C:Critical", "1", "1", "C:96%", "C:82%",
+        self.assertIn("**Global status: Critical.** 3 clusters: 1 critical, 1 warning, 1 OK.", text)
+        self.assertIn("**Hardware: Critical.** 1 critical, 1 warning, 1 OK.", text)
+        self.assertIn("**Workload: Critical.** 1 critical, 2 OK. **1 P0**, **1 P1**.", text)
+        self.assertEqual(self.row(text, "busy"), ["busy", "C:Critical", "C:Critical", "1", "1", "C:96%", "C:82%",
                                                  "O:cache fill 80.0% (limit 95%)", "C:queue 14.0"])
-        self.assertEqual(self.row(text, "dirty")[6], "W:dirty fill 17.0% (limit 20%)")
+        self.assertEqual(self.row(text, "dirty")[7], "W:dirty fill 17.0% (limit 20%)")
         self.assertIn("Cache dirty fill 17.0% (limit 20%) on `n1`", text)
         self.assertIn("P0: High CPU usage on n0", text)
         self.assertNotIn("**[calm]", text)
@@ -119,8 +121,8 @@ class ProjectSummary(unittest.TestCase):
         out, text = self.page({"a": {}, "noreport": {}, "gone": {"status": "skipped_no_data"},
                                "bad": {"status": "failed", "error": "x"}})
         self.assertEqual(set(out["clusters"].values()), {"Unknown"})
-        self.assertEqual(self.row(text, "| [a]")[4:], ["U:not measured"] * 4)
-        self.assertEqual(self.row(text, "noreport")[2:4], ["not available"] * 2)
+        self.assertEqual(self.row(text, "| [a]")[5:], ["U:not measured"] * 4)
+        self.assertEqual(self.row(text, "noreport")[3:5], ["not available"] * 2)
         self.assertIn("The run failed", text)
         self.assertIn("No stored data for this day", text)
 
@@ -130,16 +132,83 @@ class ProjectSummary(unittest.TestCase):
         self.cluster("b", tracked=[{**item, "status": "ignored"}])
         out, text = self.page(["a", "b"])
         self.assertEqual(out["clusters"], {"a": "Critical", "b": "OK"})
-        self.assertEqual(self.row(text, "| [a]")[2], "1 (1 in progress)")
+        self.assertEqual(self.row(text, "| [a]")[3], "1 (1 in progress)")
 
-    def test_status_follows_p1_and_a_limit_reached_without_report(self):
+    def test_global_status_follows_the_hardware_and_p0_and_the_workload_p0_and_p1(self):
         self.cluster("p1", "| P1 | COLLSCAN on shop.orders | x |\n| P1 | COLLSCAN on shop.users | x |\n")
         self.cluster("hot", nodes={"n0": metrics(cpu=97)}, report=False)
+        self.cluster("near", nodes={"n0": metrics(dirty=17)})
+        self.cluster("query", "| P0 | COLLSCAN on shop.orders | x |\n")
         self.cluster("ok")
-        out, text = self.page(["p1", "hot", "ok"])
-        self.assertEqual(out["clusters"], {"p1": "Warning", "hot": "Critical", "ok": "OK"})
-        self.assertEqual((out["p0"], out["p1"]), (0, 2))
-        self.assertEqual(self.row(text, "[p1]")[3], "2")
+        out, text = self.page(["p1", "hot", "near", "query", "ok"])
+        self.assertEqual({c: self.row(text, f"{c}]" if c != "hot" else "hot")[1:3] for c in out["clusters"]}, {
+            "p1": ["O:OK", "W:Warning"], "hot": ["C:Critical", "U:Unknown"], "near": ["W:Warning", "O:OK"],
+            "query": ["C:Critical", "C:Critical"], "ok": ["O:OK", "O:OK"]})
+        self.assertEqual((out["status"], out["hardware"], out["workload"], out["p0"], out["p1"]), ("Critical", "Critical", "Critical", 1, 2))
+        self.assertEqual(self.row(text, "[p1]")[4], "2")
+        self.assertNotIn("**[p1]", text)  # nothing to do at once
+
+    def test_only_p1_everywhere_is_a_green_project(self):
+        self.cluster("a", "| P1 | COLLSCAN on shop.orders | x |\n")
+        self.cluster("b")
+        out, text = self.page(["a", "b"])
+        self.assertEqual((out["status"], out["hardware"], out["workload"]), ("OK", "OK", "Warning"))
+        self.assertIn(f"{ps.SIGNS['OK']} **Global status: OK.**", text)
+
+    def test_incomplete_report_is_not_ok(self):
+        self.cluster("a", failed=[{"node": "n1"}])
+        self.cluster("b")
+        self.assertEqual(self.row(self.page(["a", "b"])[1], "[a]")[1:3], ["U:Unknown", "U:Unknown"])
+
+    def test_resource_evolution(self):
+        for back, (cpu, dirty) in enumerate(((96, 17), (60, 17), (40, 3))):
+            self.cluster("a", nodes={"n0": metrics(cpu=cpu, dirty=dirty), "n1": metrics()}, DAY=shift(DAY, -back), report=not back)
+        self.cluster("b", nodes={"n0": metrics(cpu=30, memory=80)})
+        self.cluster("b", nodes={"n0": None}, DAY=shift(DAY, -1), report=False)
+        out, text = self.page(["a", "b"])
+        self.assertEqual(out["pdf_status"], "ok", out)
+        self.assertNotIn("## P0 evolution", text)  # one day with a report; metrics are enough here
+        c, w, o = (ps.SIGNS[k] for k in ("Critical", "Warning", "OK"))
+        self.assertIn("| Highest peak | Sun 25 Oct | Mon 26 Oct | Tue 27 Oct |", text)
+        self.assertIn(f"| CPU (limit 90%) | {o} 40% | {o} 60% | {c} 96% |", text)
+        self.assertIn(f"| Memory (limit 75%) | {o} 50% | {o} 50% | {c} 80% |", text)
+        self.assertIn(f"| Cache (% of the closest limit) | {o} 84% | {w} 85% | {w} 85% |", text)
+        self.assertIn(f"| a | {o} OK | {w} Cache | {c} CPU, Cache | worse |", text)
+        self.assertIn(f"| b | - | - | {c} Memory | - |", text)
+
+    def test_days_with_hourly_metrics_only_are_marked_and_not_compared(self):
+        """As collected by default: metrics without logs or report, hourly after 48 hours."""
+        for name in "ab":
+            self.cluster(name)
+            layout = Layout.from_config(handler.cluster_config(self.config, name))
+            for back in (1, 2):
+                self.store.put_text(layout.observability(shift(DAY, -back), "n0", "metrics"),
+                                    json.dumps({**metrics(cpu=95), "window": {"granularity": "PT1H"}}), "x")
+        out, text = self.page(["a", "b"])
+        self.assertEqual(out["pdf_status"], "ok", out)
+        self.assertIn("| Highest peak | ~Sun 25 Oct | ~Mon 26 Oct | Tue 27 Oct |\n", text)
+        self.assertIn(f"| a | {ps.SIGNS['Critical']} CPU | {ps.SIGNS['Critical']} CPU | {ps.SIGNS['OK']} OK |\n", text)
+        self.assertNotIn("Since the day before", text)
+        self.assertIn("~: day judged on hourly metrics", text)
+        self.assertNotIn("## P0 evolution", text)
+
+    def test_limits_of_the_configuration_are_shown(self):
+        self.config["resource_thresholds"] = {"memory_percent": 90}
+        for back in (0, 1):
+            self.cluster("a", nodes={"n0": metrics(memory=80)}, DAY=shift(DAY, -back))
+        self.cluster("b")
+        out, text = self.page(["a", "b"])
+        self.assertEqual(out["status"], "OK")
+        self.assertIn("| Memory (limit 90%) |", text)
+
+    def test_change_of_the_hardware_status(self):
+        day = lambda status, *issues: {"status": status, "issues": list(issues), "hourly": False}  # noqa: E731
+        for expected, line in (("same", [day("OK"), day("OK")]), ("worse", [day("OK"), day("Warning", "Cache")]),
+                               ("worse", [day("Critical", "CPU"), day("Critical", "CPU", "Memory")]),
+                               ("better", [day("Critical", "CPU"), day("OK")]), (None, [None, day("OK")]),
+                               (None, [day("OK"), day("Unknown")]), (None, [day("OK")]),
+                               (None, [{**day("Critical", "CPU"), "hourly": True}, day("OK")])):
+            self.assertEqual(ps.resource_change(line), expected, line)
 
     def week(self):
         """a: 1 P0 more each day; b: no report two days before."""
@@ -168,11 +237,11 @@ class ProjectSummary(unittest.TestCase):
         self.week()
         self.config["group_name"] = "Shop <prod> & co"
         out, _ = self.page(["a", "b"])
-        self.assertEqual((out["pdf_status"], out["pdf_pages"]), ("ok", 1))
+        self.assertEqual((out["pdf_status"], out["pdf_pages"]), ("ok", 2))
         from pypdf import PdfReader
-        page = PdfReader(str(self.root / PDF)).pages[0]
-        text = page.extract_text()
-        for expected in ("GLOBAL STATUS", "P1 FINDINGS", "+1 since the day before", "P0 evolution", "Shop <prod> & co",
+        pages = PdfReader(str(self.root / PDF)).pages
+        page, text = pages[0], "".join(p.extract_text() for p in pages)
+        for expected in ("GLOBAL STATUS", "HARDWARE", "WORKLOAD", "FINDINGS", "Resource evolution", "limit 75%", "+1 since the day before", "P0 evolution", "Shop <prod> & co",
                          "shop.cw", "and 1 more", "How to read this page"):
             self.assertIn(expected, text)
         drawn = page.get_contents().get_data().decode("latin-1")
@@ -211,7 +280,7 @@ class ProjectSummary(unittest.TestCase):
         layout = Layout.from_config(handler.cluster_config(self.config, "a"))
         self.store.put_text(layout.report(DAY, "n0", "mongodb", "resource-investigation.json"),
                             json.dumps({"cpu": {"status": "no_data"}}), "x")
-        self.assertEqual(self.row(self.page(["a", "b"])[1], "[a]")[6], "C:dirty fill 22.0% (limit 20%)")
+        self.assertEqual(self.row(self.page(["a", "b"])[1], "[a]")[7], "C:dirty fill 22.0% (limit 20%)")
 
     def test_pdf_disabled_or_failing_keeps_the_markdown(self):
         self.cluster("a")

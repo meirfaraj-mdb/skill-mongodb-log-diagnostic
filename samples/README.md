@@ -56,17 +56,19 @@ Observability reruns reuse what is already stored: a node's `metrics/metrics.jso
 
 Enter `YYYY-MM-DD`, a day count `N` (the last N days ending yesterday), or leave it blank/`yesterday`. Reports and notifications run for the last day only.
 
-With a day count, `--all-reports` writes the reports of every day, oldest first, so the project status page shows the P0 evolution of the whole period. It makes as many times the model calls as there are days; days already reported are kept on a rerun. Notifications are sent for the last day only. The first days have fewer comparisons, because the logs before the period are not collected. At the end, the script lists how many clusters have a report for each day.
+With a day count, `--all-reports` writes the reports of every day, oldest first, so the project status page shows the P0 and resource evolution of the whole period. It makes as many times the model calls as there are days; days already reported are kept on a rerun. Notifications are sent for the last day only. The first days have fewer comparisons, because the logs before the period are not collected. At the end, the script lists how many clusters have a report for each day.
 
 Without it, only what the report of the last day reads is collected:
 
 | Day                                      | Collected                                         |
 | ---------------------------------------- | ------------------------------------------------- |
 | Report day                               | logs, metrics, query statistics, index advice     |
-| The day before                           | logs, query statistics                            |
-| Two days before                          | query statistics                                  |
-| Same day one week earlier                | logs                                              |
-| The other days                           | nothing                                           |
+| The day before                           | logs, metrics, query statistics                   |
+| Two days before                          | metrics, query statistics                         |
+| Same day one week earlier                | logs, metrics                                     |
+| The other days of that week              | metrics                                           |
+
+The metrics of the days before are for the resource evolution of the project status page: they are collected only when no cluster is selected.
 
 Run the script with `--collect-all` to collect every day completely without reporting them (or export `MONGODB_LOG_DIAG_COLLECT_ALL=true`). `--all-reports` includes it. It is also what happens when the report provider is `none`. Files already stored are kept. To see the plan without collecting anything: `python -m agent.collect --days 2026-12-22 2026-12-28 2026-12-29 --observability --dry-run`.
 

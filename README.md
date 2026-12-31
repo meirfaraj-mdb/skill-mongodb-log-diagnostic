@@ -143,7 +143,15 @@ When no cluster is selected and the project has more than one, the run ends with
 - `<prefix>/<day>/project/reports/project-summary.md`
 - `<prefix>/<day>/project/reports/project-summary.pdf` (skipped with `MONGODB_LOG_DIAG_PDF_EXPORT=false`)
 
-It gives the global status, then the status (green OK, orange warning, red critical), P0 and P1 counts, CPU, memory, cache and disk of each cluster, with links to the cluster summaries. P0 findings are named; P1 are only counted. When at least two of the last 8 days have reports, it also shows the P0 evolution day by day, for the project and for each cluster. A day without a report is shown as missing, not as 0. It is built from the stored results, with no extra model or Atlas call. Run `--stage cluster-summary` to write it again for a day already reported.
+It shows three statuses (green OK, orange warning, red critical), for the project and for each cluster:
+
+| Status | Critical | Warning |
+|---|---|---|
+| Global | a resource over its limit, or a P0 | the cache near a limit |
+| Hardware | CPU, memory, cache or disk over its limit | the cache near a limit |
+| Workload | a P0 | a P1, no P0 |
+
+A P1 never changes the global status. When nothing is found but data is missing, the status is Unknown, not OK. The page also has the P0 and P1 counts, CPU, memory, cache and disk of each cluster, with links to the cluster summaries. P0 findings are named; P1 are only counted. When at least two of the last 8 days have reports, it also shows the P0 evolution day by day, for the project and for each cluster. With metrics for at least two of these days, it shows the resource evolution too: the highest peak of each resource against its limit, and the hardware status of each cluster. Atlas keeps 5-minute metrics for 48 hours: older days, marked `~`, are judged on hourly data and are not directly comparable with recent ones, unless they were collected while recent. A day without data is shown as missing, not as 0 or OK. It is built from the stored results, with no extra model or Atlas call. Run `--stage cluster-summary` to write it again for a day already reported.
 
 ## Documentation map
 

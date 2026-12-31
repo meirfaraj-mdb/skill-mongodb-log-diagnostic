@@ -1,4 +1,4 @@
-"""PDF of the project status page: figures of the day, status table, P0 evolution, then the P0 details.
+"""PDF of the project status page: figures of the day, status table, P0 and resource evolution, then the P0 details.
 
 Drawn with the theme, fonts and page frame of the ``report-pdf`` skill. The status signs are drawn, not typed: no
 usual text font has coloured signs. Data and texts come from :mod:`agent.project_summary`; nothing is read here.
@@ -10,7 +10,7 @@ from datetime import date
 
 RED, ORANGE, GREEN, GREY = "#C62828", "#E8750A", "#1E8E3E", "#889397"
 SIGNS = {"Critical": RED, "Warning": ORANGE, "OK": GREEN, "Unknown": GREY}
-LEVELS = {0: "OK", 1: "Warning", 2: "Critical", None: "Unknown"}
+SOFT = {"Critical": "#E39A9A", "Warning": "#F3BC8B", "OK": "#A9D3B6"}  # the days before
 HEAT = ((5, "#8E1616", "#FFFFFF"), (3, "#D14343", "#FFFFFF"), (2, "#F4B4B4", "#001E2B"), (1, "#FBDEDE", "#001E2B"),
         (0, "#E6F4EA", "#1E6B34"))  # P0 of a cluster in one day: at least, background, text
 
@@ -20,10 +20,11 @@ def day_label(day: str, sep: str = " ") -> str:
     return f"{d:%a}{sep}{d.day} {d:%b}"
 
 
-def build(path, *, rows: list[dict], day: str, project: str, links: dict, status: str, trend: dict | None,
+def build(path, *, rows: list[dict], day: str, project: str, links: dict, trend: dict | None, usage: dict | None,
           details: dict, notes: list[str], source_name: str) -> int:
     """Write the PDF; returns the number of pages. ``rows`` are sorted, ``links``: cluster -> relative link."""
     from . import report_pdf_export
+    from .project_summary import LEVELS, RESOURCES, TITLES, global_status, limit_label, peak_label, resource_change, usage_labels
     skill = report_pdf_export._skill()
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4, landscape
@@ -80,8 +81,8 @@ def build(path, *, rows: list[dict], day: str, project: str, links: dict, status
             self.p.drawOn(self.canv, self.size + 5, 0)
 
     class Cards(Flowable):
-        """Global status, clusters by status, P0 and P1 of the day."""
-        H = 50
+        """Global, hardware and workload status with the clusters in each state, then the findings of the day."""
+        H = 58
 
         def wrap(self, width, height):
             self.width = width
@@ -90,44 +91,49 @@ def build(path, *, rows: list[dict], day: str, project: str, links: dict, status
         def draw(self):
             c, gap = self.canv, 8
             w = (self.width - 3 * gap) / 4
-            p0, before = total_p0(rows), change(trend["total"], trend["complete"]) if trend else None
-            for i, label in enumerate(("GLOBAL STATUS", f"{len(rows)} CLUSTERS", "P0 FINDINGS", "P1 FINDINGS")):
+            for i, (label, key) in enumerate((("GLOBAL STATUS", "status"), ("HARDWARE", "hardware"), ("WORKLOAD", "workload"),
+                                              ("FINDINGS", None))):
                 x = i * (w + gap)
                 c.setFillColor(tone("#F5F7F7"))
                 c.roundRect(x, 0, w, self.H, 4, stroke=0, fill=1)
-                accent = {0: SIGNS[status], 2: RED if p0 else GREEN}.get(i)
-                if accent:
-                    c.setFillColor(tone(accent))
+                worst = global_status(rows, key)[0] if key else None
+                if i == 0:
+                    c.setFillColor(tone(SIGNS[worst]))
                     c.rect(x, 0, 3, self.H, stroke=0, fill=1)
                 c.setFillColor(muted)
                 c.setFont(font["bold"], 7)
-                c.drawString(x + 12, self.H - 14, label)
-                if i == 0:
-                    draw_sign(c, status, x + 12, 11, 18)
-                    c.setFillColor(tone(SIGNS[status]))
-                    c.setFont(font["bold"], 17)
-                    c.drawString(x + 36, 14, status)
-                elif i == 1:
+                c.drawString(x + 12, self.H - 13, label)
+                if key:
+                    draw_sign(c, worst, x + 12, 23, 15)
+                    c.setFillColor(tone(SIGNS[worst]))
+                    c.setFont(font["bold"], 15)
+                    c.drawString(x + 32, 25, worst)
                     at = x + 12
                     for name in SIGNS:
-                        count = sum(r["status"] == name for r in rows)
+                        count = sum(r[key] == name for r in rows)
                         if count:
-                            draw_sign(c, name, at, 14, 12)
+                            draw_sign(c, name, at, 7, 8)
+                            text = f"{count} cluster{'s' if count > 1 else ''}" if at == x + 12 else str(count)
                             c.setFillColor(dark)
-                            c.setFont(font["bold"], 15)
-                            c.drawString(at + 16, 14.5, str(count))
-                            at += 24 + c.stringWidth(str(count), font["bold"], 15)
-                else:
-                    known = [r["p0" if i == 2 else "p1"] for r in rows if r["p0"]["known"]]
-                    text = "-" if not known else str(p0 if i == 2 else sum(known))
-                    c.setFillColor(tone(RED) if i == 2 and p0 else dark)
-                    c.setFont(font["bold"], 20)
-                    c.drawString(x + 12, 12, text)
-                    if i == 2 and before is not None:
-                        c.setFillColor(muted)
-                        c.setFont(font["regular"], 8)
-                        c.drawString(x + 18 + c.stringWidth(text, font["bold"], 20), 13,
-                                     f"{before:+d} since the day before" if before else "same as the day before")
+                            c.setFont(font["regular"], 8.5)
+                            c.drawString(at + 11, 8, text)
+                            at += 21 + c.stringWidth(text, font["regular"], 8.5)
+                    continue
+                known, at = [r for r in rows if r["p0"]["known"]], x + 12
+                for name, count, ink in (("P0", total_p0(rows), RED), ("P1", sum(r["p1"] for r in rows), None)):
+                    text = str(count) if known else "-"
+                    c.setFillColor(tone(ink) if ink and count else dark)
+                    c.setFont(font["bold"], 17)
+                    c.drawString(at, 24, text)
+                    at += c.stringWidth(text, font["bold"], 17) + 4
+                    c.setFillColor(muted)
+                    c.setFont(font["regular"], 9)
+                    c.drawString(at, 24, name)
+                    at += 30
+                before = change(trend["total"], trend["complete"]) if trend else None
+                if before is not None:
+                    c.setFont(font["regular"], 8)
+                    c.drawString(x + 12, 8, f"P0: {before:+d} since the day before" if before else "P0: same as the day before")
 
     def name_cell(r):
         name = skill._esc(skill.clean_text(r["cluster"]))
@@ -140,14 +146,15 @@ def build(path, *, rows: list[dict], day: str, project: str, links: dict, status
             count = total_p0([r]) if key == "p0" else r["p1"]
             return Paragraph(str(count), style("n" + key, 10, bool(count), tone(RED) if count and key == "p0" else
                                                dark if count else muted, alignment=1))
-        data = [[Paragraph(t, head) for t in ("Cluster", "Status")]
+        data = [[Paragraph(t, head) for t in ("Cluster", "Global status", "Workload")]
                 + [Paragraph(t, style("headc", 8, True, colors.white, alignment=1)) for t in ("P0", "P1")]
                 + [Paragraph(t, head) for t in ("CPU", "Memory", "Cache", "Disk")]]
         for r in rows:
-            data.append([Paragraph(name_cell(r), strong), Signed(r["status"], r["status"], strong), number(r, "p0"), number(r, "p1"),
+            data.append([Paragraph(name_cell(r), strong), Signed(r["status"], r["status"], strong),
+                         Signed(r["workload"], r["workload"], body), number(r, "p0"), number(r, "p1"),
                          *(Signed(LEVELS[r[k]["level"]], skill._esc(r[k]["text"]), body, 7)
                            for k in ("cpu", "memory", "cache", "disk"))])
-        t = Table(data, colWidths=[width * x for x in (.22, .11, .05, .05, .12, .12, .20, .13)], repeatRows=1)
+        t = Table(data, colWidths=[width * x for x in (.21, .11, .10, .045, .045, .09, .09, .20, .11)], repeatRows=1)
         t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), dark), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                                ("LINEBELOW", (0, 1), (-1, -1), .5, rule), ("TOPPADDING", (0, 0), (-1, -1), 4),
                                ("BOTTOMPADDING", (0, 0), (-1, -1), 4), ("LEFTPADDING", (0, 0), (-1, -1), 6),
@@ -219,6 +226,79 @@ def build(path, *, rows: list[dict], day: str, project: str, links: dict, status
             return [KeepTogether([*lead, t])]
         return [CondPageBreak(200), *lead, t]
 
+    class Peaks(Flowable):
+        """One small chart per resource: highest peak of all the clusters each day, and its limit."""
+        H = 78
+
+        def wrap(self, width, height):
+            self.width = width
+            return width, self.H
+
+        def draw(self):
+            c, gap = self.canv, 14
+            numbers = usage_labels(usage, lambda d: str(int(d[-2:])))
+            w = (self.width - 3 * gap) / 4
+            for i, r in enumerate(RESOURCES):
+                x, peaks, limit = i * (w + gap), usage["peaks"][r], usage["limits"][r]
+                c.setFillColor(dark)
+                c.setFont(font["bold"], 8.5)
+                c.drawString(x, self.H - 10, TITLES[r] + (" (I/O queue)" if r == "disk" else ""))
+                c.setFillColor(muted)
+                c.setFont(font["regular"], 7)
+                c.drawRightString(x + w, self.H - 10, limit_label(r, usage["limits"]))
+                top, step = max([limit, *(p["value"] for p in peaks if p)]) * 1.05 or 1, w / len(peaks)
+                c.setStrokeColor(tone(GREY))
+                c.setLineWidth(.6)
+                c.setDash(2, 2)
+                c.line(x, 11 + 38 * limit / top, x + w, 11 + 38 * limit / top)
+                c.setDash()
+                for n, p in enumerate(peaks):
+                    mid, last = x + step * (n + .5), n == len(peaks) - 1
+                    c.setFillColor(muted)
+                    c.setFont(font["regular"], 6.5)
+                    c.drawCentredString(mid, 2, numbers[n])
+                    if p is None:
+                        c.drawCentredString(mid, 13, "-")
+                        continue
+                    h, name = 38 * p["value"] / top, LEVELS[p["level"]]
+                    c.setFillColor(tone((SIGNS if last else SOFT)[name]))
+                    c.rect(mid - step * .32, 11, step * .64, max(h, .6), stroke=0, fill=1)
+                    text, face = peak_label(r, p["value"]).rstrip("%"), font["bold" if last or p["level"] else "regular"]
+                    size = c.stringWidth(text, face, 7) + 2
+                    c.setFillColor(colors.white)  # keeps the number readable over the limit line
+                    c.rect(mid - size / 2, 11 + max(h, .6) + 1.5, size, 7, stroke=0, fill=1)
+                    c.setFillColor(dark)
+                    c.setFont(face, 7)
+                    c.drawCentredString(mid, 11 + max(h, .6) + 2.5, text)
+                c.setStrokeColor(rule)
+                c.line(x, 11, x + w, 11)
+
+    def usage_evolution(width):
+        days = usage["days"]
+        moves = {r["cluster"]: resource_change(usage["clusters"][r["cluster"]]) for r in rows}
+        first, tail = width * .21, width * .10 * any(moves.values())  # no column when no day can be compared
+        step = (width - first - tail) / len(days)
+        middle = style("hm", 8, True, colors.white, alignment=1)
+        data = [[Paragraph("Hardware status", head), *(Paragraph(d, middle) for d in usage_labels(usage, day_label)), Paragraph("1-day change", middle)]]
+        cell = style("cell", 7.5)
+        for r in rows:
+            line = usage["clusters"][r["cluster"]]
+            kind = moves[r["cluster"]]
+            ink = {"worse": RED, "better": GREEN}.get(kind, GREY)
+            data.append([Paragraph(skill._esc(skill.clean_text(r["cluster"])), body),
+                         *(Paragraph("-", style("nd", 8, color=muted)) if d is None else
+                           Signed(d["status"], ", ".join(d["issues"]) or d["status"], cell, 7) for d in line),
+                         Paragraph({"same": "=", None: ""}.get(kind, kind), style("u" + ink, 8.5, ink != GREY, tone(ink), alignment=1))])
+        if not tail:
+            data = [line[:-1] for line in data]
+        t = Table(data, colWidths=[first, *[step] * len(days), *[tail] * bool(tail)], repeatRows=1)
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), dark), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                               ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                               ("LEFTPADDING", (0, 0), (0, -1), 6), ("LEFTPADDING", (1, 1), (len(days), -1), 8),
+                               ("RIGHTPADDING", (1, 1), (len(days), -1), 2), ("LINEBELOW", (0, 1), (-1, -1), .5, rule)]))
+        lead = [Paragraph("Resource evolution", title), Paragraph("Highest peak of all the clusters, per day", small), Spacer(1, 3), Peaks(), Spacer(1, 6)]
+        return [KeepTogether([*lead, t])] if len(rows) <= 16 else [CondPageBreak(220), *lead, t]
+
     def attention(width):
         lines = [[Signed(r["status"], name_cell(r), strong), [Paragraph(inline(t), body) for t in details[r["cluster"]]]]
                  for r in rows if details.get(r["cluster"])]
@@ -238,7 +318,8 @@ def build(path, *, rows: list[dict], day: str, project: str, links: dict, status
         name = f"Project status {day}"
         story = [skill._Banner(name, skill._esc(skill.clean_text(project)), f"Generated {_now()} from the stored reports and metrics"),
                  Spacer(1, 8), Cards(), Spacer(1, 8), status_table(width),
-                 *(evolution(width) if trend else []), *attention(width), Spacer(1, 8),
+                 *(evolution(width) if trend else []),
+                 *(usage_evolution(width) if usage else []), *attention(width), Spacer(1, 8),
                  KeepTogether([Paragraph("How to read this page", style("nt", 8, True, muted, spaceAfter=2)),
                                *(Paragraph(inline(t), small) for t in notes)])]
         doc = skill._Doc(target, pagesize=size, title=name, author="MongoDB log diagnostic agent", subject=source_name,
