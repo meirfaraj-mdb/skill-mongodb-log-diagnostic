@@ -11,6 +11,7 @@ from . import summary_findings
 from . import notifications as _notifications
 from . import runtime_diagnostics as diag
 from .common import Layout, browser_links, logger, shift
+from .llm import ModelConnectionLost
 from .skills import diagnostic_skill_dir
 
 BASELINES = (("n-1", -1, "yesterday"), ("n-8", -7, "one week ago"))
@@ -1704,7 +1705,10 @@ def _notifications_missing(config: dict, store, layout, log_date: str) -> bool:
 
 def _node_failure(store, layout, log_date, host, name, error, config, failed) -> dict | None:
     """Record a failed node report and store its fallback report (None when that fails too)."""
-    logger.error("Report failed for %s/%s", host, name, exc_info=error)
+    if isinstance(error, ModelConnectionLost):
+        logger.warning("Report of %s/%s not finished: %s", host, name, error)
+    else:
+        logger.error("Report failed for %s/%s", host, name, exc_info=error)
     failed.append({"node": host, "log_name": name, "error": str(error)[:1000]})
     try:
         return write_fallback_report(store, layout, log_date, host, name, error, config)
@@ -1922,8 +1926,9 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
                                                               summary_only, steps, tracked)
         except Exception as exc:
             summary_errors["extract"] = f"{type(exc).__name__}: {str(exc)[:500]}"
-            logger.exception("Cluster summary (extract) failed step=%s error_type=%s error=%s source=%s",
-                             steps.name, type(exc).__name__, str(exc)[:300], source)
+            logger.error("Cluster summary (extract) failed step=%s error_type=%s error=%s source=%s",
+                         steps.name, type(exc).__name__, str(exc)[:300], source,
+                         exc_info=not isinstance(exc, ModelConnectionLost))
             if source == "extract":
                 raise
         finally:
@@ -1939,8 +1944,8 @@ def _run(config: dict, log_date: str, store, llm, summary_only: bool) -> dict:
             summary_errors["node_reports"] = f"{type(exc).__name__}: {str(exc)[:500]}"
             if source == "node_reports":
                 raise
-            logger.exception("Node-report cluster summary failed error_type=%s error=%s", type(exc).__name__,
-                             str(exc)[:300])
+            logger.error("Node-report cluster summary failed error_type=%s error=%s", type(exc).__name__,
+                         str(exc)[:300], exc_info=not isinstance(exc, ModelConnectionLost))
     generated = bool(regenerated or cluster_uri or node_reports_uri)
     if cluster_uri or node_reports_uri:
         track.save_items(store, layout.cluster_report(log_date, track.FILE), tracked.items)

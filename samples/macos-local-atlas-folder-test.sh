@@ -808,6 +808,12 @@ if [[ -z "${MONGODB_LOG_DIAG_EXTRACT_WORKERS:-}" ]]; then
     export MONGODB_LOG_DIAG_EXTRACT_WORKERS="$(( cpus < 12 ? cpus : 12 ))"
   fi
 fi
+# An idle Mac goes to sleep, which cuts the downloads and the model calls. Ends with this script; closing the lid still
+# puts the Mac to sleep.
+if command -v caffeinate >/dev/null; then
+  caffeinate -i -w $$ >/dev/null 2>&1 &
+  note "This Mac stays awake until the script ends (keep the lid open; the screen can turn off)"
+fi
 note "Collecting from Atlas into the selected bucket"
 (
   if [[ "$ENABLE_OBSERVABILITY" == yes ]]; then

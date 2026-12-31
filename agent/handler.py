@@ -10,6 +10,7 @@ from . import (clusters as project_clusters, download_stage, extract_stage, obse
                skills)
 from . import redaction
 from .common import logger
+from .llm import ModelConnectionLost
 from .providers import load_config
 
 _CONFIG = None
@@ -126,7 +127,10 @@ def run_all_clusters(event: dict, config: dict) -> dict:
             if isinstance(error, atlas.NoMatchingHosts):
                 logger.warning("Cluster %s has no data-bearing process: skipped", name)
                 return {"prefix": cfg["prefix"], "status": "skipped_no_hosts"}, False, []
-            logger.exception("Cluster %s failed", name)
+            if isinstance(error, ModelConnectionLost):
+                logger.warning("Cluster %s not finished: %s", name, error)
+            else:
+                logger.exception("Cluster %s failed", name)
             return {"prefix": cfg["prefix"], "status": "failed",
                     "error": f"{type(error).__name__}: {str(error)[:500]}"}, True, []
 

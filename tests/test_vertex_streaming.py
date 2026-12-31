@@ -106,10 +106,10 @@ class VertexClaudeStreaming(unittest.TestCase):
     def test_truncated_stream_raises_instead_of_half_report(self):
         lines = claude_events("abc")
         lines = lines[:lines.index("event: message_delta")]  # connection cut before the stop reason
-        resp = StreamResponse(lines)
-        with self.assertRaises(ConnectionError):
-            VertexLLM(CLAUDE, session=StreamSession([resp])).generate("S", "U")
-        self.assertTrue(resp.closed)
+        cut = [StreamResponse(lines) for _ in range(3)]
+        with self.assertRaises(ConnectionError), patch("agent.llm.time.sleep"):
+            VertexLLM(CLAUDE, session=StreamSession(cut)).generate("S", "U")
+        self.assertTrue(all(resp.closed for resp in cut))
 
     def test_stream_error_event_raises(self):
         lines = sse(("error", {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}))
@@ -168,8 +168,8 @@ class VertexGeminiStreaming(unittest.TestCase):
 
     def test_truncated_stream_raises(self):
         lines = gemini_events("abcdef")[:-2]  # last chunk (with finishReason) never arrives
-        with self.assertRaisesRegex(ConnectionError, "before finishReason"):
-            VertexLLM(GEMINI, session=StreamSession([StreamResponse(lines)])).generate("S", "U")
+        with self.assertRaisesRegex(ConnectionError, "before finishReason"), patch("agent.llm.time.sleep"):
+            VertexLLM(GEMINI, session=StreamSession([StreamResponse(lines) for _ in range(3)])).generate("S", "U")
 
     def test_safety_block_keeps_existing_error(self):
         lines = sse((None, {"candidates": [{"finishReason": "SAFETY"}]}))

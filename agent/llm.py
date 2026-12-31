@@ -23,6 +23,7 @@ reached with the standard library. No batch API or prompt-cache marker.
 """
 from __future__ import annotations
 
+import http.client
 import inspect
 import json
 import os
@@ -38,6 +39,22 @@ from urllib import request as urlrequest
 
 from . import llm_batch
 from .common import logger
+
+class ModelConnectionLost(ConnectionError):
+    """The connection to the model was cut on every attempt. The message says it all: logged without a traceback."""
+
+
+# requests' errors and socket errors are OSError. JSONDecodeError: the stream stopped in the middle of an event.
+_CUT = (OSError, http.client.HTTPException, json.JSONDecodeError)
+CUT_WAITS = (5, 20)  # seconds before the 2nd and the 3rd attempt: after a sleep the network needs a moment
+LONG_ATTEMPT_SECONDS = 600  # a cut after this time (without the sleep) is tried again only once
+
+
+def _asleep(wall: float, awake: float) -> str:
+    """The monotonic clock stops while a computer sleeps, the wall clock does not."""
+    slept = (time.time() - wall) - (time.monotonic() - awake)
+    return f" (this computer was asleep for about {slept / 60:.0f} min)" if slept >= 60 else ""
+
 
 CONTINUE = "Continue the report exactly where you stopped.\nDo not repeat content."
 DEFAULT_REPORT_MAX_TOKENS = 32000
@@ -242,6 +259,22 @@ class VertexLLM:
                 f"/publishers/{self.publisher}/models/{self.model}:{method}")
 
     def _post(self, body: dict) -> dict:
+        """One model answer. A cut connection (computer asleep, Wi-Fi or VPN change, proxy) is normal on calls that
+        take minutes: the same call is sent again, with one log line. HTTP and model errors are raised at once."""
+        for attempt in range(1, len(CUT_WAITS) + 2):
+            wall, awake = time.time(), time.monotonic()
+            try:
+                return self._post_once(body)
+            except _CUT as error:
+                took, asleep = time.monotonic() - awake, _asleep(wall, awake)
+                if attempt > len(CUT_WAITS) or (attempt > 1 and took > LONG_ATTEMPT_SECONDS):
+                    raise ModelConnectionLost(f"connection to the model cut {attempt} times{asleep}, last error "
+                                              f"{type(error).__name__}: {str(error)[:200]}") from error
+                logger.warning("Connection to the model cut after %.0f s%s: nothing is lost, sending the request again "
+                               "in %d s (%s)", took, asleep, CUT_WAITS[attempt - 1], type(error).__name__)
+                time.sleep(CUT_WAITS[attempt - 1])
+
+    def _post_once(self, body: dict) -> dict:
         """Send a Vertex request without logging prompts or arbitrary headers."""
         url = self._url()
         stream = self.stream
@@ -256,9 +289,10 @@ class VertexLLM:
             else:
                 resp = self._send(url, json=body, timeout=self.timeout)
         except Exception as exc:
-            logger.error("Vertex request transport failed project=%s location=%s model=%s endpoint=%s elapsed_seconds=%.1f error_type=%s",
-                         self.project, self.location, self.model, url,
-                         time.monotonic() - started, type(exc).__name__)
+            log = logger.info if isinstance(exc, _CUT) else logger.error  # _post says what happens next
+            log("Vertex request transport failed project=%s location=%s model=%s endpoint=%s elapsed_seconds=%.1f error_type=%s",
+                self.project, self.location, self.model, url,
+                time.monotonic() - started, type(exc).__name__)
             raise
         try:
             return self._handle_response(resp, url, started, stream)
@@ -318,9 +352,10 @@ class VertexLLM:
             try:
                 data = self._read_stream(resp, content_type)
             except Exception as exc:  # truncated stream, read timeout, reset, stream error event
-                logger.error("Vertex stream failed project=%s location=%s model=%s endpoint=%s elapsed_seconds=%.1f request_id=%s error_type=%s",
-                             self.project, self.location, self.model, url,
-                             time.monotonic() - started, request_id, type(exc).__name__)
+                log = logger.info if isinstance(exc, _CUT) else logger.error
+                log("Vertex stream failed project=%s location=%s model=%s endpoint=%s elapsed_seconds=%.1f request_id=%s error_type=%s",
+                    self.project, self.location, self.model, url,
+                    time.monotonic() - started, request_id, type(exc).__name__)
                 raise
         else:
             data = resp.json()
