@@ -10,6 +10,15 @@ choose_atlas_storage() {
   case "$STORAGE_PROVIDER" in
     local)
       prompt LOCAL_BUCKET "Local folder to emulate the bucket" "$HOME/Downloads/mongodb-log-local-bucket"
+      # The shell does not expand a typed "~". Earlier versions then created a folder named "~" here: keep using it.
+      if [[ "$LOCAL_BUCKET" == "~/"* ]]; then
+        if [[ -d "./$LOCAL_BUCKET" ]]; then
+          note "Using the existing folder $PWD/$LOCAL_BUCKET (a folder named '~', not your home folder)"
+          LOCAL_BUCKET="./$LOCAL_BUCKET"
+        else
+          LOCAL_BUCKET="$HOME/${LOCAL_BUCKET:2}"
+        fi
+      fi
       mkdir -p "$LOCAL_BUCKET"; LOCAL_BUCKET="$(cd "$LOCAL_BUCKET" && pwd)"; BUCKET="$LOCAL_BUCKET"
       ;;
     s3)

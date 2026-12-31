@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from agent import download_stage, extract_stage
+from agent import download_stage, extract_stage, freshness
 from agent.common import EXTRACT_FILES, Layout
 from agent.providers import LocalStore
 
@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp:
     done = extract_stage.group_logs([entries[0]])[0]
     store.put_text(layout.extract(DATE, "node-0", "mongodb", extract_stage.MANIFEST), json.dumps(
         {"version": 1, "parser_version": extract_stage.extractor_version(Path(tmp)),
-         "source_keys": done["source_keys"]}), "application/json")
+         "source_keys": done["source_keys"], "source_ids": freshness.log_ids(store, done["source_keys"])}), "application/json")
     with patch.object(extract_stage, "validate_skill_bundle", side_effect=AssertionError("should not validate")):
         skipped = extract_stage.extract_one(store, layout, DATE, entries[0], 1000, Path(tmp), True)
     assert skipped["status"] == "skipped_existing"

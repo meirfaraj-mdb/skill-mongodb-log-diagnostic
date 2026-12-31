@@ -77,8 +77,23 @@ class RunTest(unittest.TestCase):
             return None, [{"stage": "download", "cluster": "a", "item": None, "issue": "boom"}] if failed else []
         issues = self.run_units([{"day": "2026-12-29", "logs": True, "observability": "all"}], stage, observability=False)
         self.assertEqual(len(issues), 1)
-        self.assertEqual(sorted(seen), ["download", "download", "extract", "extract"])
+        # a is tried a second time once everything else is done; b is not run again
+        self.assertEqual(sorted(seen), ["download"] * 3 + ["extract"] * 3)
         self.assertEqual(json.loads(self.issues.read_text())["issue"], "boom")
+
+
+    def test_second_attempt_clears_the_issue(self):
+        calls = []
+
+        def stage(event, config=None):
+            calls.append((config["cluster_name"], event["stage"]))
+            failed = calls.count(("a", "observability")) == 1 and calls[-1] == ("a", "observability")
+            return None, [{"stage": "observability", "cluster": "a", "item": None, "issue": "cut"}] if failed else []
+        issues = self.run_units([{"day": "2026-12-29", "logs": True, "observability": "all"}], stage)
+        self.assertEqual(issues, [])
+        self.assertFalse(self.issues.exists())
+        self.assertEqual(calls.count(("a", "observability")), 2)
+        self.assertEqual(len(calls), 7)
 
 
 class LimitsTest(unittest.TestCase):

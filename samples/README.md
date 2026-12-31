@@ -118,6 +118,20 @@ The script never stops on a failed step. The report and notify stages run throug
 
 Rerun the same day to fill the gaps: the steps that already completed are skipped.
 
+**Interrupted downloads.** A connection cut in the middle of a log is normal on large files. The partial file is dropped and the download starts again, up to 5 times, with one warning line each time. What still fails is tried once more when everything else is collected.
+
+**Out-of-date data.** Each stored result records what it was built from, so a rerun redoes only what needs it:
+
+| Stored | Redone when |
+| ------ | ----------- |
+| Log | missing, empty, damaged (found by the extraction), not the size that was downloaded, or downloaded before its day was over |
+| Extract | its log was downloaded again, or the extractor has a new version |
+| Metrics | the day was not over, or some calls failed (429, 5xx, network) |
+| Node report | partial, its log was downloaded again, or metrics or query statistics that were missing are now there |
+| Cluster summary | one of its node reports changed |
+
+The records are `<log>.gz.receipt.json`, `source-files.json` and `report-inputs.json`. Results of an older version have none: they are kept, and only a log that is damaged, empty or downloaded before the end of its day is redone. A log older than 30 days is not replaced for an unfinished day, because Atlas no longer has all of it.
+
 ### Token cost
 
 Three settings reduce what the model calls cost:

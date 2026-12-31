@@ -108,6 +108,10 @@ class SplitBucketStore:
         store, physical = self._route(key)
         return store.size(physical)
 
+    def modified(self, key):
+        store, physical = self._route(key)
+        return store.modified(physical)
+
     def get_text(self, key):
         store, physical = self._route(key)
         return store.get_text(physical)

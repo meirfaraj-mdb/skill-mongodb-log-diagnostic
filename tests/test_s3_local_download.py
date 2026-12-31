@@ -26,10 +26,13 @@ class FakeS3:
             error = RuntimeError("not found")
             error.response = {"Error": {"Code": "404"}}
             raise error
+        return {"ContentLength": len(self.objects[(Bucket, Key)])}
     def upload_file(self, filename, bucket, key, ExtraArgs=None):
         if key == self.fail_key:
             raise RuntimeError("AccessDenied: s3:PutObject")
         self.objects[(bucket, key)] = Path(filename).read_bytes()
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(self.objects[(Bucket, Key)])}
     def put_object(self, Bucket, Key, Body, **extra):  # streaming upload (< 8 MiB part)
         if Key == self.fail_key:
             raise RuntimeError("AccessDenied: s3:PutObject")
@@ -44,7 +47,7 @@ class FakeAtlasClient:
         return {"results": [{"hostname": f"node-{i}", "typeName": "REPLICA_SECONDARY"} for i in range(2)]}
     def download_log(self, group, host, log, start, end):
         self.calls.append(host)
-        return io.BytesIO(b"gzip content")
+        return io.BytesIO(b"\x1f\x8bgzip content")
 
 DATE = "2026-09-29"
 s3 = FakeS3()
@@ -62,7 +65,7 @@ with patch("agent.skills.aws_storage") as aws:
         first = download_stage.run(CFG, DATE, store=store, client=client)
         assert len(first["logs"]) == 2
         assert all(x["location"].startswith("s3://test-bucket/") for x in first["logs"])
-        assert len(s3.objects) == 2
+        assert len(s3.objects) == 4  # each log and its receipt
         repeat = download_stage.run(CFG, DATE, store=store, client=client)
         assert all(x["status"] == "skipped_existing" for x in repeat["logs"])
         assert client.calls == ["node-0", "node-1"]

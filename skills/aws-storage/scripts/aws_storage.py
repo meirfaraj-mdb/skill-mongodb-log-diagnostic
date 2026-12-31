@@ -107,6 +107,9 @@ class S3Store:
     def size(self, key: str) -> int:
         return int(self.s3.head_object(Bucket=self.bucket, Key=key)["ContentLength"])
 
+    def modified(self, key: str) -> float:
+        return self.s3.head_object(Bucket=self.bucket, Key=key)["LastModified"].timestamp()
+
     def list_keys(self, prefix: str) -> list[str]:
         keys: list[str] = []
         for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix):

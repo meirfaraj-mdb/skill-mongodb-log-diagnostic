@@ -63,6 +63,9 @@ class GCSStore:
     def size(self, key: str) -> int:
         return int(self.bucket.get_blob(key).size)
 
+    def modified(self, key: str) -> float:
+        return self.bucket.get_blob(key).updated.timestamp()
+
     def list_keys(self, prefix: str) -> list[str]:
         return [b.name for b in self.client.list_blobs(self.bucket_name, prefix=prefix)]
 

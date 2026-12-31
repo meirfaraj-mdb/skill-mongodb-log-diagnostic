@@ -12,7 +12,7 @@ CFG = normalize_config({"atlas_public_key": "p", "atlas_private_key": "s",
 
 class Broken(io.BytesIO):
     def __init__(self):
-        super().__init__(b"partial")
+        super().__init__(b"\x1f\x8bpartial")
     def read(self, n=-1):
         data = super().read(n)
         if not data:
@@ -29,7 +29,7 @@ class Atlas:
         return {"results": [{"hostname": "node-0", "typeName": "REPLICA_SECONDARY"}]}
     def download_log(self, *args):
         self.calls += 1
-        return Broken() if self.calls == 1 else io.BytesIO(b"complete gzip data")
+        return Broken() if self.calls == 1 else io.BytesIO(b"\x1f\x8bcomplete gzip data")
 
 class S3:
     def __init__(self): self.uploads=[]; self.objects={}
@@ -52,7 +52,8 @@ s3=S3(); atlas=Atlas(); store=mod.S3Store("test", client=s3)
 with patch("skill_mongodb_atlas_logs_atlas_logs.time.sleep", return_value=None):
     result=download_stage.run(CFG, "2026-09-29", store=store, client=atlas)
 assert atlas.calls == 2
-assert len(s3.uploads) == 1, "partial Atlas body reached S3"
-assert list(s3.objects.values()) == [b"complete gzip data"]
+logs = [k for k in s3.uploads if k.endswith(".gz")]
+assert len(logs) == 1 and s3.uploads == [logs[0], logs[0] + ".receipt.json"], "partial Atlas body reached S3"
+assert s3.objects[logs[0]] == b"\x1f\x8bcomplete gzip data"
 assert result["logs"][0]["status"] == "downloaded"
 print("S3 stream staging and Atlas stream reset retry passed")

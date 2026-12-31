@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from . import diffing, finding_groups, offline_cve, priority_rules, query_shapes, report_parallel, summary_links
+from . import diffing, finding_groups, freshness, offline_cve, priority_rules, query_shapes, report_parallel, summary_links
 from . import summary_findings
 from . import notifications as _notifications
 from . import runtime_diagnostics as diag
@@ -516,6 +516,7 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
     current, cur_key = _load_extract(store, layout, log_date, host_dir, log_name, "extractionOccurence.json")
     if current is None:
         raise FileNotFoundError(cur_key)
+    inputs = freshness.report_inputs(store, layout, log_date, host_dir, log_name)
     current_file = "extractionOccurence.json"
     config = config or {}
     rules = rules or priority_rules.load_rules(config)
@@ -719,7 +720,7 @@ def prepare_node_report(store, layout, log_date, host_dir, log_name, max_chars,
             "baselines": baselines, "diffs": diffs, "diff_doc": diff_doc, "decisions": decisions,
             "analysis": analysis, "findings": findings, "metrics_payload": metrics_payload,
             "offline_cves": offline_cves, "offline_server_cves": offline_server_cves,
-            "observability": observability}
+            "observability": observability, "inputs": inputs}
 
 
 def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> dict:
@@ -835,6 +836,9 @@ def finish_node_report(store, layout, ctx: dict, report_md: str, steps=None) -> 
         layout.report(log_date, host_dir, log_name, "priority-decisions.json"),
         json.dumps({**decisions, "enforcement": rule_result}, indent=2, default=str), "application/json")
     track.save_items(store, layout.report(log_date, host_dir, log_name, track.FILE), tracked)
+    if ctx.get("inputs"):  # after the report: a run stopped in between writes it again, never keeps an old one
+        store.put_text(layout.report(log_date, host_dir, log_name, freshness.REPORT_INPUTS),
+                       json.dumps(ctx["inputs"], indent=2), "application/json")
     steps.done()
     logger.info("Node report stored node=%s/%s uri=%s", host_dir, log_name, uploads["report"])
     return {"node": host_dir, "log_name": log_name, "current_file": current_file, "max_input_chars": max_chars,
@@ -1601,8 +1605,8 @@ def node_report_state(store, layout, log_date: str, host: str, name: str) -> tup
     """(stored result to reuse, reason). Checked node by node before any skip.
 
     Only a complete report is reused (reason ``complete``). Anything else is regenerated:
-    ``missing``, ``unreadable``, ``empty``, or ``partial`` (the deterministic fallback written after a
-    model error, recognised by its ``Partial report.`` marker).
+    ``missing``, ``unreadable``, ``empty``, ``partial`` (the deterministic fallback written after a
+    model error, recognised by its ``Partial report.`` marker), or out of date (:func:`freshness.report_stale`).
     """
     key = layout.report(log_date, host, name, "report.md")
     if not store.exists(key):
@@ -1617,6 +1621,9 @@ def node_report_state(store, layout, log_date: str, host: str, name: str) -> tup
         return None, "empty"
     if PARTIAL_REPORT_MARKER in text[:5000]:
         return None, "partial"
+    stale = freshness.report_stale(store, layout, log_date, host, name)
+    if stale:
+        return None, stale
     return result, "complete"
 
 

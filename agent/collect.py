@@ -71,6 +71,7 @@ class Run:
         self._lock, self._done, self._total = threading.Lock(), 0, 0
         self.seconds = dict.fromkeys(CLUSTERS, 0.0)
         self.issues: list[dict] = []
+        self._units: dict[tuple, tuple] = {}  # (day, cluster, stage) -> (config, issues of its last run)
 
     def _unit(self, stage: str, day: str, cluster: str, config: dict):
         started = time.monotonic()
@@ -79,10 +80,31 @@ class Run:
             took = time.monotonic() - started
             self._done += 1
             self.seconds[stage] += took
-            self.issues += issues
-            resilient_run.append_issues(self.issues_file, day, issues)
+            self._units[day, cluster, stage] = (config, issues)
             print(f"  [{self._done}/{self._total}] {day} {stage:<13} {cluster or 'cluster'}: "
                   f"{'done' if not issues else f'{len(issues)} issue(s)'} in {took:.0f} s", flush=True)
+
+    def _second_pass(self) -> None:
+        """What still fails once everything else is done is tried again: a network cut often lasts longer than the
+        retries of one step. The download runs again before an extraction, to replace a damaged log."""
+        failed = {(day, cluster, "observability" if stage == "observability" else "logs")
+                  for (day, cluster, stage), (_, issues) in self._units.items() if issues}
+        if not failed:
+            return
+        print(f"==> Second attempt for {len(failed)} unfinished item(s); what is already stored is kept", flush=True)
+        self._done, self._total = 0, sum(1 if kind == "observability" else 2 for *_, kind in failed)
+
+        def again(item):
+            day, cluster, kind = item
+            for stage in (("observability",) if kind == "observability" else ("download", "extract")):
+                self._unit(stage, day, cluster, self._units[day, cluster, stage][0])
+        with ThreadPoolExecutor(4, thread_name_prefix="second-pass") as pool:
+            list(pool.map(again, sorted(failed)))
+
+    def _record_issues(self) -> None:
+        for (day, _, _), (_, issues) in sorted(self._units.items(), key=lambda u: tuple(map(str, u[0]))):
+            self.issues += issues
+            resilient_run.append_issues(self.issues_file, day, issues)
 
     def __call__(self, steps: list[dict]) -> list[dict]:
         delay = float(resilient_run._int_env("MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS", 5))
@@ -116,13 +138,16 @@ class Run:
             for future in second:
                 if future is not None:
                     future.result()
+            self._second_pass()
         except KeyboardInterrupt:
+            self._record_issues()
             # Stop now, without waiting for the downloads in progress (they restart on the next run), and die from
             # the signal: a shell script then stops too instead of going on with the report.
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGINT)
         for pool in pools.values():
             pool.shutdown()
+        self._record_issues()
         print(f"==> Collection finished in {(time.monotonic() - started) / 60:.1f} min "
               f"({', '.join(f'{k} {v / 60:.1f}' for k, v in self.seconds.items())} min of work, overlapped)", flush=True)
         return self.issues

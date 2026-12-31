@@ -17,10 +17,12 @@ import threading
 import sys
 import tempfile
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from . import freshness
 from .common import EXTRACT_FILES, WORK_DIR, Layout, logger
 from .skills import diagnostic_skill_dir
 
@@ -119,6 +121,14 @@ def _streams(keys):
 BLOCK = 1024 * 1024
 
 
+class DamagedLog(RuntimeError):
+    """A stored log that is truncated or not a valid gzip file."""
+
+    def __init__(self, key: str, error):
+        super().__init__(f"damaged log {key.rsplit('/', 3)[-3]}/{Path(key).name} ({error if isinstance(error, str) else f'{type(error).__name__}: {error}'})")
+        self.key = key
+
+
 def _open_source(store, key, work):
     """Yield a binary reader over one source object's *decompressed* bytes.
 
@@ -160,7 +170,10 @@ sequence are concatenated with nothing inserted. Memory stays bounded."""
         for key in sequence:
             for incoming in _open_source(store, key, work):
                 while True:
-                    block = incoming.read(BLOCK)
+                    try:
+                        block = incoming.read(BLOCK)
+                    except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+                        raise DamagedLog(key, error) from error
                     if not block:
                         break
                     last = block[-1:]
@@ -271,6 +284,10 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
     manifest_key = layout.extract(log_date, host_dir, log_name, MANIFEST)
     # parser_version: an extract written by an older extractor (e.g. pre-1.4 "$db: ?" shapes) is redone.
     expected = {"version": 1, "parser_version": extractor_version(skill_dir), "source_keys": keys}
+    ids = freshness.log_ids(store, keys)  # empty for logs without a receipt
+    for key in keys:
+        if freshness.is_damaged(store, key):  # known from an earlier attempt: not read again
+            raise DamagedLog(key, "not downloaded again yet")
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="extract-", dir=WORK_DIR))
     try:
@@ -280,10 +297,14 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
             try:
                 saved = work / MANIFEST
                 store.download(manifest_key, saved)
-                if json.loads(saved.read_text(encoding="utf-8")) == expected:
+                stored = json.loads(saved.read_text(encoding="utf-8"))
+                stored_ids = stored.pop("source_ids", None)
+                if stored == expected and freshness.logs_changed(stored_ids, ids):
+                    logger.info("Extract of %s is out of date: its log was downloaded again", host_dir)
+                elif stored == expected:
                     logger.info("Skipping completed node extraction for %s (%s files)", host_dir, len(keys))
                     return {**entry, "status": "skipped_existing", "extract": targets}
-            except (OSError, ValueError):
+            except (OSError, ValueError, AttributeError):
                 logger.warning("Unreadable source manifest for %s; re-extracting", host_dir)
         validate_skill_bundle(skill_dir)
         out_dir = work / "out"
@@ -327,7 +348,7 @@ def extract_one(store, layout: Layout, log_date: str, entry: dict, slow_ms: floa
             path = out_dir / key.rsplit("/", 1)[-1]
             uploaded[name] = store.upload(path, key, CONTENT_TYPES.get(path.suffix, "application/gzip"), metadata)
         saved = work / MANIFEST
-        saved.write_text(json.dumps(expected, indent=2), encoding="utf-8")
+        saved.write_text(json.dumps({**expected, **({"source_ids": ids} if ids else {})}, indent=2), encoding="utf-8")
         store.upload(saved, manifest_key, "application/json", metadata)
         return {**entry, "status": "extracted", "extract": targets, "uploaded": uploaded}
     finally:
@@ -516,6 +537,8 @@ def run(config: dict, log_date: str, logs: list[dict] | None = None,
     automatic = (os.environ.get("MONGODB_LOG_DIAG_EXTRACT_NODE_CONCURRENCY", "auto").strip().lower() or "auto") == "auto"
     threads = min(len(nodes), max(parallel, workers)) if automatic else parallel
 
+    from_atlas = config.get("input_mode", "atlas_api") == "atlas_api"  # an existing bucket is never written to
+
     def extract_node(entry):
         node_store = store
         if threads > 1 and own_store:  # one cloud client per thread
@@ -535,6 +558,12 @@ def run(config: dict, log_date: str, logs: list[dict] | None = None,
         for entry, future in zip(nodes, futures):  # results keep the node order
             try:
                 results.append(future.result())
+            except DamagedLog as error:
+                logger.error("Extraction failed for node %s: %s%s", entry["host_dir"], error,
+                             "; the next download replaces it" if from_atlas else "")
+                if from_atlas:
+                    freshness.record_damaged(store, error.key, str(error))
+                failed.append({**entry, "error": str(error)[:1000]})
             except Exception as error:
                 logger.error("Extraction failed for node %s", entry["host_dir"], exc_info=error)
                 failed.append({**entry, "error": str(error)[:1000]})

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from . import skills
@@ -307,6 +308,9 @@ class LocalStore:
     def size(self, key):
         return self._p(key).stat().st_size
 
+    def modified(self, key):
+        return self._p(key).stat().st_mtime
+
     def download(self, key, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(self._p(key).read_bytes())
@@ -328,6 +332,12 @@ class LocalStore:
         target = self._p(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         name = None
+        for old in target.parent.glob(".atlas-upload-*"):  # left by a run that was killed
+            try:
+                if time.time() - old.stat().st_mtime > 3600:
+                    old.unlink()
+            except OSError:
+                pass
         try:
             with tempfile.NamedTemporaryFile(mode="wb", dir=target.parent,
                                              prefix=".atlas-upload-", delete=False) as out:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 import time
 
-from . import skills
+from . import freshness, skills
 from .common import Layout, logger
 
 PROGRESS_BYTES = 10 * 1024 * 1024
@@ -68,18 +68,29 @@ def run(config: dict, log_date: str | None = None, skip_existing: bool = True, s
                     header("Content-Type"), header("Transfer-Encoding"), header("Content-Encoding"),
                     metadata_shape)
         reader = _ProgressReader(fileobj, target)
-        started = time.monotonic()
+        started, wall = time.monotonic(), time.time()
         try:
             location = store.upload_stream(reader, key, "application/gzip", metadata)
-        except Exception:
+        except Exception as error:
+            if atlas.is_interrupted(error):
+                raise  # one line per attempt, written by the Atlas skill with what happens next
             logger.exception("Atlas upload failed target=%s bytes_read=%d elapsed_seconds=%.1f",
                              target, reader.total, time.monotonic() - started)
             raise
         logger.info("Atlas upload complete target=%s bytes_read=%d expected_content_length=%s elapsed_seconds=%.1f",
                     target, reader.total, length, time.monotonic() - started)
+        freshness.record_download(store, key, size=reader.total, sha256=getattr(fileobj, "sha256", None), started=wall,
+                                  window_end=int(metadata["end-date"]))
         return location
 
-    exists = (lambda entry: current_store().exists(key_for(entry))) if skip_existing else None
+    def up_to_date(entry):
+        store, key = current_store(), key_for(entry)
+        state = freshness.log_state(store, key, atlas.day_window(entry["log_date"], config["timezone"])[1])
+        if state not in ("current", "missing"):
+            logger.info("Atlas log stored but downloaded again target=%s reason=%s", store.uri(key), state)
+        return state == "current"
+
+    exists = up_to_date if skip_existing else None
     result = atlas.archive_logs(config, log_date, sink=sink, exists=exists, client=client)
     store = current_store()
     for entry in result["logs"]:

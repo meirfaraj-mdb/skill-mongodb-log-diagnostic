@@ -7,11 +7,13 @@ calls, host selection and day window, without any cloud SDK.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import ssl
 import sys
 import threading
 import time
@@ -19,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPDigestAuthHandler, HTTPPasswordMgrWithDefaultRealm, Request, build_opener
 from zoneinfo import ZoneInfo
@@ -29,6 +31,8 @@ logger = logging.getLogger("atlas_logs")
 # ``cluster_name`` is optional: empty means "every dedicated (M10+) cluster of the project" (see list_clusters).
 REQUIRED_KEYS = ["atlas_public_key", "atlas_private_key", "group_id", "timezone", "api_version"]
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+# A connection cut at any moment: refused, reset, timed out, closed before the answer or in the middle of the body.
+INTERRUPTED = (HTTPException, ConnectionError, TimeoutError, ssl.SSLError, URLError)
 # Label of an Atlas node host name after the cluster prefix: shard-00-00, config-00-01,
 # legacy shard-00-00-ab1cd, private-endpoint variants ... (never another cluster's name).
 _NODE_LABEL_SUFFIX = re.compile(r"^(?:shard|config)-\d+-\d+(?:-[a-z0-9]+)*$")
@@ -62,6 +66,45 @@ def day_window(log_date: str, timezone_name: str) -> tuple[int, int]:
     nxt = d + timedelta(days=1)
     end = datetime(nxt.year, nxt.month, nxt.day, tzinfo=zone)
     return int(start.timestamp()), int(end.timestamp())
+
+
+def is_interrupted(error: BaseException) -> bool:
+    """Worth a new attempt. HTTPError is a URLError, but it is an answer: ``_request`` already retried 429 and 5xx."""
+    return isinstance(error, INTERRUPTED) and not isinstance(error, HTTPError)
+
+
+class NotALog(HTTPException):
+    """Atlas (or a proxy) answered 200 with something else than a gzip file."""
+
+
+class CheckedBody:
+    """Body of a log download that raises when it ends too early, with its ``size`` and ``sha256``.
+
+    http.client detects a cut chunked answer, but returns the short body of a cut Content-Length answer as if it
+    was complete."""
+
+    def __init__(self, response):
+        self.response, self.size, self._sha = response, 0, hashlib.sha256()
+        headers = getattr(response, "headers", None)
+        length = headers.get("Content-Length") if headers is not None else None
+        self.expected = int(length) if str(length or "").isdigit() else None
+
+    def __getattr__(self, name):  # headers, status
+        return getattr(self.response, name)
+
+    @property
+    def sha256(self) -> str:
+        return self._sha.hexdigest()
+
+    def read(self, size=-1):
+        data = self.response.read(size)
+        if not self.size and data and not b"\x1f\x8b".startswith(data[:2]):
+            raise NotALog("the answer is not a gzip file")
+        self.size += len(data)
+        self._sha.update(data)
+        if self.expected is not None and self.size < self.expected and (not data or size is None or size < 0):
+            raise IncompleteRead(b"", self.expected - self.size)
+        return data
 
 
 class AtlasClient:
@@ -108,7 +151,7 @@ class AtlasClient:
                 delay = self._retry_delay(attempt, error.headers.get("Retry-After"))
                 error.close()
                 time.sleep(delay)
-            except URLError as error:
+            except INTERRUPTED as error:
                 last_error = error
                 logger.warning("Atlas network error attempt=%d: %s", attempt, error)
                 if attempt >= self.max_retries:
@@ -118,8 +161,16 @@ class AtlasClient:
 
     def get_json(self, path, query=None):
         url = f"{self.base_url}{path}" + ("?" + urlencode(query) if query else "")
-        with self._request(url, f"application/vnd.atlas.{self.api_version}+json") as resp:
-            return json.load(resp)
+        for attempt in range(1, self.max_retries + 1):
+            resp = self._request(url, f"application/vnd.atlas.{self.api_version}+json")  # with its own retries
+            try:
+                with resp:
+                    return json.load(resp)
+            except INTERRUPTED as error:  # cut while the body was read
+                if attempt >= self.max_retries:
+                    raise
+                logger.warning("Atlas answer interrupted attempt=%d/%d: %s", attempt, self.max_retries, error)
+                time.sleep(self._retry_delay(attempt))
 
     def download_log(self, group_id, host_name, log_name, start_date, end_date):
         path = (f"/groups/{quote(group_id, safe='')}/clusters/{quote(host_name, safe='')}"
@@ -442,7 +493,7 @@ def archive_logs(config: dict, log_date: str | None = None, sink=None, exists=No
                 return {**entry, "status": "skipped_existing"}, entry["relative_path"], None
             metadata = {"cluster": cluster, "host": host, "log-name": log_name,
                         "start-date": str(start), "end-date": str(end)}
-            response = None
+            response = body = None
             started = time.perf_counter()
             try:
                 # An Atlas HTTP response can reset halfway through a long read.
@@ -452,23 +503,29 @@ def archive_logs(config: dict, log_date: str | None = None, sink=None, exists=No
                     try:
                         response = client.download_log(group_id, host, log_name, start, end)
                         with response:
-                            location = sink(entry, response, metadata)
+                            body = CheckedBody(response)
+                            location = sink(entry, body, metadata)
                         break
-                    except (ConnectionResetError, IncompleteRead, TimeoutError, URLError) as interrupted:
-                        if transfer_attempt >= getattr(client, "max_retries", 3):
+                    except INTERRUPTED as interrupted:
+                        if not is_interrupted(interrupted) or transfer_attempt >= getattr(client, "max_retries", 3):
                             raise
-                        logger.warning("Atlas log stream interrupted host=%s log=%s attempt=%d/%d: %s",
-                                       host, log_name, transfer_attempt, getattr(client, "max_retries", 3), interrupted)
+                        logger.warning("Atlas log download cut host=%s log=%s attempt=%d/%d received_mib=%.1f (%s: %s): "
+                                       "starting again", host, log_name, transfer_attempt,
+                                       getattr(client, "max_retries", 3), (body.size if body else 0) / 1024 ** 2,
+                                       type(interrupted).__name__, interrupted)
                         time.sleep(client._retry_delay(transfer_attempt) if hasattr(client, "_retry_delay") else min(2 ** (transfer_attempt - 1), 30))
                     finally:
                         if response is not None:
                             response.close()
                             response = None
+                    body = None
                 return {**entry, "status": "downloaded", "location": location,
                         "elapsed_seconds": round(time.perf_counter() - started, 3)}, None, None
             except Exception as error:
-                logger.exception("Download failed host=%s log=%s", host, log_name)
-                return None, None, {"host": host, "log_name": log_name, "error": str(error)[:500]}
+                # A network failure is explained by its message; the traceback is kept for anything else.
+                logger.error("Download failed host=%s log=%s error=%s: %s", host, log_name, type(error).__name__,
+                             str(error)[:300], exc_info=not is_interrupted(error))
+                return None, None, {"host": host, "log_name": log_name, "error": f"{type(error).__name__}: {error}"[:500]}
             finally:
                 if response is not None:
                     response.close()
@@ -492,8 +549,13 @@ def local_dir_sink(output_dir: str | Path):
     def sink(entry, fileobj, metadata):
         path = root / entry["relative_path"]
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb") as out:
-            shutil.copyfileobj(fileobj, out, 8 * 1024 * 1024)
+        partial = path.with_name(path.name + ".partial")  # a cut download must not look like an archived log
+        try:
+            with partial.open("wb") as out:
+                shutil.copyfileobj(fileobj, out, 8 * 1024 * 1024)
+            os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
         path.with_suffix(".gz.meta.json").write_text(json.dumps(metadata, indent=2))
         return str(path)
     return sink
