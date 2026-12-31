@@ -175,6 +175,7 @@ class AllClustersTest(unittest.TestCase):
         out = handler.run_pipeline({"stage": "download", "log_date": DAY}, config={**BASE, "cluster_name": ""})
         self.assertEqual(list(out["clusters"]), ["prod", "prod-eu", "analytics"])
         keys = self.store.list_keys("atlas-logs/")
+        keys.remove("atlas-logs/project-clusters.json")
         self.assertEqual(len([k for k in keys if k.endswith(".gz")]), 3 + 6 + 2)
         for key in keys:
             cluster, day, host = key.split("/")[1:4]

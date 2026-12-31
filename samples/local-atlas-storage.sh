@@ -118,10 +118,10 @@ show_atlas_storage_outputs() {
     note "Objects under $BUCKET/$PREFIX/$day (or $BUCKET/$PREFIX/<cluster>/$day when every cluster is processed)"
     python - "$day" <<'PY'
 from agent.common import Layout
-from agent.handler import cluster_targets
+from agent.clusters import targets_or_exit
 from agent.providers import load_config, get_store
 import sys
-for _, cfg in cluster_targets(load_config()):
+for _, cfg in targets_or_exit(load_config()):
     store = get_store(cfg)
     for key in store.list_keys(Layout.from_config(cfg).day(sys.argv[1]) + "/"):
         print(store.uri(key))

@@ -107,6 +107,8 @@ Reports, in more detail:
 The script never stops on a failed step. The report and notify stages run through `python -m agent.resilient_run`; `python -m agent.collect` applies the same rules to the download, extraction and observability of each cluster and day:
 
 * A step that raises (Atlas 429/5xx, network, model timeout, an unexpected result) is retried `MONGODB_LOG_DIAG_STEP_RETRIES` times (default `2`), waiting `MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS` (default `5`, growing per attempt). A retry reuses what is already stored (see Reruns above).
+* A refusal (HTTP 401 or 403) is not retried. The message gives the reason sent by Atlas and what to check. With `IP_ADDRESS_NOT_ON_ACCESS_LIST`, add the address shown to the access list of the **API key** (not the network access list of the project), or use the usual network or VPN. The reports still run on what is already stored.
+* The clusters are asked to Atlas once per run, by the collection, and stored in `<prefix>/project-clusters.json`. The extraction, the reports and the notifications read this file. Without it, and if Atlas does not answer, the clusters are the folders that already hold data.
 * With an empty cluster name, only the clusters that failed are retried; the other clusters keep their result.
 * A report step that finished with partial node reports (model error) or without a cluster summary is re-run up to the same number of times. Each re-run regenerates only those node reports and then the summary.
 * What still fails, and partial results (failed host downloads, extracts, node reports, observability errors, notifications, a missing cluster summary), are recorded and listed once at the end:

@@ -88,11 +88,11 @@ class ResilientRunTest(unittest.TestCase):
         calls = {"n": 0}
         real = handler.cluster_targets
 
-        def flaky_targets(config):
+        def flaky_targets(config, refresh=False):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise TimeoutError("atlas /clusters")
-            return real(config)
+            return real(config, refresh)
         with mock.patch.object(handler, "run_pipeline", side_effect=[RuntimeError("HTTP 503 listing clusters"),
                                                                      {"observability": {"status": "completed"}},
                                                                      {"observability": {"status": "completed"}},

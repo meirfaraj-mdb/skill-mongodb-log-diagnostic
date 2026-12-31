@@ -73,6 +73,32 @@ def is_interrupted(error: BaseException) -> bool:
     return isinstance(error, INTERRUPTED) and not isinstance(error, HTTPError)
 
 
+def is_refused(error: BaseException) -> bool:
+    """Atlas answered that this key, or this address, may not do it: a new attempt gets the same answer."""
+    return isinstance(error, HTTPError) and error.code in (401, 403)
+
+
+def explain(error: HTTPError) -> HTTPError:
+    """Put the reason Atlas gives in the body (errorCode, detail) in the message, with what to check."""
+    try:
+        body = json.loads(error.read(20000) or b"{}")
+    except Exception:  # noqa: BLE001 - not JSON, or already closed: the status alone is left
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    code, detail = str(body.get("errorCode") or ""), str(body.get("detail") or "")
+    reason = ": ".join(x for x in (code, detail[:300].rstrip(". ")) if x)
+    hint = ""
+    if error.code == 401:
+        hint = "Check the Atlas public and private key."
+    elif "ACCESS_LIST" in code or "WHITELIST" in code:
+        hint = ("Add this address to the access list of the API key (not the network access list of the project), "
+                "or use the usual network or VPN.")
+    elif error.code == 403:
+        hint = "Check the access list of the API key and its role in this project."
+    error.msg = " - ".join(x for x in (str(error.msg), reason, hint) if x)
+    return error
+
+
 class NotALog(HTTPException):
     """Atlas (or a proxy) answered 200 with something else than a gzip file."""
 
@@ -145,9 +171,11 @@ class AtlasClient:
             except HTTPError as error:
                 last_error = error
                 retryable = error.code in RETRYABLE_HTTP_CODES
-                logger.warning("Atlas HTTP %s attempt=%d retryable=%s", error.code, attempt, retryable)
                 if not retryable or attempt >= self.max_retries:
+                    explain(error)
+                    logger.warning("Atlas HTTP %s attempt=%d: %s", error.code, attempt, error.msg)
                     raise
+                logger.warning("Atlas HTTP %s attempt=%d: trying again", error.code, attempt)
                 delay = self._retry_delay(attempt, error.headers.get("Retry-After"))
                 error.close()
                 time.sleep(delay)
@@ -248,7 +276,7 @@ def shared_tier(cluster: dict) -> str | None:
 
 
 def list_clusters(client, group_id: str, include_paused: bool = False, include_shared: bool = False,
-                  skipped: list | None = None) -> list[str]:
+                  skipped: list | None = None, details: dict | None = None) -> list[str]:
     """Names of the project's clusters usable for log diagnostics.
 
     Skipped (they produce no downloadable logs or observability data):
@@ -256,6 +284,7 @@ def list_clusters(client, group_id: str, include_paused: bool = False, include_s
     - shared tiers below M10 (M0/M2/M5, Flex, Serverless): Atlas log download, metrics and
       Performance Advisor are not available for them.
     When ``skipped`` is a list, one ``{"name", "status", "tier"}`` dict is appended per skipped cluster.
+    When ``details`` is a dict (``target_hosts_cache``), the description of each cluster is kept in it.
     """
     names, page, size = [], 1, 500
     while True:
@@ -279,6 +308,8 @@ def list_clusters(client, group_id: str, include_paused: bool = False, include_s
                     skipped.append({"name": name, "status": "skipped_shared_tier", "tier": tier})
                 continue
             names.append(name)
+            if details is not None:
+                details[CLUSTER, name] = item
         if not batch or len(batch) < size:
             return names
         page += 1
@@ -303,7 +334,10 @@ def _hosts_from_uri(uri: str) -> tuple[list[str], str | None]:
     return [_strip_port(h) for h in hosts_part.split(",") if h.strip()], replica_set
 
 
-def cluster_identity(client, group_id: str, cluster_name: str) -> dict:
+PROCESSES, CLUSTER = "/processes", "/clusters"  # keys of target_hosts_cache, next to the cluster names
+
+
+def cluster_identity(client, group_id: str, cluster_name: str, details: dict | None = None) -> dict:
     """What identifies the processes of ``cluster_name`` in the project's /processes list.
 
     Atlas processes carry no cluster name. They are matched through (1) the host names of
@@ -313,7 +347,8 @@ def cluster_identity(client, group_id: str, cluster_name: str) -> dict:
     """
     hosts, replica_sets = set(), set()
     try:
-        details = client.get_json(f"/groups/{quote(group_id, safe='')}/clusters/{quote(cluster_name, safe='')}")
+        details = details or client.get_json(
+            f"/groups/{quote(group_id, safe='')}/clusters/{quote(cluster_name, safe='')}")
     except HTTPError as error:
         if error.code == 404:
             raise ValueError(f"Cluster {cluster_name!r} was not found in project {group_id}") from error
@@ -437,8 +472,8 @@ def target_hosts(config: dict, client=None) -> list[dict]:
     client = client or AtlasClient(config)
     identity = None
     if cluster and not config.get("hostnames"):
-        identity = cluster_identity(client, config["group_id"], cluster)
-    processes = list_processes(client, config["group_id"])
+        identity = cluster_identity(client, config["group_id"], cluster, (cache or {}).get((CLUSTER, cluster)))
+    processes = (cache or {}).get(PROCESSES) or list_processes(client, config["group_id"])
     if identity is not None:
         identity = expand_identity(identity, processes)
     targets = [p for p in processes

@@ -26,7 +26,7 @@ import os
 import time
 from typing import Callable
 
-from . import redaction
+from . import redaction, skills
 from .common import logger
 
 STAGE_KEYS = ("download", "extract", "observability", "report", "notify")
@@ -98,6 +98,8 @@ def with_retries(label: str, func: Callable[[], dict], retries: int, delay: floa
         except BaseException as error:  # SystemExit from a stage must not stop the sample run either
             errors.append(_error_text(error))
             logger.warning("%s failed attempt=%d/%d: %s", label, attempt, retries + 1, errors[-1])
+            if skills.atlas_logs().is_refused(error):  # the same answer until the access is changed in Atlas
+                break
             if attempt <= retries:
                 sleep(delay * attempt)
     return None, errors
@@ -147,7 +149,7 @@ def retry_partial_reports(label: str, event: dict, config: dict, result: dict, r
 def run_stage(event: dict, config: dict | None = None, retries: int | None = None, delay: float | None = None,
               sleep: Callable[[float], None] = time.sleep) -> tuple[dict | None, list[dict]]:
     """Run one stage with retries; in all-clusters mode retry each failed cluster on its own."""
-    from . import handler
+    from . import clusters, handler
     from .providers import load_config
     retries = _int_env("MONGODB_LOG_DIAG_STEP_RETRIES", 2) if retries is None else retries
     delay = float(_int_env("MONGODB_LOG_DIAG_STEP_RETRY_DELAY_SECONDS", 5)) if delay is None else delay
@@ -171,8 +173,8 @@ def run_stage(event: dict, config: dict | None = None, retries: int | None = Non
             result = first
         else:
             # Whole run raised: every cluster failed, or the cluster list itself failed (retried here).
-            targets, list_errors = with_retries("list clusters", lambda: handler.cluster_targets(config),
-                                                retries, delay, sleep)
+            targets, list_errors = with_retries("list clusters", lambda: handler.cluster_targets(
+                config, refresh=stage in clusters.ATLAS_STAGES), retries, delay, sleep)
             if targets is None:
                 issues.append({"stage": stage, "cluster": None, "item": None,
                                "issue": f"cannot list clusters: {list_errors[-1]}; run error: {errors[-1]}"})

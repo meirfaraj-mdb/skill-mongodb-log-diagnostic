@@ -6,7 +6,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (download_stage, extract_stage, observability_stage, project_summary, report_parallel, report_stage,
+from . import (clusters as project_clusters, download_stage, extract_stage, observability_stage, project_summary, report_parallel, report_stage,
                skills)
 from . import redaction
 from .common import logger
@@ -39,14 +39,13 @@ def cluster_config(config: dict, cluster_name: str) -> dict:
 STAGE_KEYS = ("extract", "observability", "report", "notify")
 
 
-def cluster_targets(config: dict) -> list[tuple[str, dict]]:
+def cluster_targets(config: dict, refresh: bool = False) -> list[tuple[str, dict]]:
     """(cluster name, config) of every cluster the run covers: one entry when a cluster is selected,
-    else one per dedicated (M10+) project cluster with its own ``<prefix>/<cluster>`` config."""
+    else one per dedicated (M10+) project cluster with its own ``<prefix>/<cluster>`` config.
+    ``refresh`` asks Atlas instead of using the stored list (agent/clusters.py)."""
     if not _all_clusters_mode(config):
         return [(config.get("cluster_name") or "", config)]
-    atlas = skills.atlas_logs()
-    return [(name, cluster_config(config, name))
-            for name in atlas.list_clusters(atlas.AtlasClient(config), config["group_id"])]
+    return [(name, cluster_config(config, name)) for name in project_clusters.names(config, refresh)]
 
 
 def _by_stage(out: dict, stage: str) -> None:
@@ -80,8 +79,8 @@ def run_all_clusters(event: dict, config: dict) -> dict:
     # Paused clusters and shared tiers below M10 (M0/M2/M5, Flex) are skipped by list_clusters:
     # Atlas provides no log download or observability (metrics, Performance Advisor) for them.
     skipped: list[dict] = []
-    clusters = event.get("clusters") or atlas.list_clusters(atlas.AtlasClient(config), config["group_id"],
-                                                            skipped=skipped)
+    clusters = event.get("clusters") or project_clusters.names(
+        config, refresh=(event.get("stage") or "all") in project_clusters.ATLAS_STAGES, skipped=skipped)
     log_date = event.get("log_date") or os.environ.get("LOG_DATE")
     if not log_date or log_date == "auto":
         log_date = atlas.previous_day(config["timezone"])

@@ -346,12 +346,12 @@ def add(config: dict, result: dict) -> None:
 def main(argv=None) -> int:
     """Which clusters have a report, day by day (end of the samples script with ``--all-reports``)."""
     import argparse
-    from .handler import cluster_targets
+    from .clusters import targets_or_exit
     from .providers import get_store, load_config
     parser = argparse.ArgumentParser(description="List the days and clusters with a stored report")
     parser.add_argument("--days", nargs="+", required=True)
     days = parser.parse_args(argv).days
-    targets = [(name or "cluster", cfg, get_store(cfg)) for name, cfg in cluster_targets(load_config())]
+    targets = [(name or "cluster", cfg, get_store(cfg)) for name, cfg in targets_or_exit(load_config())]
     for day in days:
         missing = [name for name, cfg, store in targets
                    if not _p0(cfg, store, Layout.from_config(cfg), day, name)["known"]]

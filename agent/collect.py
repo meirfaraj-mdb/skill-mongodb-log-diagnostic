@@ -44,13 +44,20 @@ def plan(days: list[str], report_day: str, config: dict, everything: bool = Fals
 
 
 def _targets(config: dict, retries: int, delay: float) -> tuple[list, list]:
-    """([(cluster, config)] with at least one node, issues). The node list of each cluster is read once."""
+    """([(cluster, config)] with at least one node, issues). Clusters and nodes of the project are read once."""
     from . import handler
     config = {**config, "target_hosts_cache": {}}
-    found, errors = resilient_run.with_retries("list clusters", lambda: handler.cluster_targets(config), retries, delay)
+    found, errors = resilient_run.with_retries("list clusters", lambda: handler.cluster_targets(config, refresh=True),
+                                                 retries, delay)
     if found is None:
+        print(f"==> Nothing collected, Atlas did not list the clusters: {errors[-1]}\n"
+              "    The reports use what is already stored.", flush=True)
         return [], [{"stage": "collect", "cluster": None, "item": None, "issue": f"cannot list clusters: {errors[-1]}"}]
     atlas = skills.atlas_logs()
+    try:
+        config["target_hosts_cache"][atlas.PROCESSES] = atlas.list_processes(atlas.AtlasClient(config), config["group_id"])
+    except Exception as error:  # noqa: BLE001 - read again for each cluster
+        logger.warning("Node list of the project not available yet (%s)", type(error).__name__)
 
     def has_nodes(target):
         try:

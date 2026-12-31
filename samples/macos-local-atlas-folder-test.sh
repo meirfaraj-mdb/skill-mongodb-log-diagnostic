@@ -857,12 +857,12 @@ if [[ "$REPORT_PROVIDER" != none ]]; then
   python - "$REPORT_DATE" "$CLUSTER_SUMMARY_SOURCE" <<'PYCODE' || true
 import sys
 from agent.common import Layout
-from agent.handler import cluster_targets
+from agent.clusters import targets_or_exit
 from agent.providers import get_store, load_config
 day, source = sys.argv[1], sys.argv[2]
 names = {"extract": ["cluster-summary.md"], "node_reports": ["cluster-summary.from-node-reports.md"],
          "both": ["cluster-summary.md", "cluster-summary.from-node-reports.md"]}.get(source, ["cluster-summary.md"])
-for cluster, cfg in cluster_targets(load_config()):
+for cluster, cfg in targets_or_exit(load_config()):
     store, layout = get_store(cfg), Layout.from_config(cfg)
     for name in names:
         key = layout.cluster_report(day, name)
@@ -875,12 +875,12 @@ notification_summary() {  # prints notifications.json per cluster; exit 3 when o
 import json
 import sys
 from agent.common import Layout
-from agent.handler import cluster_targets
+from agent.clusters import targets_or_exit
 from agent.notifications import RESULT_FILE
 from agent.providers import get_store, load_config
 missing = []
 # Empty cluster name: every dedicated cluster has its own <prefix>/<cluster>/<day>/cluster/reports/.
-for cluster, cfg in cluster_targets(load_config()):
+for cluster, cfg in targets_or_exit(load_config()):
   store, layout = get_store(cfg), Layout.from_config(cfg)
   key = layout.cluster_report(sys.argv[1], RESULT_FILE)
   if not store.exists(key):
